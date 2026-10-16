@@ -229,6 +229,16 @@ done
 `sbatch/smoke_train.sbatch` trains seven epochs on CPUs only, with an
 evaluation every three, to check the whole loop end to end.
 
+The policy loss is Eq. 6 of Sokota, Vinitsky et al., "Scalable Decision
+Making for Games of Imperfect Information" (arXiv 2511.07312): PPO's clipped
+surrogate plus `PAST_KL_COEF` (0.1) x KL(pi || pi_data), pi_data being the
+policy that collected the rollout (every stored step keeps the distribution
+its action was sampled from), plus alpha_t x KL(pi || uniform) with alpha_t
+= `UNIFORM_KL_BASE_COEF` (0.05) / t^`UNIFORM_KL_POWER` (0.3), t the number of
+training epochs so far.  KL(pi || uniform) is log(19) minus the entropy, so
+it is an annealed entropy bonus, and `ENT_COEF` (a constant one on top) is 0
+by default.  Each KL, and `uniform_kl_coef` (alpha_t), is logged.
+
 Every setting is an environment variable passed with `--export=ALL,...`.
 The throughput-related ones (defaults in brackets):
 
@@ -365,7 +375,10 @@ probes, starting at the easy bot (difficulty 0.05; `adr.BOT_LADDER` climbs
 agents (players handed to it with the `builtin_ai` action walk to the
 halfway line when the magnet is off), so each env worker plays probes in a
 second engine where agents control the left team only and the left team
-always attacks.  A bot that no longer costs the attack goals is a bad check,
+always attacks.  The bot's difficulty is set on the defending team only:
+the engine also scales every player's stats on a team by its difficulty
+(x(0.3 + 0.7 d)), agents included, so the attack keeps the default 1.0.
+A bot that no longer costs the attack goals is a bad check,
 so every `BOT_CHECK_INTERVAL` epochs (1000, a multiple of
 `EVALUATION_INTERVAL`) the learner attacks the bot and idle defenders on
 the ranges the run has reached, `BOT_CHECK_EPISODES` (128) each on the same

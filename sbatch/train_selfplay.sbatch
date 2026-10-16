@@ -53,8 +53,18 @@ WANDB_GROUP=${WANDB_GROUP:-self-play-lstm-ppo}
 # PPO defaults are the entities-transformer settings of the September 29
 # tuning study (trial 3), which every run since October 2 has used.
 LEARNING_RATE=${LEARNING_RATE:-0.000543}
-# 0.01 kept every run within 10% of a uniform policy after 3000+ epochs.
-ENT_COEF=${ENT_COEF:-0.00159}
+# Regularization (Sokota, Vinitsky et al. 2025, arXiv 2511.07312, Eq. 6):
+# PAST_KL_COEF * KL(pi || pi_data), pi_data the policy that collected the
+# rollout, plus alpha_t * KL(pi || uniform) with alpha_t =
+# UNIFORM_KL_BASE_COEF / t^UNIFORM_KL_POWER, t = training epochs so far.
+# KL(pi || uniform) = log(actions) - entropy, so it is the entropy bonus:
+# ENT_COEF adds a constant one on top and is 0 by default (0.01 kept every
+# run within 10% of a uniform policy after 3000+ epochs; 0.00159 was the
+# setting before the KL terms came back).
+PAST_KL_COEF=${PAST_KL_COEF:-0.1}
+UNIFORM_KL_BASE_COEF=${UNIFORM_KL_BASE_COEF:-0.05}
+UNIFORM_KL_POWER=${UNIFORM_KL_POWER:-0.3}
+ENT_COEF=${ENT_COEF:-0}
 VF_COEF=${VF_COEF:-0.428}
 CLIP_COEF=${CLIP_COEF:-0.132}
 GAMMA=${GAMMA:-0.995}
@@ -250,6 +260,9 @@ cd "$RUN_ROOT"
   --network "$NETWORK" \
   --learning-rate "$LEARNING_RATE" \
   --ent-coef "$ENT_COEF" \
+  --past-kl-coef "$PAST_KL_COEF" \
+  --uniform-kl-base-coef "$UNIFORM_KL_BASE_COEF" \
+  --uniform-kl-power "$UNIFORM_KL_POWER" \
   --vf-coef "$VF_COEF" \
   --clip-coef "$CLIP_COEF" \
   --gamma "$GAMMA" \

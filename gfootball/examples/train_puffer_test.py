@@ -7,6 +7,7 @@ from unittest.mock import patch
 import gymnasium
 import numpy as np
 import torch
+from torch.distributions import Categorical, kl_divergence
 
 from gfootball.env.puffer_policy import (
     hidden_size_from_state_dict, save_policy_snapshot, upgrade_state_dict)
@@ -24,6 +25,19 @@ def _env(observation_size=115):
       single_observation_space=gymnasium.spaces.Box(
           low=-1, high=1, shape=(observation_size,), dtype=np.float32),
       single_action_space=gymnasium.spaces.Discrete(len(ACTION_NAMES)))
+
+
+# The paper's KL weights (Sokota, Vinitsky et al. 2025, Eq. 6), as the
+# trainer's defaults are.
+KL_CONFIG = dict(past_kl_coef=0.1, uniform_kl_base_coef=0.05,
+                 uniform_kl_power=0.3)
+
+
+def _acting_log_probabilities(segments, horizon, device='cpu'):
+  """A random, fairly peaked acting distribution per stored step."""
+  return torch.log_softmax(
+      3 * torch.randn(segments, horizon, len(ACTION_NAMES), device=device),
+      dim=-1)
 
 
 def test_shot_action_index_matches_action_set():
@@ -171,7 +185,8 @@ def test_evaluation_matches_training_across_rollout_and_episode_boundaries():
 
 def test_defaults_lower_entropy_and_spend_less_on_evaluation():
   args = build_parser().parse_args(['--device', 'cpu'])
-  assert args.ent_coef == 0.001
+  # The annealed uniform KL is the entropy bonus now (Eq. 6 has no other).
+  assert args.ent_coef == 0.0
   assert args.evaluation_interval == 100
   # Per 100 epochs the level gate ran up to 384 held-out episodes, which
   # measured at nearly half the job; a check (one random-defender score per
@@ -677,12 +692,13 @@ def test_every_update_epoch_is_one_step_over_the_whole_rollout():
   segments, horizon = 12, 8
   config = dict(clip_coef=0.2, vf_clip_coef=0.2, vf_coef=0.5,
                 ent_coef=0.001, max_grad_norm=0.5, device='cpu',
-                update_epochs=3)
+                update_epochs=3, **KL_CONFIG)
   rollout = SimpleNamespace(
       observations=torch.randn(segments, horizon, 115),
       terminals=(torch.rand(segments, horizon) < 0.1).float(),
       actions=torch.randint(0, 19, (segments, horizon)),
-      logprobs=-3 * torch.rand(segments, horizon))
+      logprobs=-3 * torch.rand(segments, horizon),
+      acting_log_probabilities=_acting_log_probabilities(segments, horizon))
   policy = FootballPolicy(_env(), hidden_size=16)
   ppo = PpoUpdate(policy, torch.optim.Adam(policy.parameters(), lr=3e-4),
                   rollout, config)
@@ -698,6 +714,81 @@ def test_every_update_epoch_is_one_step_over_the_whole_rollout():
   assert ppo.optimizer_steps == 3
   assert transitions == 3 * trainable.sum()
   assert '--minibatch-segments' not in build_parser().format_help()
+
+
+def test_loss_adds_both_kl_terms_with_an_annealed_uniform_weight():
+  """The PPO loss adds past_kl_coef * KL(pi || pi_data) and
+  alpha_t * KL(pi || uniform), alpha_t = base / t**power at the t-th update
+  (Sokota, Vinitsky et al. 2025, Eq. 6; both KLs reverse, from the policy
+  being trained).  pi_data is the distribution the acting policy sampled
+  from, stored with every step.
+
+  With zero advantages and no value or entropy weight, one SGD step at rate
+  1 moves the weights by exactly minus the gradient of those two terms,
+  computed independently here with torch.distributions, for three updates
+  in a row (t = 1, 2, 3).  The logged totals are the two KLs' masked means
+  over the trainable steps.
+  """
+  torch.manual_seed(0)
+  segments, horizon, actions = 6, 5, len(ACTION_NAMES)
+  config = dict(clip_coef=0.2, vf_clip_coef=0.2, vf_coef=0.0, ent_coef=0.0,
+                max_grad_norm=1e9, device='cpu', update_epochs=1,
+                **KL_CONFIG)
+  rollout = SimpleNamespace(
+      observations=torch.randn(segments, horizon, 115),
+      terminals=(torch.rand(segments, horizon) < 0.2).float(),
+      actions=torch.randint(0, actions, (segments, horizon)),
+      logprobs=-3 * torch.rand(segments, horizon),
+      acting_log_probabilities=_acting_log_probabilities(segments, horizon))
+  policy = FootballPolicy(_env(), hidden_size=16)
+  with torch.no_grad():
+    # Sharper than the near-uniform initial actor: both KLs are sizeable.
+    policy.actor.weight.mul_(100)
+  ppo = PpoUpdate(policy, torch.optim.SGD(policy.parameters(), lr=1.0),
+                  rollout, config)
+  trainable = torch.rand(segments, horizon) < 0.7
+  weight = trainable.float()
+  zeros = torch.zeros(segments, horizon)
+  data = Categorical(logits=rollout.acting_log_probabilities)
+  uniform = Categorical(logits=torch.zeros(segments, horizon, actions))
+  for iteration in (1, 2, 3):
+    alpha = 0.05 / iteration ** 0.3
+    policy.zero_grad(set_to_none=True)
+    logits, _ = policy(rollout.observations, {'done': rollout.terminals})
+    current = Categorical(logits=logits.view(segments, horizon, actions))
+    past_kl = (kl_divergence(current, data) * weight).sum() / weight.sum()
+    uniform_kl = (kl_divergence(current, uniform) * weight).sum() / (
+        weight.sum())
+    (0.1 * past_kl + alpha * uniform_kl).backward()
+    expected = [
+        (parameter - (parameter.grad if parameter.grad is not None else 0))
+        .detach().clone() for parameter in policy.parameters()]
+
+    totals = dict(zip(PpoUpdate.LOSS_NAMES, ppo.update(
+        torch.arange(segments), zeros, zeros, zeros, trainable).tolist()))
+
+    for parameter, wanted in zip(policy.parameters(), expected):
+      assert torch.allclose(parameter, wanted, atol=1e-5), iteration
+    assert math.isclose(totals['past_kl'], past_kl.item(), rel_tol=1e-4)
+    assert math.isclose(totals['uniform_kl'], uniform_kl.item(),
+                        rel_tol=1e-4)
+    assert math.isclose(ppo.uniform_kl_weight, alpha, rel_tol=1e-9)
+
+
+def test_kl_weights_default_to_the_paper_and_reach_the_config():
+  """--past-kl-coef 0.1, --uniform-kl-base-coef 0.05 and
+  --uniform-kl-power 0.3 (Eq. 6) are the defaults; each flag reaches the
+  PPO config."""
+  args = build_parser().parse_args(['--device', 'cpu'])
+  config = build_config(args, 660)
+  for name, value in KL_CONFIG.items():
+    assert config[name] == value, name
+  args = build_parser().parse_args([
+      '--device', 'cpu', '--past-kl-coef', '0.2',
+      '--uniform-kl-base-coef', '0.01', '--uniform-kl-power', '0'])
+  config = build_config(args, 660)
+  assert (config['past_kl_coef'], config['uniform_kl_base_coef'],
+          config['uniform_kl_power']) == (0.2, 0.01, 0.0)
 
 
 class _AsyncScriptedPool:
@@ -825,17 +916,22 @@ def _check_graphed_actor(network, size):
     hidden = torch.randn(44, 32, device='cuda')
     cell = torch.randn(44, 32, device='cuda')
     done = (torch.rand(44, device='cuda') < 0.3).float()
-    action, logprob, value, new_hidden, new_cell = (
+    action, logprob, log_probabilities, value, new_hidden, new_cell = (
         t.clone() for t in actor(observations, hidden, cell, done))
     state = {'lstm_h': hidden, 'lstm_c': cell, 'done': done}
     with torch.no_grad():
       logits, expected_value = policy.forward_eval(observations, state)
-    expected_logprob = torch.log_softmax(logits.float(), -1).gather(
+    expected_log_probabilities = torch.log_softmax(logits.float(), -1)
+    expected_logprob = expected_log_probabilities.gather(
         1, action.long().view(-1, 1)).squeeze(1)
     assert torch.allclose(value, expected_value, atol=1e-5)
     assert torch.allclose(new_hidden, state['lstm_h'], atol=1e-5)
     assert torch.allclose(new_cell, state['lstm_c'], atol=1e-5)
     assert torch.allclose(logprob, expected_logprob, atol=1e-5)
+    # The whole distribution the action was drawn from (the past KL's
+    # pi_data).
+    assert torch.allclose(log_probabilities, expected_log_probabilities,
+                          atol=1e-5)
     # Parameters updated in place are picked up without recapturing.
     with torch.no_grad():
       for parameter in policy.parameters():
@@ -847,8 +943,10 @@ def test_graphed_update_matches_the_eager_update():
 
   Every rollout has its own episode layout, so the graph is captured again
   for each one; the learning rate is annealed between rollouts through a
-  tensor the graph reads.  Parameters, loss totals and step counts must
-  equal the eager update, and a zero rate must leave the weights alone.
+  tensor the graph reads, and so is the uniform-KL weight (it falls with
+  every update, so a weight baked into the graph would drift from the
+  eager one).  Parameters, loss totals and step counts must equal the eager
+  update, and a zero rate must leave the weights alone.
   """
   if not torch.cuda.is_available():
     return
@@ -862,12 +960,16 @@ def test_graphed_update_matches_the_eager_update():
     segments, horizon, device = 48, 8, 'cuda'
     torch.manual_seed(0)
     base = FootballPolicy(_env(), hidden_size=16).to(device)
+    # A large uniform-KL weight, so its annealing visibly moves the weights.
     config = dict(clip_coef=0.2, vf_clip_coef=0.2, vf_coef=0.5,
                   ent_coef=0.001, max_grad_norm=0.5, device=device,
-                  update_epochs=3)
+                  update_epochs=3, past_kl_coef=0.1,
+                  uniform_kl_base_coef=1.0, uniform_kl_power=1.0)
     observations = torch.randn(segments, horizon, 115, device=device)
     actions = torch.randint(0, 19, (segments, horizon), device=device)
     logprobs = -3 * torch.rand(segments, horizon, device=device)
+    acting_log_probabilities = _acting_log_probabilities(
+        segments, horizon, device)
     epoch = [torch.randn(segments, horizon, device=device) for _ in range(3)]
     trainable = torch.rand(segments, horizon, device=device) < 0.9
     segment_index = torch.arange(segments, device=device)
@@ -885,6 +987,7 @@ def test_graphed_update_matches_the_eager_update():
         rollout = SimpleNamespace(
             observations=observations.clone(), actions=actions.clone(),
             logprobs=logprobs.clone(),
+            acting_log_probabilities=acting_log_probabilities.clone(),
             terminals=torch.zeros(segments, horizon, device=device))
         policy = copy.deepcopy(base)
         # The real collector's starting memory: one agent per match, so its
@@ -1126,12 +1229,14 @@ def _collector_and_update(pool, policy, horizon, carry_memory):
   rollout = SimpleNamespace(
       observations=torch.zeros(segments, horizon, 115),
       actions=torch.zeros(segments, horizon, dtype=torch.long),
+      acting_log_probabilities=torch.zeros(segments, horizon,
+                                           len(ACTION_NAMES)),
       **{name: torch.zeros(segments, horizon)
          for name in ('logprobs', 'rewards', 'terminals', 'values')})
   collector = SegmentCollector(pool, policy, rollout, horizon, 'cpu',
                                carry_memory=carry_memory)
   config = dict(clip_coef=0.2, vf_clip_coef=0.2, vf_coef=0.5, ent_coef=0.0,
-                max_grad_norm=0.5, update_epochs=1)
+                max_grad_norm=0.5, update_epochs=1, **KL_CONFIG)
   ppo = PpoUpdate(policy, torch.optim.Adam(policy.parameters(), lr=0.0),
                   rollout, config, starting_memory=collector.starting_memory)
   return collector, ppo, rollout
@@ -1171,10 +1276,15 @@ def test_collector_memory_is_what_training_replays():
         logits, _ = policy.forward_eval(observations[step], state)
       rows = blocks[step // horizon] * 2 + torch.arange(2)
       column = step % horizon
-      expected = torch.log_softmax(logits, dim=-1).gather(
+      log_probabilities = torch.log_softmax(logits, dim=-1)
+      expected = log_probabilities.gather(
           1, rollout.actions[rows, column].view(-1, 1)).squeeze(1)
       assert torch.allclose(rollout.logprobs[rows, column], expected,
                             atol=1e-5), (carry_memory, step)
+      # The whole acting distribution is stored too: the past KL's pi_data.
+      assert torch.allclose(rollout.acting_log_probabilities[rows, column],
+                            log_probabilities, atol=1e-5), (
+                                carry_memory, step)
 
     # The epoch trains the newest segment, which starts mid-episode.
     rows, training_rows = collector.claim_training_rows()
@@ -1184,6 +1294,8 @@ def test_collector_memory_is_what_training_replays():
     totals = dict(zip(PpoUpdate.LOSS_NAMES, totals.tolist()))
     assert totals['approx_kl'] < 1e-10, (carry_memory, totals)
     assert math.isclose(totals['importance'], 1.0, abs_tol=1e-6)
+    # Before any step the policy is the one that acted: no past KL.
+    assert abs(totals['past_kl']) < 1e-6, (carry_memory, totals)
 
 
 def test_evaluation_can_carry_memory_through_whole_episodes():

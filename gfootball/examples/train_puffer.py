@@ -241,6 +241,10 @@ class GraphedActor:
   passed in, and the action is argmax(logits + Gumbel(noise)), which is an
   exact sample from softmax(logits).  A graph that consumes the default
   generator conflicts with the training graph that also does.
+
+  Returns the action, its log-prob, the log-probabilities of every action
+  (the distribution it was drawn from, which the past KL needs), the value
+  and the new memory.
   """
 
   def __init__(self, policy, rows, observation_size, device, stream):
@@ -274,7 +278,8 @@ class GraphedActor:
       gumbel = -torch.log(-torch.log(self.uniform.clamp(1e-20, 1 - 1e-7)))
       action = (log_probabilities + gumbel).argmax(dim=-1)
       logprob = log_probabilities.gather(1, action[:, None]).squeeze(1)
-    return action, logprob, value, state['lstm_h'], state['lstm_c']
+    return (action, logprob, log_probabilities, value, state['lstm_h'],
+            state['lstm_c'])
 
   def __call__(self, observations, hidden, cell, done):
     self.observations.copy_(observations)
@@ -305,10 +310,13 @@ class SegmentCollector:
   (collect_during_update): a copy of the policy acts on its own CUDA stream
   and is synced after every update, so an action is at most one update
   stale.  Its log-prob is stored with the transition, so PPO's importance
-  ratio stays exact.  With graph_actor the acting forward replays as one CUDA graph.
+  ratio stays exact, and so is the whole distribution it sampled from, so
+  the past KL is taken against exactly the policy that acted.  With
+  graph_actor the acting forward replays as one CUDA graph.
 
-  `rollout` holds the buffers (observations, actions, logprobs, rewards,
-  terminals, values; one row per agent segment); `on_batch(infos, steps)`
+  `rollout` holds the buffers (observations, actions, logprobs, the acting
+  policy's acting_log_probabilities over every action, rewards, terminals,
+  values; one row per agent segment); `on_batch(infos, steps)`
   receives every batch's episode infos and its agent steps; `profile(name)`
   times the phases.
   """
@@ -516,12 +524,13 @@ class SegmentCollector:
               self.acting_stream)
         if (self.graphed_actor is not None and
             self.graphed_actor.rows == len(agent_ids)):
-          action, logprob, value, new_hidden, new_cell = self.graphed_actor(
-              o_device, hidden, cell, d)
+          (action, logprob, log_probabilities, value, new_hidden,
+           new_cell) = self.graphed_actor(o_device, hidden, cell, d)
         else:
           state = {'lstm_h': hidden, 'lstm_c': cell, 'done': d}
           logits, value = self.acting_policy.forward_eval(o_device, state)
           action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
+          log_probabilities = torch.log_softmax(logits.float(), dim=-1)
           new_hidden, new_cell = state['lstm_h'], state['lstm_c']
         # Rewards are stored unclipped.  Clipping to [-1, 1] cut the terminal
         # refund of potential-based shaping (up to 2 * ball scale), so the
@@ -548,6 +557,8 @@ class SegmentCollector:
               rollout.actions.dtype)
           rollout.logprobs[rows, steps] = logprob[keep_rows].to(
               rollout.logprobs.dtype)
+          rollout.acting_log_probabilities[rows, steps] = log_probabilities[
+              keep_rows].to(rollout.acting_log_probabilities.dtype)
           rollout.rewards[rows, steps] = r[keep_rows].to(rollout.rewards.dtype)
           rollout.terminals[rows, steps] = d[keep_rows].to(
               rollout.terminals.dtype)
@@ -591,13 +602,27 @@ class PpoUpdate:
   not execute, so the very first step runs eagerly to create Adam's state
   first.  The optimizer must then be capturable, with its learning rate in
   a GPU tensor (set_learning_rate fills it in place).
+
+  The loss is Eq. 6 of Sokota, Vinitsky et al., "Scalable Decision Making
+  for Games of Imperfect Information" (arXiv 2511.07312): the clipped
+  surrogate (plus the value loss and the optional --ent-coef bonus)
+  + past_kl_coef * KL(pi || pi_data) + alpha_t * KL(pi || uniform), both
+  KLs reverse (taken from the policy being trained).  pi_data is the
+  distribution each stored action was sampled from (the rollout's
+  acting_log_probabilities), so the past KL anchors every step of the
+  update to the policy that collected the data.  The uniform KL equals
+  log(actions) - entropy, an entropy bonus whose weight alpha_t =
+  uniform_kl_base_coef / t**uniform_kl_power falls with t, the number of
+  updates (training iterations) so far, counting the current one.  The
+  weight lives in a tensor filled in place before each update, so a
+  captured step reads the current value as the learning rate does.
   """
 
   # Loss statistics accumulated on the GPU inside the step and read back
   # once, when the epoch is logged.
   LOSS_NAMES = ('policy_loss', 'value_loss', 'entropy', 'gradient_norm',
                 'old_approx_kl', 'approx_kl', 'clipfrac', 'importance',
-                'minibatch_transitions')
+                'minibatch_transitions', 'past_kl', 'uniform_kl')
 
   def __init__(self, policy, optimizer, rollout, config, graph=False,
                starting_memory=None, capture_policy=None):
@@ -612,6 +637,9 @@ class PpoUpdate:
     self._capture_policy = capture_policy or policy
     self.optimizer_steps = 0
     self.captures = 0
+    # Updates so far (the KL anneal's t) and the uniform-KL weight they set.
+    self.updates = 0
+    self.uniform_kl_weight = 0.0
     self.totals = None
     self._epoch_values = None
     self._update_graph = None
@@ -620,7 +648,12 @@ class PpoUpdate:
 
   def update(self, rows, values, advantages, returns, trainable):
     """Train on buffer rows `rows`; returns the loss totals (LOSS_NAMES),
-    summed over the update epochs."""
+    summed over the update epochs.  Each call is one training iteration of
+    the uniform-KL anneal."""
+    self.updates += 1
+    self.uniform_kl_weight = (
+        self.config['uniform_kl_base_coef'] /
+        self.updates ** self.config['uniform_kl_power'])
     self._stage(values, advantages, returns, trainable)
     done = self.rollout.terminals[rows]
     epochs = self.config['update_epochs']
@@ -656,19 +689,21 @@ class PpoUpdate:
       self._epoch_advantages = torch.zeros_like(values)
       self._epoch_returns = torch.zeros_like(values)
       self._epoch_weight = torch.zeros_like(values)
+      self._uniform_kl_weight = torch.zeros((), device=values.device)
       self.totals = torch.zeros(len(self.LOSS_NAMES), device=values.device)
     self._epoch_values.copy_(values)
     self._epoch_advantages.copy_(advantages)
     self._epoch_returns.copy_(returns)
     self._epoch_weight.copy_(trainable)
+    self._uniform_kl_weight.fill_(self.uniform_kl_weight)
     self.totals.zero_()
 
   def _step(self, policy, index, pieces):
     """One PPO gradient step on the segments in `index`.
 
     Forward (BPTT over whole segments, using the precomputed episode_pieces
-    layout of those segments), masked PPO losses, backward, gradient clip,
-    Adam.
+    layout of those segments), masked PPO and KL losses, backward, gradient
+    clip, Adam.
     """
     config = self.config
     rollout = self.rollout
@@ -683,10 +718,15 @@ class PpoUpdate:
     logits, new_values = policy(
         rollout.observations[index],
         {'episode_pieces': pieces, **self._starting_memory(index)})
-    _, new_logprobs, entropy = pufferlib.pytorch.sample_logits(
-        logits, action=rollout.actions[index])
-    new_logprobs = new_logprobs.view(mask.shape)
-    entropy = entropy.view(mask.shape)
+    log_policy = torch.log_softmax(logits.float(), dim=-1)
+    probabilities = log_policy.exp()
+    new_logprobs = log_policy.gather(
+        1, rollout.actions[index].reshape(-1, 1).long()).view(mask.shape)
+    entropy = -(probabilities * log_policy).sum(-1).view(mask.shape)
+    acting = rollout.acting_log_probabilities[index].reshape(
+        log_policy.shape)
+    past_kl = (probabilities * (log_policy - acting)).sum(-1).view(mask.shape)
+    uniform_kl = math.log(log_policy.shape[-1]) - entropy
     old_values = self._epoch_values[index]
     mb_returns = self._epoch_returns[index]
     log_ratio = new_logprobs - rollout.logprobs[index]
@@ -706,8 +746,12 @@ class PpoUpdate:
         (new_values - mb_returns) ** 2,
         (clipped_values - mb_returns) ** 2))
     entropy_loss = masked_mean(entropy)
+    past_kl = masked_mean(past_kl)
+    uniform_kl = masked_mean(uniform_kl)
     loss = (policy_loss + config['vf_coef'] * value_loss -
-            config['ent_coef'] * entropy_loss)
+            config['ent_coef'] * entropy_loss +
+            config['past_kl_coef'] * past_kl +
+            self._uniform_kl_weight * uniform_kl)
 
     self.optimizer.zero_grad(set_to_none=True)
     loss.backward()
@@ -723,7 +767,7 @@ class PpoUpdate:
           masked_mean((ratio - 1) - log_ratio),
           masked_mean(((ratio - 1).abs() > clip).float()),
           masked_mean(ratio),
-          count)).detach()
+          count, past_kl, uniform_kl)).detach()
 
   def _capture(self, rows, pieces):
     """Capture one PPO step reading the fixed update buffers.
@@ -795,11 +839,18 @@ class FootballPuffeRL(pufferl.PuffeRL):
           eps=config['adam_eps'], capturable=True)
     # The ADR randomizer that records probe results (set by main).
     self.adr = None
+    # The acting policy's log-probabilities over every action, per stored
+    # step: the past KL's pi_data (PpoUpdate).  PuffeRL keeps only the
+    # sampled action's.
+    self.acting_log_probabilities = torch.zeros(
+        *self.logprobs.shape, vecenv.single_action_space.n,
+        device=self.logprobs.device)
     # PuffeRL's rollout buffers, all the collector and the update share.
     rollout = SimpleNamespace(
         observations=self.observations, actions=self.actions,
-        logprobs=self.logprobs, rewards=self.rewards,
-        terminals=self.terminals, values=self.values)
+        logprobs=self.logprobs,
+        acting_log_probabilities=self.acting_log_probabilities,
+        rewards=self.rewards, terminals=self.terminals, values=self.values)
     self.collector = SegmentCollector(
         vecenv, self.uncompiled_policy, rollout, config['bptt_horizon'],
         config['device'], carry_memory=carry_memory,
@@ -919,6 +970,8 @@ class FootballPuffeRL(pufferl.PuffeRL):
           'positive_reward_fraction': reward_signs[0],
           'negative_reward_fraction': reward_signs[1],
           'learning_rate': float(self.optimizer.param_groups[0]['lr']),
+          'past_kl_coef': float(config['past_kl_coef']),
+          'uniform_kl_coef': self.ppo.uniform_kl_weight,
           'active_SPS': (
               (active_steps - self.last_active_steps) /
               max(1e-6, now - self.last_active_log_time)),
@@ -1255,7 +1308,22 @@ def build_parser():
   parser.add_argument('--learning-rate', type=float, default=3e-4)
   # At 0.01 the entropy bonus matched the policy-gradient term in size and
   # every run stayed within 10% of a uniform policy after 3000+ epochs.
-  parser.add_argument('--ent-coef', type=float, default=0.001)
+  # Off by default: the uniform KL below is an entropy bonus already
+  # (KL(pi || uniform) = log(actions) - entropy), annealed as in the paper.
+  parser.add_argument('--ent-coef', type=float, default=0.0,
+                      help='entropy bonus on top of the uniform KL')
+  # The two KL terms of Sokota, Vinitsky et al. 2025 (arXiv 2511.07312),
+  # Eq. 6, with the paper's weights (see PpoUpdate).
+  parser.add_argument('--past-kl-coef', type=float, default=0.1,
+                      help='weight of KL(pi || pi_data), pi_data being the '
+                           'policy that collected the rollout; 0 disables')
+  parser.add_argument('--uniform-kl-base-coef', type=float, default=0.05,
+                      help='alpha_0 in the uniform-KL weight alpha_t = '
+                           'alpha_0 / t**power, t = training iterations '
+                           '(epochs) so far; 0 disables')
+  parser.add_argument('--uniform-kl-power', type=float, default=0.3,
+                      help='anneal power of the uniform-KL weight; 0 keeps '
+                           'it constant')
   parser.add_argument('--vf-coef', type=float, default=0.5)
   parser.add_argument('--clip-coef', type=float, default=0.2)
   parser.add_argument('--gamma', type=float, default=0.99)
@@ -1455,6 +1523,9 @@ def build_config(args, num_agents):
       'minibatch_size': num_agents * horizon,
       'max_minibatch_size': num_agents * horizon,
       'optimizer': 'adam',
+      'past_kl_coef': args.past_kl_coef,
+      'uniform_kl_base_coef': args.uniform_kl_base_coef,
+      'uniform_kl_power': args.uniform_kl_power,
       'precision': 'float32',
       'seed': args.seed,
       'torch_deterministic': False,
