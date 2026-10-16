@@ -35,10 +35,11 @@ SCENARIO = '11_vs_11_adr'
 VALUES = 'adr_values'
 HELD_DIRECTIONS = 'held_directions'
 LOOSE_BALL = 'loose_ball'
-# Optional config value: the engine AI's skill (0-1) for both teams, which
-# only matters for a team with no agents, the built-in bot (ADR probes and
-# scripts/attack_vs_defence.py).  Unset, the engine defaults stay (left 1.0,
-# right 0.6).
+# Optional config value: the engine AI's skill (0-1) for the defending team,
+# the built-in bot (ADR probes and scripts/attack_vs_defence.py).  The
+# engine also scales every player's stats on a team by its difficulty, so
+# the attacking team keeps its engine default.  Unset, the engine defaults
+# stay (left 1.0, right 0.6).
 BOT_DIFFICULTY = 'bot_difficulty'
 # Optional config value: 'left' or 'right' fixes which team attacks every
 # episode.  Unset, the attacking side alternates.  The bot engine, where

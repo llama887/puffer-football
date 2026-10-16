@@ -663,25 +663,39 @@ class PufferEnvTest(absltest.TestCase):
     for attack_right, seen in sides.items():
       self.assertEqual(seen, {True, False}, attack_right)
 
-  def test_bot_difficulty_sets_both_teams_built_in_ai(self):
-    """A bot_difficulty config value sets the engine AI's skill for both
-    teams, so a side handed to the built-in AI (action builtin_ai) plays at
-    that difficulty whichever side attacks; without it the engine defaults
-    stay, so training scenes are unchanged."""
+  def test_bot_difficulty_sets_only_the_defending_teams_built_in_ai(self):
+    """A bot_difficulty config value sets the engine AI's skill for the
+    defending team only.  GRF's difficulty also scales every player's
+    stats on its team (x(0.3 + 0.7 d)), agent-controlled or not, so setting
+    it on both teams handicapped our attackers in every bot episode; the
+    stock easy/medium/hard scenarios set only the opponent's.  The attack
+    keeps the engine default (left 1.0, right 0.6), and without the value
+    both defaults stay, so training scenes are unchanged."""
     cfg = _scene_config()
     cfg.NewScenario()
     default = cfg.ScenarioConfig()
     self.assertAlmostEqual(default.left_team_difficulty, 1.0)
     self.assertAlmostEqual(default.right_team_difficulty, 0.6)
+    attacking_sides = set()
     for seed in range(4):
-      cfg = _scene_config(seed=seed)
-      cfg._values[adr.BOT_DIFFICULTY] = 0.05
-      for _ in range(3):
-        cfg.NewScenario()
-        self.assertAlmostEqual(cfg.ScenarioConfig().left_team_difficulty,
-                               0.05, places=6)
-        self.assertAlmostEqual(cfg.ScenarioConfig().right_team_difficulty,
-                               0.05, places=6)
+      for fixed_left in (True, False):
+        cfg = _scene_config(seed=seed)
+        cfg._values[adr.BOT_DIFFICULTY] = 0.05
+        if fixed_left:
+          cfg._values[adr.ATTACKING_TEAM] = 'left'
+        for _ in range(17):
+          cfg.NewScenario()
+          left_attacks = cfg.ScenarioConfig().ball_position[0] > 0
+          attacking_sides.add(left_attacks)
+          left = cfg.ScenarioConfig().left_team_difficulty
+          right = cfg.ScenarioConfig().right_team_difficulty
+          if left_attacks:
+            self.assertAlmostEqual(left, 1.0, places=6)
+            self.assertAlmostEqual(right, 0.05, places=6)
+          else:
+            self.assertAlmostEqual(left, 0.05, places=6)
+            self.assertAlmostEqual(right, 0.6, places=6)
+    self.assertEqual(attacking_sides, {True, False})
 
   def test_attacking_team_can_be_fixed_to_the_left(self):
     """The attacking side normally alternates every few episodes; the

@@ -334,10 +334,14 @@ def build_scenario(builder):
   builder.config().end_episode_on_score = True
   builder.config().end_episode_on_out_of_play = True
   if values.get(adr.BOT_DIFFICULTY) is not None:
-    # Both teams: which one defends changes from episode to episode.
+    # The defending team only.  Difficulty also scales every player's stats
+    # on its team, agent-controlled or not (x(0.3 + 0.7 d)), so the attack
+    # keeps the engine default, as in GRF's stock easy/medium/hard scenarios.
     difficulty = float(values[adr.BOT_DIFFICULTY])
-    builder.config().left_team_difficulty = difficulty
-    builder.config().right_team_difficulty = difficulty
+    if attack_right:
+      builder.config().right_team_difficulty = difficulty
+    else:
+      builder.config().left_team_difficulty = difficulty
 
   attacking_team = Team.e_Left if attack_right else Team.e_Right
   goalside = max(0, min(10, _chance_count(float(settings['blockers']), rng)))
