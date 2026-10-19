@@ -86,7 +86,13 @@ PLAYER_POTENTIAL_FADE_SPEED=${PLAYER_POTENTIAL_FADE_SPEED:-0}
 # more against it than against its own defence (checked every
 # ADR_PROBE_REFRESH_INTERVAL epochs), or 'random' (uniform random defenders,
 # never replaced).
-ADR_ARGS=(--adr-probe-fraction "${ADR_PROBE_FRACTION:-0.2}"
+# LATERAL_SCALING=reach: a training scene's ball_lateral is its y at 0.1 from
+# the goal line, scaled with the width one kick scores from at the ball's
+# distance (gfootball/adr.py ball_y), so the lateral edge means the same
+# difficulty near the goal and far from it.  'absolute' (the default): y is
+# ball_lateral.
+ADR_ARGS=(--lateral-scaling "${LATERAL_SCALING:-absolute}"
+          --adr-probe-fraction "${ADR_PROBE_FRACTION:-0.2}"
           --adr-buffer-size "${ADR_BUFFER_SIZE:-64}"
           --adr-low-threshold "${ADR_LOW_THRESHOLD:-0.3}"
           --adr-high-threshold "${ADR_HIGH_THRESHOLD:-0.6}"

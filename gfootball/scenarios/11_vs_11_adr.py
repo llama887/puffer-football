@@ -3,7 +3,8 @@
 
 Every episode reads its settings from the config value adr.VALUES (one
 value per ADR setting; the start values when it is absent): the ball sits
-`ball_distance` from the attacked goal line at y `ball_lateral`; the two
+`ball_distance` from the attacked goal line at y `ball_lateral` (scaled
+with the ball's distance when adr.LATERAL_SCALING is 'reach'); the two
 carriers stand squarely behind it; the other attackers ring the ball and the
 defence holds its formation, both blended toward real match formations by
 `formation`; then `blockers` goal-side blockers, `attackers_ahead` attackers
@@ -322,7 +323,8 @@ def build_scenario(builder):
   direction = 1.0 if attack_right else -1.0
   distance = float(settings['ball_distance'])
   ball_x = direction * (1.0 - distance)
-  ball_y = float(settings['ball_lateral'])
+  ball_y = adr.ball_y(settings['ball_lateral'], distance,
+                      values.get(adr.LATERAL_SCALING, 'absolute'))
   builder.SetBallPosition(ball_x, ball_y)
   formation = max(0.0, min(1.0, float(settings['formation'])))
   progress = max(0.0, min(1.0, (distance - 0.1) / 0.9))

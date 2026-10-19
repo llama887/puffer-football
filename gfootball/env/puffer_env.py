@@ -226,7 +226,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                observation='simple115', player_potential_fade_speed=0.0,
                adr_shared=None, adr_probe_fraction=0.0,
                adr_probe_defence=defence.RANDOM, bot_difficulty=None,
-               attacking_team=None):
+               attacking_team=None, lateral_scaling='absolute'):
     if frame_stack not in (1, 4):
       raise ValueError('frame_stack must be 1 or 4')
     # 'simple115': simple115v2 made egocentric (and sorted); 'entities': the
@@ -236,6 +236,11 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     if observation == 'entities' and frame_stack != 1:
       raise ValueError('entity observations need frame_stack=1')
     self._observation = observation
+    if lateral_scaling not in adr.LATERAL_SCALINGS:
+      raise ValueError('lateral_scaling must be one of {}'.format(
+          adr.LATERAL_SCALINGS))
+    # How the scenario places the ball for a ball_lateral (adr.ball_y).
+    self._lateral_scaling = lateral_scaling
     # Directions to press on the first step of an episode with held players.
     self._warmup_actions = None
     if not 0 <= adr_probe_fraction <= 1:
@@ -393,6 +398,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
         'needs_sticky_actions': False,
         'real_time': False,
     }
+    if self._lateral_scaling != 'absolute':
+      options[adr.LATERAL_SCALING] = self._lateral_scaling
     if bot:
       options[adr.ATTACKING_TEAM] = 'left'
     elif self._attacking_team is not None:

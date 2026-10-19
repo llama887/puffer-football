@@ -541,6 +541,26 @@ def test_evaluation_pools_attack_from_the_left_and_read_the_bot_difficulty():
   assert bot_seed == idle_seed and bot_episodes == 128
 
 
+def test_reach_scaling_trains_and_bot_checks_but_never_test_difficulties():
+  """--lateral-scaling defaults to 'absolute'; with 'reach' the training env
+  and score_ranges (the bot checks on training's ranges) place the ball that
+  way, while the fixed test difficulties stay 'absolute' so their scores
+  compare across runs."""
+  from gfootball import adr
+  from gfootball.examples import train_puffer
+  assert build_parser().parse_args([]).lateral_scaling == 'absolute'
+  args = build_parser().parse_args(['--lateral-scaling', 'reach',
+                                    '--evaluation-difficulties', '0.5'])
+  pools = _RecordingPools()
+  evaluator = Evaluator(args, make_pool=pools)
+  with patch.object(train_puffer, 'evaluate_episodes',
+                    lambda *a, **k: {'success_rate': 0.5}):
+    evaluator.score(None, 0.5, 'idle')
+    evaluator.score_ranges(None, adr.AutomaticDomainRandomization().ranges(),
+                           'idle', 16)
+  assert [p['lateral_scaling'] for p in pools.built] == ['absolute', 'reach']
+
+
 def test_evaluation_needs_two_workers():
   """Evaluation pools are asynchronous, which needs at least two workers."""
   args = build_parser().parse_args(['--evaluation-workers', '1'])

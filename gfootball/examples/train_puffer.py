@@ -1067,21 +1067,25 @@ class Evaluator:
     """_evaluation_metrics of at least `episodes` episodes drawn from
     `ranges` (one [low, high] row per ADR setting, e.g. the ranges training
     has reached) against `defence`.  One seed whatever the defence, so two
-    defences are scored on the same scenes."""
-    pool, pool_ranges = self._pool(defence)
+    defences are scored on the same scenes.  The ball is placed as in
+    training (--lateral-scaling), unlike the fixed test difficulties."""
+    pool, pool_ranges = self._pool(defence, self._args.lateral_scaling)
     for parameter, (low, high) in zip(adr.PARAMETERS, ranges):
       pool_ranges.set_range(parameter.name, low, high)
     return evaluate_episodes(
         policy, pool, episodes, self._args.seed + 2000000, self._args.device,
         recurrent_horizon=self._memory_window)
 
-  def _pool(self, defence):
-    """The pool playing `defence` and its ADR ranges, built on first use."""
+  def _pool(self, defence, lateral_scaling='absolute'):
+    """The pool playing `defence` (placing the ball by `lateral_scaling`,
+    adr.ball_y) and its ADR ranges, built on first use.  Test difficulties
+    always place it 'absolute', so their scores compare across runs."""
     args = self._args
-    if defence not in self._pools:
+    key = (defence, lateral_scaling)
+    if key not in self._pools:
       shared = adr.shared_ranges()
       workers = args.evaluation_workers
-      self._pools[defence] = (self._make_pool(
+      self._pools[key] = (self._make_pool(
           num_envs=workers, num_workers=workers, batch_size=workers,
           # Its own batch size, not --async-batch-workers (training's).
           reserved_cpus=0, async_batch_workers=max(1, workers // 3),
@@ -1090,9 +1094,10 @@ class Evaluator:
           frozen_defence_path=defence,
           frozen_defence_horizon=self._defence_window,
           adr_shared=shared, adr_probe_fraction=0.0,
-          attacking_team='left', bot_difficulty=self._bot_difficulty),
+          attacking_team='left', bot_difficulty=self._bot_difficulty,
+          lateral_scaling=lateral_scaling),
           adr.AutomaticDomainRandomization(shared=shared))
-    return self._pools[defence]
+    return self._pools[key]
 
   def versus(self, policy, defence, name):
     """Goal rate against `defence` at every test difficulty, logged as
@@ -1287,6 +1292,15 @@ def build_parser():
                            'ball ~1), so kicking costs no potential while a '
                            'settled loose ball still pulls players to it; '
                            'still strictly potential-based; 0 disables')
+  parser.add_argument('--lateral-scaling', default='absolute',
+                      choices=adr.LATERAL_SCALINGS,
+                      help="how training scenes place the ball for an ADR "
+                           "ball_lateral: 'absolute' (y = ball_lateral) or "
+                           "'reach' (scaled with the width one kick scores "
+                           'from at the ball\'s distance, adr.ball_y), so a '
+                           'lateral edge is the same difficulty near the goal '
+                           'and far from it.  Test difficulties always use '
+                           "'absolute'")
   parser.add_argument('--adr-probe-fraction', type=float, default=0.2,
                       help='share of episodes that probe one setting edge '
                            'against the probe defence')
@@ -1566,6 +1580,7 @@ def main():
       adr_probe_fraction=args.adr_probe_fraction,
       adr_probe_defence=adr_probe_defence,
       bot_difficulty=bot_shared,
+      lateral_scaling=args.lateral_scaling,
       frozen_defence_horizon=defence_memory_window(args))
   # The launcher exports OMP_NUM_THREADS=1 so the env workers do not each
   # spawn a thread per core and thrash.  PyTorch reads that at import, which
@@ -1596,6 +1611,7 @@ def main():
       'adr_buffer_size': args.adr_buffer_size,
       'adr_thresholds': [args.adr_low_threshold, args.adr_high_threshold],
       'adr_probe_defence': args.adr_probe_defence,
+      'lateral_scaling': args.lateral_scaling,
       'adr_probe_refresh_interval': args.adr_probe_refresh_interval,
       'adr_probe_refresh_margin': args.adr_probe_refresh_margin,
       'bot_check_interval': args.bot_check_interval,

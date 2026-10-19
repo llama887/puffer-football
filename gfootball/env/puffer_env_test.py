@@ -293,6 +293,30 @@ class PufferEnvTest(absltest.TestCase):
     finally:
       env.close()
 
+  def test_reach_scaling_places_the_ball_by_its_distance(self):
+    """With adr.LATERAL_SCALING 'reach' the scenario puts the ball at
+    adr.ball_y of its settings; without it, at ball_lateral itself.  The env
+    hands its lateral_scaling to the engine and refuses unknown ones."""
+    values = dict(START, ball_lateral=0.08, ball_distance=0.3)
+    for scaling in ('absolute', 'reach'):
+      cfg = _scene_config(seed=3, values=values)
+      if scaling == 'reach':
+        cfg[adr.LATERAL_SCALING] = 'reach'
+      cfg.NewScenario(0)
+      ball_y = abs(cfg.ScenarioConfig().ball_position[1])
+      self.assertAlmostEqual(ball_y, adr.ball_y(0.08, 0.3, scaling), places=6)
+    self.assertGreater(adr.ball_y(0.08, 0.3, 'reach'), 0.08)
+    with self.assertRaisesRegex(ValueError, 'lateral_scaling'):
+      puffer_env.FootballPufferEnv(lateral_scaling='angle')
+    env = puffer_env.FootballPufferEnv(frame_stack=1, seed=3,
+                                       adr_shared=adr.shared_ranges(),
+                                       lateral_scaling='reach')
+    try:
+      self.assertEqual(env._env.unwrapped._config[adr.LATERAL_SCALING],
+                       'reach')
+    finally:
+      env.close()
+
   def test_adr_values_build_the_scene_they_describe(self):
     """With adr.VALUES the scene comes from explicit settings.
 

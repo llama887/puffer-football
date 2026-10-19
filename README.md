@@ -345,6 +345,20 @@ ends as soon as the ball goes out of play: with the magnet off the engine
 never completes a set piece for agent-controlled players, so a goal kick,
 corner or throw-in would otherwise freeze the match until the timeout.
 
+`LATERAL_SCALING=reach` couples the lateral position to the distance.  With
+the magnet off a kick goes along the pressed direction (straight or a ~37°
+diagonal), so one kick scores from |y| up to about `0.044 + 0.49 * distance`
+(`adr.one_kick_reach`): a lateral edge that is easy 0.3 from the goal line
+is out of reach 0.1 from it, and probes at that edge, which draw the
+distance at random, mix the two.  Under `reach`, a training scene's
+`ball_lateral` is its y at 0.1 from the goal line, scaled by
+`one_kick_reach(distance) / one_kick_reach(0.1)` (`adr.ball_y`), so an edge
+is the same share of one-kick reach at every distance.  ADR, its logged
+ranges and the test difficulties are unchanged (test scenes always place
+the ball at `ball_lateral` itself, so scores compare across runs); the bot
+checks on training's ranges place it as training does.  The default,
+`absolute`, puts the ball at `ball_lateral`.
+
 `ADR_PROBE_FRACTION` (0.2) of episodes are probes: one setting is pinned at
 one edge of its range, and the attack plays against the probe defence, whose
 rows are hidden from training.  After `ADR_BUFFER_SIZE` (64) probes at an
