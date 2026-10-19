@@ -751,7 +751,11 @@ class PpoUpdate:
       self._warmup_steps = 1
     # Gradients are allocated inside the graph's pool during capture.
     self.optimizer.zero_grad(set_to_none=True)
-    self._update_graph = None
+    # The previous graph stays alive until the new one is captured.  It is
+    # the pool's only user: dropping it first leaves the pool registered
+    # with no users, and PyTorch 2.5 asserts (use_count > 0) when the next
+    # capture joins it, which killed every run at its first recapture.
+    previous = self._update_graph
     graph = torch.cuda.CUDAGraph()
     steps = self.optimizer_steps
     # thread_local: the GPU filler thread keeps launching its own kernels.
@@ -760,6 +764,7 @@ class PpoUpdate:
       self._step(policy, self._update_rows, static)
     self.optimizer_steps = steps
     self._update_graph = graph
+    del previous
     self.captures += 1
 
 
