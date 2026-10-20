@@ -1,0 +1,71 @@
+"""Tests for gfootball/env/kick_hold.py.
+
+Pure numpy; run with `python -m gfootball.env.kick_hold_test` (or pytest).
+"""
+
+import numpy as np
+
+from gfootball.env import kick_hold
+
+A = {name: i for i, name in enumerate(kick_hold.ACTION_NAMES)}
+
+
+def test_a_press_is_held_for_the_given_steps_whatever_the_agent_does():
+  """After a kick press the same button goes out for steps - 1 more steps;
+  the agent's own choices in between are replaced, then it is free again."""
+  hold = kick_hold.KickHold(2, steps=3)
+  chosen = [[A['shot'], A['right']], [A['top'], A['right']],
+            [A['idle'], A['right']], [A['top'], A['right']]]
+  sent, replaced = [], []
+  for step in chosen:
+    actions = np.array(step)
+    replaced.append(hold.apply(actions).tolist())
+    sent.append(actions.tolist())
+  assert [s[0] for s in sent] == [A['shot'], A['shot'], A['shot'], A['top']]
+  assert [r[0] for r in replaced] == [False, True, True, False]
+  assert all(s[1] == A['right'] for s in sent)
+
+
+def test_every_kick_button_is_held_and_one_step_changes_nothing():
+  for name in ('long_pass', 'high_pass', 'short_pass', 'shot'):
+    hold = kick_hold.KickHold(1, steps=2)
+    first, second = np.array([A[name]]), np.array([A['idle']])
+    hold.apply(first)
+    hold.apply(second)
+    assert second[0] == A[name]
+  plain = kick_hold.KickHold(1, steps=1)
+  for action in (A['shot'], A['idle'], A['shot']):
+    actions = np.array([action])
+    assert not plain.apply(actions).any() and actions[0] == action
+
+
+def test_only_controlled_agents_start_holds_and_reset_drops_them():
+  hold = kick_hold.KickHold(2, steps=4)
+  actions = np.array([A['shot'], A['shot']])
+  hold.apply(actions, controlled=np.array([True, False]))
+  actions = np.array([A['idle'], A['idle']])
+  hold.apply(actions)
+  assert actions.tolist() == [A['shot'], A['idle']]
+  hold.reset()
+  actions = np.array([A['idle'], A['idle']])
+  assert not hold.apply(actions).any()
+  assert actions.tolist() == [A['idle'], A['idle']]
+
+
+def test_holds_stop_before_the_engine_fires_a_kick_by_itself():
+  """The engine fires a held kick once its gauge passes 500 ms (5 steps)
+  and takes every step's press as a new one, so longer holds are refused."""
+  kick_hold.KickHold(1, steps=kick_hold.MAX_STEPS)
+  for steps in (0, kick_hold.MAX_STEPS + 1):
+    try:
+      kick_hold.KickHold(1, steps=steps)
+    except ValueError:
+      continue
+    raise AssertionError('steps={} must be refused'.format(steps))
+
+
+if __name__ == '__main__':
+  for test_name, test in sorted(globals().items()):
+    if test_name.startswith('test_'):
+      test()
+      print('ok', test_name)

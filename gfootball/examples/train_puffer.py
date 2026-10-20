@@ -1095,7 +1095,9 @@ class Evaluator:
           frozen_defence_horizon=self._defence_window,
           adr_shared=shared, adr_probe_fraction=0.0,
           attacking_team='left', bot_difficulty=self._bot_difficulty,
-          lateral_scaling=lateral_scaling),
+          lateral_scaling=lateral_scaling,
+          # Part of how the policy's actions act, so evaluation keeps it.
+          kick_hold_steps=args.kick_hold_steps),
           adr.AutomaticDomainRandomization(shared=shared))
     return self._pools[key]
 
@@ -1292,6 +1294,16 @@ def build_parser():
                            'ball ~1), so kicking costs no potential while a '
                            'settled loose ball still pulls players to it; '
                            'still strictly potential-based; 0 disables')
+  parser.add_argument('--kick-hold-steps', type=int, default=1,
+                      help='one kick press counts as this many held steps '
+                           '(kick power; 1 = as the engine has it, 5 = '
+                           'about full power; gfootball/env/kick_hold.py). '
+                           'Evaluation pools use it too')
+  parser.add_argument('--wide-practice-fraction', type=float, default=0.0,
+                      help='share of training (non-probe) episodes whose '
+                           'ball_lateral is drawn over +- 1.6 one-kick '
+                           'reaches (adr.WIDE_PRACTICE_REACHES), so beyond-'
+                           'reach balls are practised')
   parser.add_argument('--lateral-scaling', default='absolute',
                       choices=adr.LATERAL_SCALINGS,
                       help="how training scenes place the ball for an ADR "
@@ -1581,6 +1593,8 @@ def main():
       adr_probe_defence=adr_probe_defence,
       bot_difficulty=bot_shared,
       lateral_scaling=args.lateral_scaling,
+      kick_hold_steps=args.kick_hold_steps,
+      wide_practice_fraction=args.wide_practice_fraction,
       frozen_defence_horizon=defence_memory_window(args))
   # The launcher exports OMP_NUM_THREADS=1 so the env workers do not each
   # spawn a thread per core and thrash.  PyTorch reads that at import, which
@@ -1612,6 +1626,8 @@ def main():
       'adr_thresholds': [args.adr_low_threshold, args.adr_high_threshold],
       'adr_probe_defence': args.adr_probe_defence,
       'lateral_scaling': args.lateral_scaling,
+      'kick_hold_steps': args.kick_hold_steps,
+      'wide_practice_fraction': args.wide_practice_fraction,
       'adr_probe_refresh_interval': args.adr_probe_refresh_interval,
       'adr_probe_refresh_margin': args.adr_probe_refresh_margin,
       'bot_check_interval': args.bot_check_interval,

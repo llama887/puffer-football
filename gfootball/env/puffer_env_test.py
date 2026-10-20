@@ -317,6 +317,64 @@ class PufferEnvTest(absltest.TestCase):
     finally:
       env.close()
 
+  def test_kick_hold_and_wide_practice_reach_the_engine(self):
+    """kick_hold_steps holds a policy's kick press for that many steps in
+    what the engine receives; wide_practice_fraction draws training
+    ball_lateral over +- WIDE_PRACTICE_REACHES one-kick reaches and marks
+    the episode.  Both are off by default and refuse bad values."""
+    from gfootball.env import kick_hold
+
+    class Recording:
+      def __init__(self, wrapped):
+        self.wrapped, self.sent = wrapped, []
+
+      def step(self, actions):
+        self.sent.append(np.asarray(actions).copy())
+        return self.wrapped.step(actions)
+
+      def __getattr__(self, name):
+        return getattr(self.wrapped, name)
+
+    shot = kick_hold.ACTION_NAMES.index('shot')
+    idle = kick_hold.ACTION_NAMES.index('idle')
+    for steps, expected in ((1, [shot, idle, idle, idle]),
+                            (3, [shot, shot, shot, idle])):
+      env = puffer_env.FootballPufferEnv(
+          frame_stack=1, seed=5, adr_shared=adr.shared_ranges(),
+          kick_hold_steps=steps)
+      try:
+        env.reset()
+        env._engine = Recording(env._engine)
+        for first in (True, False, False, False):
+          actions = np.full(22, idle, dtype=np.int32)
+          if first:
+            actions[3] = shot
+          env.step(actions)
+        self.assertEqual([int(a[3]) for a in env._engine.sent[:4]], expected)
+        self.assertTrue(all(int(a[4]) == idle for a in env._engine.sent[:4]))
+      finally:
+        env.close()
+    with self.assertRaisesRegex(ValueError, 'kick hold'):
+      puffer_env.FootballPufferEnv(kick_hold_steps=6)
+    with self.assertRaisesRegex(ValueError, 'wide_practice_fraction'):
+      puffer_env.FootballPufferEnv(wide_practice_fraction=1.5)
+    width = adr.WIDE_PRACTICE_REACHES * adr.one_kick_reach(
+        adr.REACH_REFERENCE_DISTANCE)
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=3, adr_shared=adr.shared_ranges(),
+        wide_practice_fraction=1.0)
+    try:
+      draws = []
+      for _ in range(12):
+        env.reset()
+        self.assertTrue(env._wide_practice)
+        draws.append(env._adr_values['ball_lateral'])
+      self.assertTrue(all(abs(y) <= width for y in draws))
+      self.assertGreater(max(abs(y) for y in draws), adr.one_kick_reach(0.1))
+      self.assertEqual(env._adr_info()['wide_practice'], 1.0)
+    finally:
+      env.close()
+
   def test_adr_values_build_the_scene_they_describe(self):
     """With adr.VALUES the scene comes from explicit settings.
 

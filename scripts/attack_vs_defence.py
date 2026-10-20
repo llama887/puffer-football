@@ -51,6 +51,7 @@ import numpy as np
 import gfootball.env as football_env
 from gfootball import adr
 from gfootball.env import defence
+from gfootball.env import kick_hold
 from gfootball.env import entity_observation
 from gfootball.env import wrappers
 from gfootball.examples.train_puffer import ACTION_NAMES
@@ -114,6 +115,10 @@ def main():
   parser.add_argument('--adr-log', default=None)
   parser.add_argument('--episodes', type=int, default=64)
   parser.add_argument('--seed', type=int, default=0)
+  parser.add_argument('--kick-hold', type=int, default=1,
+                      help='one attacking kick press counts as this many held '
+                           'steps, as in training with --kick-hold-steps '
+                           '(gfootball/env/kick_hold.py)')
   parser.add_argument('--video-dir', default=None)
   parser.add_argument('--output', required=True)
   args = parser.parse_args()
@@ -165,6 +170,7 @@ def main():
       sticky.fill(0)
       held = scene.held_directions
       attacking_side.start_episode()
+      hold = kick_hold.KickHold(11, args.kick_hold)
       if defending_side is not None:
         defending_side.start_episode()
       attacking_left = scene.attacking_left
@@ -182,6 +188,9 @@ def main():
         frames = wrappers.Simple115StateWrapper.convert_observation(views, True)
         actions = np.zeros(22, np.int64)
         actions[attack] = attacking_side.act(rows[attack], frames[attack])
+        held_attack = actions[attack]
+        hold.apply(held_attack)
+        actions[attack] = held_attack
         if defending_side is not None:
           actions[defend] = defending_side.act(rows[defend], frames[defend])
         # A loose-ball ADR scene opens with held directions pressed, as in

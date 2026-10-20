@@ -32,6 +32,7 @@ import numpy as np
 import gfootball.env as football_env
 from gfootball import adr
 from gfootball.env import defence
+from gfootball.env import kick_hold
 from gfootball.env import entity_observation
 from gfootball.env import wrappers
 from gfootball.examples.train_puffer import ACTION_NAMES
@@ -136,6 +137,9 @@ def main():
   parser.add_argument('--distance', type=float, required=True)
   parser.add_argument('--episodes', type=int, default=40)
   parser.add_argument('--seed', type=int, default=4242)
+  parser.add_argument('--kick-hold', type=int, default=1,
+                      help='one attacking kick press counts as this many held '
+                           'steps (gfootball/env/kick_hold.py)')
   parser.add_argument('--output', required=True)
   args = parser.parse_args()
   bot = args.defence.startswith('bot:')
@@ -183,6 +187,7 @@ def main():
       held = scene.held_directions
       sticky.fill(0)
       attack.start_episode()
+      hold = kick_hold.KickHold(11, args.kick_hold)
       done, step, reward = False, 0, 0.0
       path, owners, carrier = [], [], []
       keeper_had, defender_had = False, False
@@ -205,6 +210,10 @@ def main():
           actions[:11] = attack.act(first)
         else:
           actions[:11] = attack.act(rows[:11], frames[:11])
+        if not args.scripted:
+          attack_actions = actions[:11]
+          hold.apply(attack_actions)
+          actions[:11] = attack_actions
         if args.kick_to_shot:
           team_now = np.asarray(first['left_team'], float)
           at_ball = (player if team == 0 else int(np.argmin(

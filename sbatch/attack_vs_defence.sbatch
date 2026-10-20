@@ -42,4 +42,4 @@ cd "$REPO"
 "$ENV_PREFIX/bin/python" -u scripts/attack_vs_defence.py \
   --checkpoint "$CHECKPOINT" --defence "$DEFENCE" --scene "$SCENE" \
   ${ADR_LOG:+--adr-log "$ADR_LOG"} --episodes "${EPISODES:-128}" \
-  --seed "${SEED:-4242}" "${VIDEO_ARGS[@]}" --output "$OUT/$LABEL.json"
+  --seed "${SEED:-4242}" --kick-hold "${KICK_HOLD:-1}" "${VIDEO_ARGS[@]}" --output "$OUT/$LABEL.json"

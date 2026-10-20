@@ -91,7 +91,14 @@ PLAYER_POTENTIAL_FADE_SPEED=${PLAYER_POTENTIAL_FADE_SPEED:-0}
 # distance (gfootball/adr.py ball_y), so the lateral edge means the same
 # difficulty near the goal and far from it.  'absolute' (the default): y is
 # ball_lateral.
-ADR_ARGS=(--lateral-scaling "${LATERAL_SCALING:-absolute}"
+# KICK_HOLD_STEPS=k: one kick press counts as k held steps (kick power; 1 =
+# the engine's single-step press, ~0.15 of full power; 5 = ~0.63;
+# gfootball/env/kick_hold.py).  WIDE_PRACTICE_FRACTION=f: that share of
+# training episodes draws ball_lateral over +-1.6 one-kick reaches, so balls a
+# single kick cannot score from are practised.
+ADR_ARGS=(--kick-hold-steps "${KICK_HOLD_STEPS:-1}"
+          --wide-practice-fraction "${WIDE_PRACTICE_FRACTION:-0}"
+          --lateral-scaling "${LATERAL_SCALING:-absolute}"
           --adr-probe-fraction "${ADR_PROBE_FRACTION:-0.2}"
           --adr-buffer-size "${ADR_BUFFER_SIZE:-64}"
           --adr-low-threshold "${ADR_LOW_THRESHOLD:-0.3}"

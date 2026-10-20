@@ -64,6 +64,13 @@ ONE_KICK_SLOPE = 0.49
 REACH_REFERENCE_DISTANCE = 0.10
 
 
+# Wide practice (FootballPufferEnv wide_practice_fraction): ball_lateral
+# drawn uniformly over +- this many one-kick reaches at the reference
+# distance, so about 40% of those scenes are beyond one kick (with 'reach'
+# scaling, at every distance).
+WIDE_PRACTICE_REACHES = 1.6
+
+
 def one_kick_reach(distance):
   """The widest |y| one straight or diagonal kick scores from, at `distance`
   from the attacked goal line."""

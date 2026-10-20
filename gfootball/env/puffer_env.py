@@ -11,6 +11,7 @@ import pufferlib.vector
 import gfootball.env as football_env
 from gfootball import adr
 from gfootball.env import defence
+from gfootball.env import kick_hold
 from gfootball.env import entity_observation
 from gfootball.env import football_action_set
 from gfootball.env import wrappers
@@ -226,7 +227,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                observation='simple115', player_potential_fade_speed=0.0,
                adr_shared=None, adr_probe_fraction=0.0,
                adr_probe_defence=defence.RANDOM, bot_difficulty=None,
-               attacking_team=None, lateral_scaling='absolute'):
+               attacking_team=None, lateral_scaling='absolute',
+               kick_hold_steps=1, wide_practice_fraction=0.0):
     if frame_stack not in (1, 4):
       raise ValueError('frame_stack must be 1 or 4')
     # 'simple115': simple115v2 made egocentric (and sorted); 'entities': the
@@ -241,6 +243,16 @@ class FootballPufferEnv(pufferlib.PufferEnv):
           adr.LATERAL_SCALINGS))
     # How the scenario places the ball for a ball_lateral (adr.ball_y).
     self._lateral_scaling = lateral_scaling
+    # One kick press counts as kick_hold_steps held steps (kick power,
+    # gfootball/env/kick_hold.py), for the rows the caller acts for.
+    self._kick_hold = kick_hold.KickHold(22, kick_hold_steps)
+    # Training (non-probe) episodes with ball_lateral drawn over
+    # +- adr.WIDE_PRACTICE_REACHES one-kick reaches, so the policy practises
+    # balls a single kick cannot score from.
+    if not 0 <= wide_practice_fraction <= 1:
+      raise ValueError('wide_practice_fraction must be in [0, 1]')
+    self._wide_practice_fraction = float(wide_practice_fraction)
+    self._wide_practice = False
     # Directions to press on the first step of an episode with held players.
     self._warmup_actions = None
     if not 0 <= adr_probe_fraction <= 1:
@@ -435,6 +447,16 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       self._adr_probe = (index, edge)
     else:
       self._adr_values = self._adr.sample(self._episode_rng)
+    self._wide_practice = False
+    # Drawn only when enabled, so runs without it keep their sequence.
+    if (self._adr_probe is None and self._wide_practice_fraction > 0 and
+        self._episode_rng.random() < self._wide_practice_fraction):
+      width = adr.WIDE_PRACTICE_REACHES * adr.one_kick_reach(
+          adr.REACH_REFERENCE_DISTANCE)
+      self._adr_values['ball_lateral'] = float(
+          self._episode_rng.uniform(-width, width))
+      self._wide_practice = True
+    self._kick_hold.reset()
     probe = self._adr_probe is not None
     self._bot_episode = self._probe_bot if probe else self._frozen_bot
     self._engine = self._bot_engine() if self._bot_episode else self._env
@@ -479,7 +501,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     edge it tested (-1 if none) and every setting it was played with."""
     index, edge = self._adr_probe if self._adr_probe else (-1, -1)
     info = {'adr_probe': float(self._adr_probe is not None),
-            'adr_parameter': float(index), 'adr_edge': float(edge)}
+            'adr_parameter': float(index), 'adr_edge': float(edge),
+            'wide_practice': float(self._wide_practice)}
     for name, value in self._adr_values.items():
       info['adr_' + name] = float(value)
     return info
@@ -571,6 +594,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
               casting='unsafe')
     actions = self._step_actions
     actions[~episode_active_mask] = 0
+    self._kick_hold.apply(actions, controlled=episode_active_mask)
     if self._episode_defence is not None:
       actions[self._defending_rows()] = self._defence_actions
     warmup = self._warmup_actions is not None

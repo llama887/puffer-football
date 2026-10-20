@@ -561,6 +561,29 @@ def test_reach_scaling_trains_and_bot_checks_but_never_test_difficulties():
   assert [p['lateral_scaling'] for p in pools.built] == ['absolute', 'reach']
 
 
+def test_kick_hold_reaches_evaluation_and_wide_practice_stays_in_training():
+  """Both default off; the kick hold is part of how the policy acts, so
+  every evaluation pool gets it, while wide practice is a training
+  distribution the pools never see."""
+  from gfootball import adr
+  from gfootball.examples import train_puffer
+  defaults = build_parser().parse_args([])
+  assert defaults.kick_hold_steps == 1 and defaults.wide_practice_fraction == 0
+  args = build_parser().parse_args([
+      '--kick-hold-steps', '5', '--wide-practice-fraction', '0.2',
+      '--evaluation-difficulties', '0.5'])
+  pools = _RecordingPools()
+  evaluator = Evaluator(args, make_pool=pools)
+  with patch.object(train_puffer, 'evaluate_episodes',
+                    lambda *a, **k: {'success_rate': 0.5}):
+    evaluator.score(None, 0.5, 'idle')
+    evaluator.score_ranges(None, adr.AutomaticDomainRandomization().ranges(),
+                           'bot', 16)
+  for kwargs in pools.built:
+    assert kwargs['kick_hold_steps'] == 5
+    assert 'wide_practice_fraction' not in kwargs
+
+
 def test_evaluation_needs_two_workers():
   """Evaluation pools are asynchronous, which needs at least two workers."""
   args = build_parser().parse_args(['--evaluation-workers', '1'])
