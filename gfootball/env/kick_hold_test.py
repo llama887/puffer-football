@@ -64,6 +64,29 @@ def test_holds_stop_before_the_engine_fires_a_kick_by_itself():
     raise AssertionError('steps={} must be refused'.format(steps))
 
 
+def test_power_kicks_hold_full_power_while_default_kicks_stay_quick():
+  """With power_kicks, a power action sends its base kick for MAX_STEPS
+  steps; a default kick stays one press; the engine never sees an action
+  past the 19 default ones."""
+  names = kick_hold.action_names(power_kicks=True)
+  assert len(names) == kick_hold.BASE_ACTION_COUNT + 4
+  assert kick_hold.action_names() == kick_hold.ACTION_NAMES
+  power_shot = names.index('power_shot')
+  hold = kick_hold.KickHold(2, steps=1, power_kicks=True)
+  sent = []
+  for step in range(kick_hold.MAX_STEPS + 1):
+    actions = np.array([power_shot if step == 0 else A['idle'],
+                        A['shot'] if step == 0 else A['idle']])
+    hold.apply(actions)
+    sent.append(actions.tolist())
+  assert [s[0] for s in sent] == [A['shot']] * kick_hold.MAX_STEPS + [A['idle']]
+  assert [s[1] for s in sent] == [A['shot']] + [A['idle']] * kick_hold.MAX_STEPS
+  for name in kick_hold.POWER_ACTION_NAMES:
+    actions = np.array([names.index(name)])
+    kick_hold.to_base(actions)
+    assert kick_hold.ACTION_NAMES[actions[0]] == name[len('power_'):]
+
+
 if __name__ == '__main__':
   for test_name, test in sorted(globals().items()):
     if test_name.startswith('test_'):

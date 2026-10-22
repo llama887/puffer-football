@@ -29,6 +29,7 @@ from gfootball import adr
 from gfootball.env.defence import BOT as BOT_DEFENCE
 from gfootball.env.defence import IDLE as IDLE_DEFENCE
 from gfootball.env.defence import RANDOM as RANDOM_DEFENCE
+from gfootball.env import kick_hold
 from gfootball.env.puffer_env import make_vector_env
 from gfootball.env import football_action_set
 # Re-exported: scripts and tests import the policy from this module.
@@ -209,8 +210,10 @@ def evaluate_episodes(policy, vecenv, episodes, seed, device,
         if len(taken[match]) >= quota:
           continue
         rows = active_rows[position]
+        # Power kicks count as their base kick.
         current_actions[match] += np.bincount(
-            match_actions[position][rows], minlength=len(ACTION_NAMES))
+            kick_hold.to_base(match_actions[position][rows].copy()),
+            minlength=len(ACTION_NAMES))
         current_logits[match].append(match_logits[position][rows])
       vecenv.send(actions.cpu().numpy())
   finally:
@@ -1097,7 +1100,8 @@ class Evaluator:
           attacking_team='left', bot_difficulty=self._bot_difficulty,
           lateral_scaling=lateral_scaling,
           # Part of how the policy's actions act, so evaluation keeps it.
-          kick_hold_steps=args.kick_hold_steps),
+          kick_hold_steps=args.kick_hold_steps,
+          power_kicks=args.power_kicks),
           adr.AutomaticDomainRandomization(shared=shared))
     return self._pools[key]
 
@@ -1299,6 +1303,12 @@ def build_parser():
                            '(kick power; 1 = as the engine has it, 5 = '
                            'about full power; gfootball/env/kick_hold.py). '
                            'Evaluation pools use it too')
+  parser.add_argument('--power-kicks', action=argparse.BooleanOptionalAction,
+                      default=False,
+                      help='add four power-kick actions (each holds its kick '
+                           'for full power) next to the default quick kicks; '
+                           '23 actions instead of 19 (gfootball/env/'
+                           'kick_hold.py).  Evaluation pools use them too')
   parser.add_argument('--wide-practice-fraction', type=float, default=0.0,
                       help='share of training (non-probe) episodes whose '
                            'ball_lateral is drawn over +- 1.6 one-kick '
@@ -1594,6 +1604,7 @@ def main():
       bot_difficulty=bot_shared,
       lateral_scaling=args.lateral_scaling,
       kick_hold_steps=args.kick_hold_steps,
+      power_kicks=args.power_kicks,
       wide_practice_fraction=args.wide_practice_fraction,
       frozen_defence_horizon=defence_memory_window(args))
   # The launcher exports OMP_NUM_THREADS=1 so the env workers do not each
@@ -1627,6 +1638,7 @@ def main():
       'adr_probe_defence': args.adr_probe_defence,
       'lateral_scaling': args.lateral_scaling,
       'kick_hold_steps': args.kick_hold_steps,
+      'power_kicks': args.power_kicks,
       'wide_practice_fraction': args.wide_practice_fraction,
       'adr_probe_refresh_interval': args.adr_probe_refresh_interval,
       'adr_probe_refresh_margin': args.adr_probe_refresh_margin,

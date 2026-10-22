@@ -187,7 +187,8 @@ def main():
       held = scene.held_directions
       sticky.fill(0)
       attack.start_episode()
-      hold = kick_hold.KickHold(11, args.kick_hold)
+      hold = kick_hold.KickHold(11, args.kick_hold,
+                                power_kicks=True)
       done, step, reward = False, 0, 0.0
       path, owners, carrier = [], [], []
       keeper_had, defender_had = False, False

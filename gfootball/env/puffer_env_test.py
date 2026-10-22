@@ -375,6 +375,52 @@ class PufferEnvTest(absltest.TestCase):
     finally:
       env.close()
 
+  def test_power_kicks_extend_the_action_space_but_not_the_engine(self):
+    """power_kicks adds four actions; a power shot reaches the engine as a
+    shot held for kick_hold.MAX_STEPS steps, a plain shot as one step, and
+    every engine action stays one of the 19 default ones."""
+    from gfootball.env import kick_hold
+
+    class Recording:
+      def __init__(self, wrapped):
+        self.wrapped, self.sent = wrapped, []
+
+      def step(self, actions):
+        self.sent.append(np.asarray(actions).copy())
+        return self.wrapped.step(actions)
+
+      def __getattr__(self, name):
+        return getattr(self.wrapped, name)
+
+    plain = puffer_env.FootballPufferEnv(frame_stack=1, seed=5,
+                                         adr_shared=adr.shared_ranges())
+    self.assertEqual(plain.single_action_space.n, kick_hold.BASE_ACTION_COUNT)
+    plain.close()
+    names = kick_hold.action_names(power_kicks=True)
+    env = puffer_env.FootballPufferEnv(frame_stack=1, seed=5,
+                                       adr_shared=adr.shared_ranges(),
+                                       power_kicks=True)
+    try:
+      self.assertEqual(env.single_action_space.n, len(names))
+      env.reset()
+      env._engine = Recording(env._engine)
+      shot, idle = names.index('shot'), names.index('idle')
+      for step in range(kick_hold.MAX_STEPS + 1):
+        actions = np.full(22, idle, dtype=np.int32)
+        if step == 0:
+          actions[3] = names.index('power_shot')
+          actions[4] = shot
+        env.step(actions)
+      sent = env._engine.sent[:kick_hold.MAX_STEPS + 1]
+      self.assertEqual([int(a[3]) for a in sent],
+                       [shot] * kick_hold.MAX_STEPS + [idle])
+      self.assertEqual([int(a[4]) for a in sent],
+                       [shot] + [idle] * kick_hold.MAX_STEPS)
+      self.assertTrue(all(int(a.max()) < kick_hold.BASE_ACTION_COUNT
+                          for a in sent))
+    finally:
+      env.close()
+
   def test_adr_values_build_the_scene_they_describe(self):
     """With adr.VALUES the scene comes from explicit settings.
 

@@ -96,7 +96,14 @@ PLAYER_POTENTIAL_FADE_SPEED=${PLAYER_POTENTIAL_FADE_SPEED:-0}
 # gfootball/env/kick_hold.py).  WIDE_PRACTICE_FRACTION=f: that share of
 # training episodes draws ball_lateral over +-1.6 one-kick reaches, so balls a
 # single kick cannot score from are practised.
-ADR_ARGS=(--kick-hold-steps "${KICK_HOLD_STEPS:-1}"
+# POWER_KICKS=1 adds four power-kick actions (full-power kicks) next to the
+# default quick ones, 23 actions instead of 19.
+POWER_KICK_ARGS=(--no-power-kicks)
+if [[ ${POWER_KICKS:-0} == 1 ]]; then
+  POWER_KICK_ARGS=(--power-kicks)
+fi
+ADR_ARGS=("${POWER_KICK_ARGS[@]}"
+          --kick-hold-steps "${KICK_HOLD_STEPS:-1}"
           --wide-practice-fraction "${WIDE_PRACTICE_FRACTION:-0}"
           --lateral-scaling "${LATERAL_SCALING:-absolute}"
           --adr-probe-fraction "${ADR_PROBE_FRACTION:-0.2}"

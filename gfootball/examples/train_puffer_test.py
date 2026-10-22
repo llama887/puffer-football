@@ -584,6 +584,36 @@ def test_kick_hold_reaches_evaluation_and_wide_practice_stays_in_training():
     assert 'wide_practice_fraction' not in kwargs
 
 
+def test_power_kicks_are_opt_in_reach_evaluation_and_load_either_head():
+  """--power-kicks defaults off and reaches every evaluation pool; a saved
+  snapshot loads with its own action head whatever the match exposes."""
+  import tempfile
+  from gfootball import adr
+  from gfootball.env import kick_hold
+  from gfootball.env.puffer_policy import load_frozen_policy
+  from gfootball.examples import train_puffer
+  assert build_parser().parse_args([]).power_kicks is False
+  args = build_parser().parse_args(['--power-kicks',
+                                    '--evaluation-difficulties', '0.5'])
+  pools = _RecordingPools()
+  evaluator = Evaluator(args, make_pool=pools)
+  with patch.object(train_puffer, 'evaluate_episodes',
+                    lambda *a, **k: {'success_rate': 0.5}):
+    evaluator.score(None, 0.5, 'idle')
+    evaluator.score_ranges(None, adr.AutomaticDomainRandomization().ranges(),
+                           'bot', 16)
+  assert all(kwargs['power_kicks'] is True for kwargs in pools.built)
+  base, power = _env(), _env()
+  power.single_action_space = gymnasium.spaces.Discrete(
+      len(kick_hold.action_names(power_kicks=True)))
+  with tempfile.TemporaryDirectory() as directory:
+    for saved, other in ((base, power), (power, base)):
+      path = directory + '/snapshot.pt'
+      save_policy_snapshot(FootballPolicy(saved, hidden_size=16), path)
+      loaded = load_frozen_policy(path, other)
+      assert loaded.actor.out_features == saved.single_action_space.n
+
+
 def test_evaluation_needs_two_workers():
   """Evaluation pools are asynchronous, which needs at least two workers."""
   args = build_parser().parse_args(['--evaluation-workers', '1'])

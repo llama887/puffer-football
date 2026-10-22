@@ -395,10 +395,13 @@ def load_frozen_policy(path, env):
   state_dict = torch.load(path, map_location='cpu', weights_only=True)
   # Built for the observation the snapshot was trained on, which can differ
   # from `env`'s (a simple115 opponent in an entity-observation match).
+  # Its action head too: 19 default actions, or 23 with power kicks.
+  actions = (int(state_dict['actor.weight'].shape[0])
+             if 'actor.weight' in state_dict else env.single_action_space.n)
   spaces = SimpleNamespace(
       single_observation_space=SimpleNamespace(
           shape=tuple(state_dict['normalizer.mean'].shape)),
-      single_action_space=env.single_action_space)
+      single_action_space=SimpleNamespace(n=actions))
   policy = FootballPolicy(
       spaces, hidden_size=hidden_size_from_state_dict(state_dict),
       network=network_from_state_dict(state_dict))

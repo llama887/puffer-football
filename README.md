@@ -354,7 +354,14 @@ on the next `k - 1` steps whatever it chooses (its direction is sticky, so
 the aim holds); 5, the most before the engine fires a held kick by itself,
 gives about 0.63.  The evaluation pools, `scripts/attack_vs_defence.py
 --kick-hold` and the trace script use the same rule
-(`gfootball/env/kick_hold.py`).  `WIDE_PRACTICE_FRACTION=f` draws that share
+(`gfootball/env/kick_hold.py`).  Forcing every kick to wait `k` steps cost
+more than it gained against trained defenders (2026-10-21, `pr3-hold`), so
+`POWER_KICKS=1` instead adds four actions after the 19 default ones
+(`power_long_pass`, `power_high_pass`, `power_short_pass`, `power_shot`, 23
+actions in all): each presses its kick for 5 held steps (full power) while
+the default kicks stay quick single presses, so the policy chooses.  The
+engine only ever receives the 19 default actions, snapshots load with their
+own action head, and the scoring scripts handle either.  `WIDE_PRACTICE_FRACTION=f` draws that share
 of training (non-probe) episodes' `ball_lateral` over ±1.6 one-kick reaches
 (`adr.WIDE_PRACTICE_REACHES`), so balls one kick cannot score from are
 practised whatever the lateral range; infos mark them `wide_practice`.

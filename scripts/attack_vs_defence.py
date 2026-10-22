@@ -170,7 +170,8 @@ def main():
       sticky.fill(0)
       held = scene.held_directions
       attacking_side.start_episode()
-      hold = kick_hold.KickHold(11, args.kick_hold)
+      hold = kick_hold.KickHold(11, args.kick_hold,
+                                power_kicks=True)
       if defending_side is not None:
         defending_side.start_episode()
       attacking_left = scene.attacking_left
