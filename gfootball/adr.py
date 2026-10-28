@@ -23,6 +23,13 @@ one step:
 Ranges therefore grow where the policy copes and shrink where it does not,
 each setting on its own.
 
+The `opponent` setting is a range of indices into a pool of saved snapshots
+of the learner (the probe defence 'pool', see FootballPufferEnv), oldest 0.
+Its upper limit is the newest snapshot saved so far (shared_opponent_count,
+which the trainer raises as it saves them) rather than a fixed maximum, and
+it is drawn with more weight on the newest end of its range (`recency`).
+Without a pool it stays at snapshot 0 and is never probed.
+
 The ranges all start at the start scene (a carrier at the ball 0.1 from the
 goal line, one blocker): single points, except ball_lateral, which starts
 wider than the goal posts so the carrier has to angle in from the first
@@ -108,7 +115,12 @@ PARAMETERS = (
     ADRParameter('formation', 0.0, 1.0, 0.0, 0.05),
     # Share of outfield players that start holding a random direction.
     ADRParameter('held_share', 0.0, 1.0, 0.0, 0.1),
+    # Which saved snapshot of our own policy defends a probe (probe defence
+    # 'pool'), oldest 0.  The upper limit is the newest saved snapshot
+    # (shared_opponent_count), not `maximum`.
+    ADRParameter('opponent', 0.0, 0.0, 0.0, 1.0),
 )
+OPPONENT = 'opponent'
 PARAMETER_INDEX = {parameter.name: i for i, parameter in enumerate(PARAMETERS)}
 # Widths below this count as this for the entropy, so a point is finite.
 _ENTROPY_FLOOR = 1e-3
@@ -119,6 +131,13 @@ def _uniform_values(ranges, rng):
   return {parameter.name: float(rng.uniform(low, high)) if high > low
           else float(low)
           for parameter, (low, high) in zip(PARAMETERS, ranges)}
+
+
+def shared_opponent_count():
+  """How many opponent snapshots the pool holds, in shared memory: the
+  trainer raises it after saving each one, every randomizer reads it as the
+  opponent setting's upper limit (count - 1).  Starts at 1 (snapshot 0)."""
+  return multiprocessing.RawValue('i', 1)
 
 
 def shared_ranges():
@@ -143,7 +162,8 @@ class AutomaticDomainRandomization:
 
   def __init__(self, shared=None, buffer_size=64, low_threshold=0.3,
                high_threshold=0.6, rule='absolute', significance=0.05,
-               min_improvement=0.15, patience=0):
+               min_improvement=0.15, patience=0, opponents=None,
+               recency=3.0):
     if not 0 <= low_threshold < high_threshold <= 1:
       raise ValueError('need 0 <= low_threshold < high_threshold <= 1')
     if buffer_size < 1:
@@ -156,6 +176,8 @@ class AutomaticDomainRandomization:
       raise ValueError('min_improvement must be in [0, 1]')
     if patience < 0:
       raise ValueError('patience must be non-negative (0: off)')
+    if recency <= 0:
+      raise ValueError('recency must be positive')
     self._shared = shared if shared is not None else shared_ranges()
     self._ranges = np.frombuffer(self._shared, dtype=np.float64).reshape(
         len(PARAMETERS), 2)
@@ -166,6 +188,10 @@ class AutomaticDomainRandomization:
     # One-sided z a difference must exceed to count as significant.
     self._critical_z = statistics.NormalDist().inv_cdf(1.0 - significance)
     self._min_improvement = float(min_improvement)
+    # The opponent pool's size (shared_opponent_count) or None without one,
+    # and how strongly opponents lean toward the newest snapshots.
+    self._opponents = opponents
+    self._recency = float(recency)
     self._patience = int(patience)
     self._buffers = [[[], []] for _ in PARAMETERS]
     # Per edge: the last full tally's average, and (relative rule) the
@@ -183,11 +209,20 @@ class AutomaticDomainRandomization:
     """A copy of the current [low, high] per setting, in PARAMETERS order."""
     return self._ranges.copy()
 
+  def _maximum(self, index):
+    """A setting's upper limit: its `maximum`, except the opponent's, which
+    is the newest saved snapshot (0 without a pool)."""
+    parameter = PARAMETERS[index]
+    if parameter.name == OPPONENT:
+      return (float(max(0, self._opponents.value - 1)) if self._opponents
+              else 0.0)
+    return parameter.maximum
+
   def set_range(self, name, low, high):
     """Set one range directly (tests and restarts), clamped to its limits."""
     parameter = PARAMETERS[PARAMETER_INDEX[name]]
     low = max(parameter.minimum, float(low))
-    high = min(parameter.maximum, float(high))
+    high = min(self._maximum(PARAMETER_INDEX[name]), float(high))
     if low > high:
       raise ValueError('low must not exceed high')
     self._ranges[PARAMETER_INDEX[name]] = (low, high)
@@ -209,16 +244,34 @@ class AutomaticDomainRandomization:
           start_high + difficulty * (parameter.maximum - start_high))
 
   def sample(self, rng):
-    """Values for a training episode: each setting uniform in its range."""
-    return _uniform_values(self.ranges(), rng)
+    """Values for a training episode: each setting uniform in its range
+    (the opponent leaning toward its newest snapshots)."""
+    ranges = self.ranges()
+    values = _uniform_values(ranges, rng)
+    values[OPPONENT] = self._opponent(ranges, rng)
+    return values
+
+  def _opponent(self, ranges, rng):
+    """A whole snapshot index in the opponent range, newest favoured: the
+    position in the range is u ** (1 / recency) of the way up (recency 3:
+    about 70% from the newest third)."""
+    low, high = ranges[PARAMETER_INDEX[OPPONENT]]
+    count = int(round(high - low)) + 1
+    position = min(count - 1, int(
+        rng.uniform(0.0, 1.0) ** (1.0 / self._recency) * count))
+    return float(low + position)
 
   def sample_probe(self, rng):
     """Values for a probe episode, and which setting and edge it tests.
 
     One setting, chosen uniformly, is pinned to its lower or upper edge
-    (also chosen uniformly); the rest are sampled as for training.
+    (also chosen uniformly); the rest are sampled as for training.  The
+    opponent setting takes part only once the pool holds more than one
+    snapshot.
     """
-    index = int(rng.integers(len(PARAMETERS)))
+    candidates = [i for i, parameter in enumerate(PARAMETERS)
+                  if parameter.name != OPPONENT or self._maximum(i) > 0]
+    index = candidates[int(rng.integers(len(candidates)))]
     edge = int(rng.integers(2))
     return self.sample_pinned(rng, index, edge), index, edge
 
@@ -233,6 +286,7 @@ class AutomaticDomainRandomization:
     """
     ranges = self.ranges()
     values = _uniform_values(ranges, rng)
+    values[OPPONENT] = self._opponent(ranges, rng)
     values[PARAMETERS[index].name] = float(ranges[index][edge])
     return values
 
@@ -316,7 +370,7 @@ class AutomaticDomainRandomization:
     # Moving in stops at the start range; an edge already inside it (set by
     # hand or loaded from an older run) stays put rather than jump out.
     if edge == UPPER:
-      high = (min(parameter.maximum, high + parameter.step) if outward
+      high = (min(self._maximum(index), high + parameter.step) if outward
               else max(low, min(high, start_high), high - parameter.step))
     else:
       low = (max(parameter.minimum, low - parameter.step) if outward
@@ -352,6 +406,8 @@ class AutomaticDomainRandomization:
     before the first) and the relative rule's count of tallies in a row
     without a significant gain (`.../<edge>_stale`)."""
     metrics = {'adr/entropy': self.entropy()}
+    if self._opponents is not None:
+      metrics['adr/opponent_snapshots'] = float(self._opponents.value)
     for i, (parameter, (low, high)) in enumerate(zip(PARAMETERS,
                                                      self._ranges)):
       metrics['adr/{}/low'.format(parameter.name)] = float(low)
@@ -364,11 +420,15 @@ class AutomaticDomainRandomization:
     return metrics
 
   def load_metrics(self, metrics):
-    """Set every range from logged metrics (a training log's ADR line)."""
+    """Set every range from logged metrics (a training log's ADR line); a
+    setting missing from an older log keeps its start range."""
     for parameter in PARAMETERS:
+      start_low, start_high = parameter.start_range
       self.set_range(parameter.name,
-                     metrics['adr/{}/low'.format(parameter.name)],
-                     metrics['adr/{}/high'.format(parameter.name)])
+                     metrics.get('adr/{}/low'.format(parameter.name),
+                                 start_low),
+                     metrics.get('adr/{}/high'.format(parameter.name),
+                                 start_high))
 
 
 def shared_bot_difficulty():

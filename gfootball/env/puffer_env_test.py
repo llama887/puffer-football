@@ -523,6 +523,54 @@ class PufferEnvTest(absltest.TestCase):
     finally:
       env.close()
 
+  def test_pool_probes_are_defended_by_the_snapshot_the_opponent_setting_picks(
+      self):
+    """With adr_probe_defence 'pool' a probe episode is defended by the
+    saved snapshot its `opponent` value names (opponent_dir/
+    opponent_<index>.pt), rows hidden; a new range applies from the next
+    episode, and the episode reports which opponent it played."""
+    import os
+    spaces = SimpleNamespace(
+        single_observation_space=gymnasium.spaces.Box(
+            low=-1, high=1, shape=(115,), dtype=np.float32),
+        single_action_space=gymnasium.spaces.Discrete(19))
+
+    def save_always(action, path):
+      policy = FootballPolicy(spaces, hidden_size=16)
+      with torch.no_grad():
+        policy.actor.weight.zero_()
+        policy.actor.bias.fill_(-50.0)
+        policy.actor.bias[action] = 50.0
+      save_policy_snapshot(policy, path)
+
+    pool = self.create_tempdir('opponents').full_path
+    save_always(5, os.path.join(pool, puffer_env.opponent_file(0)))
+    save_always(9, os.path.join(pool, puffer_env.opponent_file(1)))
+    shared = adr.shared_ranges()
+    count = adr.shared_opponent_count()
+    count.value = 2
+    ranges = adr.AutomaticDomainRandomization(shared=shared, opponents=count)
+    ranges.set_range(adr.OPPONENT, 1, 1)
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=11, adr_shared=shared, adr_probe_fraction=1.0,
+        adr_probe_defence='pool', opponent_dir=pool, adr_opponents=count)
+    try:
+      observations, _ = env.reset()
+      self.assertFalse(np.any(observations[env._defending_rows()]))
+      np.testing.assert_array_equal(env._defence_actions, np.full(11, 9))
+      ranges.set_range(adr.OPPONENT, 0, 0)
+      infos = []
+      for _ in range(800):
+        _, _, _, _, infos = env.step(np.zeros(22, dtype=np.int32))
+        if infos:
+          break
+      self.assertTrue(infos, 'episode must end')
+      self.assertEqual(infos[0]['adr_opponent'], 1.0)
+      # The next episode (started inside that step) plays snapshot 0.
+      np.testing.assert_array_equal(env._defence_actions, np.full(11, 5))
+    finally:
+      env.close()
+
   def test_adr_probe_defence_snapshot_plays_probes_and_reloads_when_replaced(
       self):
     """With adr_probe_defence set to a snapshot, probe episodes are defended

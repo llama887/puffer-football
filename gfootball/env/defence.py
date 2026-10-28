@@ -33,6 +33,8 @@ import numpy as np
 RANDOM = 'random'
 IDLE = 'idle'
 BOT = 'bot'
+# Probe defence only: the saved snapshot ADR's opponent setting names.
+POOL = 'pool'
 _SIMPLE115 = 115
 # The PolicyPlayer noise stream of a snapshot side: an evaluation pool's
 # match 0 has the evaluation seed, so its defence and the evaluated policy
@@ -48,8 +50,9 @@ class Defence:
                sort_players=True):
     if memory_window is not None and memory_window < 1:
       raise ValueError('memory_window must be positive or None')
-    if spec == BOT:
-      raise ValueError('the bot is played by the env, not by a Defence')
+    if spec in (BOT, POOL):
+      raise ValueError('the bot and the pool are played by the env, not by '
+                       'a Defence')
     self._spec = spec
     self._action_count = int(action_count)
     self._memory_window = memory_window

@@ -427,6 +427,21 @@ window such a defence trained by another run used (0: whole episodes).
 whole run.  Evaluation pools always have the left team attack, as the bot's
 engine must, so every defence is scored on the same scenes.
 
+`ADR_PROBE_DEFENCE=pool` makes the probe opponent an ADR setting instead.
+The learner's starting weights are snapshot 0 of a pool in
+`<run>/checkpoints/opponents/`, and every `OPPONENT_SNAPSHOT_INTERVAL` (1000)
+epochs the learner's current weights are added as the next snapshot
+(`opponent_<index>.pt`; the pool never loses one).  The `opponent` setting is
+a range of snapshot indices, assumed to get stronger with the index.  It
+starts at snapshot 0, can reach up to the newest snapshot, and moves by the
+same `ADR_RULE` as every other range, judged by the probes pinned at its
+edges.  Each probe draws its opponent from the range with more weight on
+the newest end: with `OPPONENT_RECENCY` 3 (1 is uniform) about 70% come from
+its newest third.  It is only probed once the pool holds two snapshots.
+The ADR line adds `adr/opponent/low`, `.../high` and
+`adr/opponent_snapshots`, and each env worker keeps the 8 snapshots it
+loaded most recently.  There is no bot check or refresh with the pool.
+
 To start the probe defence from the October 4 ADR seed-0 final
 (`defences/adr_probe_defence_init.pt`, as the October 7 runs did) instead,
 from the repo root:

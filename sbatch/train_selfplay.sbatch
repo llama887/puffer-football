@@ -94,8 +94,10 @@ PLAYER_POTENTIAL_FADE_SPEED=${PLAYER_POTENTIAL_FADE_SPEED:-0}
 # bot gets harder), 'self' (the learner's starting weights) or a policy
 # file, which the learner replaces once it scores ADR_PROBE_REFRESH_MARGIN
 # more against it than against its own defence (checked every
-# ADR_PROBE_REFRESH_INTERVAL epochs), or 'random' (uniform random defenders,
-# never replaced).  ADR_RULE decides when an edge moves after each tally of
+# ADR_PROBE_REFRESH_INTERVAL epochs), 'pool' (snapshots of the learner, one
+# saved every OPPONENT_SNAPSHOT_INTERVAL epochs; the ADR opponent setting is
+# a range over them, drawn toward its newest end with OPPONENT_RECENCY), or
+# 'random' (uniform random defenders, never replaced).  ADR_RULE decides when an edge moves after each tally of
 # ADR_BUFFER_SIZE probes: 'relative' (the default) compares the tally with
 # the edge's previous one (significance ADR_SIGNIFICANCE): out on a gain of
 # at least ADR_MIN_IMPROVEMENT, in on a significant decline (or, with
@@ -113,6 +115,8 @@ ADR_ARGS=(--adr-probe-fraction "${ADR_PROBE_FRACTION:-0.2}"
           --adr-probe-defence "${ADR_PROBE_DEFENCE:-bot}"
           --adr-probe-refresh-interval "${ADR_PROBE_REFRESH_INTERVAL:-1000}"
           --adr-probe-refresh-margin "${ADR_PROBE_REFRESH_MARGIN:-0.1}"
+          --opponent-snapshot-interval "${OPPONENT_SNAPSHOT_INTERVAL:-1000}"
+          --opponent-recency "${OPPONENT_RECENCY:-3}"
           --bot-check-interval "${BOT_CHECK_INTERVAL:-1000}"
           --bot-check-episodes "${BOT_CHECK_EPISODES:-128}"
           --bot-saturation-bite "${BOT_SATURATION_BITE:-0.2}"

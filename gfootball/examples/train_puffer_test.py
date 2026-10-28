@@ -448,6 +448,59 @@ def test_adr_probe_defence_starts_from_the_learner_or_a_file():
       assert not os.path.exists(path)
 
 
+def test_opponent_pool_saves_a_snapshot_every_interval_and_counts_them():
+  """With --adr-probe-defence pool the trainer keeps a pool of its own
+  snapshots for the ADR opponent setting: snapshot 0 is the starting
+  weights, then one every --opponent-snapshot-interval epochs, each written
+  before the shared count lets probes pick it.  A restarted run carries on
+  with the pool already on disk instead of overwriting it."""
+  import os
+  import tempfile
+  from gfootball.env import puffer_env
+  from gfootball.env.puffer_policy import load_frozen_policy
+  from gfootball.examples import train_puffer
+  torch.manual_seed(0)
+  learner = FootballPolicy(_env(), hidden_size=16).eval()
+  later = FootballPolicy(_env(), hidden_size=16).eval()
+  observations = torch.randn(4, 115)
+
+  def plays_like(path, policy):
+    restored = load_frozen_policy(path, _env())
+    with torch.no_grad():
+      return torch.allclose(restored.forward_eval(observations, {})[0],
+                            policy.forward_eval(observations, {})[0])
+
+  with tempfile.TemporaryDirectory() as directory:
+    args = build_parser().parse_args([
+        '--adr-probe-defence', 'pool', '--data-dir', directory,
+        '--opponent-snapshot-interval', '10'])
+    pool = train_puffer.OpponentPool(args)
+    pool.start(learner)
+    assert pool.count.value == 1
+    assert plays_like(os.path.join(pool.directory,
+                                   puffer_env.opponent_file(0)), learner)
+    for epoch in range(25):
+      pool.save_if_due(epoch, later)
+    assert pool.count.value == 3
+    assert sorted(os.listdir(pool.directory)) == [
+        puffer_env.opponent_file(i) for i in range(3)]
+    assert plays_like(os.path.join(pool.directory,
+                                   puffer_env.opponent_file(2)), later)
+    restarted = train_puffer.OpponentPool(args)
+    restarted.start(later)
+    assert restarted.count.value == 3
+    assert plays_like(os.path.join(pool.directory,
+                                   puffer_env.opponent_file(0)), learner)
+
+
+def test_opponent_pool_flags_default_to_a_snapshot_every_1000_epochs():
+  """Pool snapshots every 1000 epochs by default, drawn with recency 3
+  (about 70% of probes from the newest third of the range)."""
+  defaults = build_parser().parse_args([])
+  assert defaults.opponent_snapshot_interval == 1000
+  assert defaults.opponent_recency == 3.0
+
+
 def test_bot_probes_and_the_bot_check_are_the_default():
   """The built-in bot defends the ADR probes by default; the bot check runs
   every 1000 epochs on 128 episodes, raising the bot after two checks in a
@@ -465,8 +518,8 @@ def test_bot_probes_and_the_bot_check_are_the_default():
 def test_adr_edges_move_on_significant_change_by_default():
   """ADR edges move on changes in probe success from the previous tally
   (relative rule, one-sided z-test at 0.05): out on a significant gain of
-  at least 0.15, in on a significant decline or after 4 tallies without a
-  significant gain; the fixed 0.3/0.6 thresholds remain available as
+  at least 0.15, in on a significant decline (patience, shrinking after
+  tallies without a significant gain, is off by default); the fixed 0.3/0.6 thresholds remain available as
   --adr-rule absolute."""
   defaults = build_parser().parse_args([])
   assert defaults.adr_rule == 'relative'

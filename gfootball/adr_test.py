@@ -69,7 +69,8 @@ def test_training_samples_are_uniform_over_every_current_range():
 
 def test_probe_pins_one_setting_to_one_edge():
   """A probe fixes one randomly chosen setting at its lower or upper edge
-  and samples the rest as usual; settings and edges are chosen evenly."""
+  and samples the rest as usual; settings and edges are chosen evenly
+  (every setting but the opponent, which needs a snapshot pool)."""
   randomizer = _fresh()
   for name in adr.PARAMETER_INDEX:
     randomizer.set_range(name, *_middle_half(name))
@@ -83,8 +84,9 @@ def test_probe_pins_one_setting_to_one_edge():
       low, high = randomizer.ranges()[adr.PARAMETER_INDEX[other]]
       assert low <= value <= high
     chosen[index, edge] += 1
-  expected = 3200 / chosen.size
-  assert np.all(np.abs(chosen - expected) < 0.35 * expected)
+  probed = np.delete(chosen, adr.PARAMETER_INDEX[adr.OPPONENT], axis=0)
+  expected = 3200 / probed.size
+  assert np.all(np.abs(probed - expected) < 0.35 * expected)
 
 
 def test_edges_grow_on_success_and_shrink_on_failure():
@@ -406,6 +408,67 @@ def test_decision_rule_arguments_are_checked():
     except ValueError:
       continue
     raise AssertionError('{} accepted'.format(kwargs))
+
+
+def test_opponent_setting_is_idle_without_a_snapshot_pool():
+  """Without a pool of opponent snapshots the opponent setting stays at
+  snapshot 0, is never probed and is not part of the test difficulty."""
+  randomizer = _fresh()
+  index = adr.PARAMETER_INDEX[adr.OPPONENT]
+  rng = np.random.default_rng(4)
+  probed = {randomizer.sample_probe(rng)[1] for _ in range(2000)}
+  assert index not in probed
+  assert len(probed) == len(adr.PARAMETERS) - 1
+  assert randomizer.sample(rng)[adr.OPPONENT] == 0.0
+  randomizer.set_difficulty(1.0)
+  assert tuple(randomizer.ranges()[index]) == (0.0, 0.0)
+
+
+def test_opponent_range_grows_only_over_saved_snapshots():
+  """The opponent range is a range of snapshot indices; its upper edge can
+  reach the newest saved snapshot and no further, and follows the pool as
+  it grows."""
+  count = adr.shared_opponent_count()
+  assert count.value == 1
+  count.value = 3
+  randomizer = _fresh(buffer_size=1, opponents=count)
+  index = adr.PARAMETER_INDEX[adr.OPPONENT]
+  for _ in range(6):
+    randomizer.record(index, adr.UPPER, 1)
+  assert tuple(randomizer.ranges()[index]) == (0.0, 2.0)
+  count.value = 5
+  for _ in range(6):
+    randomizer.record(index, adr.UPPER, 1)
+  assert tuple(randomizer.ranges()[index]) == (0.0, 4.0)
+  rng = np.random.default_rng(5)
+  assert index in {randomizer.sample_probe(rng)[1] for _ in range(2000)}
+
+
+def test_opponent_sampling_leans_toward_the_newest_snapshots():
+  """Opponents are whole snapshot indices drawn from the range with more
+  weight on the newest: about 70% from its newest third (recency 3), but
+  the oldest still appear."""
+  count = adr.shared_opponent_count()
+  count.value = 9
+  randomizer = _fresh(opponents=count, recency=3.0)
+  randomizer.set_range(adr.OPPONENT, 0, 8)
+  rng = np.random.default_rng(6)
+  draws = np.array([randomizer.sample(rng)[adr.OPPONENT]
+                    for _ in range(6000)])
+  assert np.all(draws == np.round(draws))
+  assert draws.min() == 0 and draws.max() == 8
+  assert abs(np.mean(draws >= 6) - 0.7) < 0.05
+  pinned = randomizer.sample_pinned(rng, adr.PARAMETER_INDEX[adr.OPPONENT],
+                                    adr.LOWER)
+  assert pinned[adr.OPPONENT] == 0.0
+
+
+def test_logs_from_before_the_opponent_setting_still_load():
+  logged = _fresh().metrics()
+  del logged['adr/opponent/low'], logged['adr/opponent/high']
+  reader = _fresh()
+  reader.load_metrics(logged)
+  assert tuple(reader.ranges()[adr.PARAMETER_INDEX[adr.OPPONENT]]) == (0, 0)
 
 
 def test_bot_ladder_starts_easy_and_shares_its_difficulty():

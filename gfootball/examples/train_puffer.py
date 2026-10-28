@@ -28,8 +28,9 @@ import pufferlib.pytorch
 from gfootball import adr
 from gfootball.env.defence import BOT as BOT_DEFENCE
 from gfootball.env.defence import IDLE as IDLE_DEFENCE
+from gfootball.env.defence import POOL as POOL_DEFENCE
 from gfootball.env.defence import RANDOM as RANDOM_DEFENCE
-from gfootball.env.puffer_env import make_vector_env
+from gfootball.env.puffer_env import make_vector_env, opponent_file
 from gfootball.env import football_action_set
 # Re-exported: scripts and tests import the policy from this module.
 from gfootball.env.puffer_policy import (  # noqa: F401
@@ -1226,6 +1227,57 @@ class BotCheck:
     return metrics
 
 
+class OpponentPool:
+  """The learner's own snapshots that defend ADR probes with
+  --adr-probe-defence pool.
+
+  The pool is the ADR `opponent` setting's material (gfootball/adr.py): each
+  probe is defended by the snapshot its opponent value names, the range
+  over snapshot indices grows and shrinks like any other ADR range, and
+  draws lean toward its newest end (--opponent-recency).  Snapshots are
+  assumed to get stronger with training, so a wider range means probes
+  against stronger defences.  Unlike the 'self' probe defence (one file the
+  learner overwrites when it outgrows it, refresh_adr_probe_defence) the
+  pool only ever grows: snapshot 0 is the starting weights, then one more
+  every --opponent-snapshot-interval epochs, files <data-dir>/opponents/
+  opponent_<index>.pt (puffer_env.opponent_file).  `count` is shared with
+  the env workers and the trainer's randomizer, and is raised only after a
+  snapshot is on disk, so no probe asks for a file that is not there yet.
+  """
+
+  def __init__(self, args):
+    if args.opponent_snapshot_interval < 1:
+      raise ValueError('--opponent-snapshot-interval must be positive')
+    if args.opponent_recency <= 0:
+      raise ValueError('--opponent-recency must be positive')
+    self.directory = os.path.join(args.data_dir, 'opponents')
+    self.count = adr.shared_opponent_count()
+    self._interval = args.opponent_snapshot_interval
+
+  def _path(self, index):
+    return os.path.join(self.directory, opponent_file(index))
+
+  def start(self, policy):
+    """Save snapshot 0 (`policy`'s starting weights), or carry on with the
+    snapshots a restarted run already saved.  Must run before the first env
+    reset, like start_adr_probe_defence."""
+    os.makedirs(self.directory, exist_ok=True)
+    saved = 0
+    while os.path.exists(self._path(saved)):
+      saved += 1
+    if saved == 0:
+      save_policy_snapshot(policy, self._path(0))
+      saved = 1
+    self.count.value = saved
+
+  def save_if_due(self, epoch, policy):
+    """Add `policy` as the newest snapshot every --opponent-snapshot-interval
+    epochs (not at epoch 0: start saved that one)."""
+    if epoch > 0 and epoch % self._interval == 0:
+      save_policy_snapshot(policy, self._path(self.count.value))
+      self.count.value += 1
+
+
 def start_adr_probe_defence(args, policy, probe_path):
   """Write the run's first probe defence to `probe_path`.
 
@@ -1234,12 +1286,14 @@ def start_adr_probe_defence(args, policy, probe_path):
   refresh_adr_probe_defence replaces it as the learner outgrows it.  A
   policy file is copied, so refreshes never touch the original.  'bot',
   'random' and 'idle' write nothing; the env workers play them directly and
-  they are never refreshed (the bot gets harder through BotCheck instead).
+  they are never refreshed (the bot gets harder through BotCheck instead);
+  'pool' writes nothing here either (OpponentPool.start does).
 
   Must run before the first env reset: the workers read the file at their
   first probe episode.
   """
-  if args.adr_probe_defence in (BOT_DEFENCE, RANDOM_DEFENCE, IDLE_DEFENCE):
+  if args.adr_probe_defence in (BOT_DEFENCE, RANDOM_DEFENCE, IDLE_DEFENCE,
+                                POOL_DEFENCE):
     return
   if args.adr_probe_defence == SELF_PROBE_DEFENCE:
     save_policy_snapshot(policy, probe_path)
@@ -1359,7 +1413,10 @@ def build_parser():
                            "'self' (the learner's "
                            "starting weights), a policy snapshot, 'random' "
                            "(uniform random defenders) or 'idle' (no "
-                           "action).  'self' and a snapshot are written to "
+                           "action), or 'pool' (snapshots of the learner, "
+                           'saved every --opponent-snapshot-interval epochs, '
+                           'picked by the ADR opponent setting).  '
+                           "'self' and a snapshot are written to "
                            '<data-dir>/adr_probe_defence.pt and replaced by '
                            'the learner when it outgrows them '
                            '(refresh_adr_probe_defence); random and idle '
@@ -1371,6 +1428,15 @@ def build_parser():
                       help='replace the probe defence once the learner '
                            'scores at least this much more against it than '
                            'against its own defence')
+  parser.add_argument('--opponent-snapshot-interval', type=int,
+                      default=1000,
+                      help="--adr-probe-defence pool: epochs between "
+                           'snapshots of the learner added to the pool')
+  parser.add_argument('--opponent-recency', type=float, default=3.0,
+                      help='--adr-probe-defence pool: how strongly probes '
+                           'lean toward the newest snapshots in the ADR '
+                           'opponent range (1 uniform; 3 draws about 70%% '
+                           'from its newest third)')
   parser.add_argument('--bot-check-interval', type=int, default=1000,
                       help='epochs between bot checks (BotCheck: is the '
                            'bot probe defence still costing the attack '
@@ -1624,9 +1690,12 @@ def main():
   # ADR ranges live in shared memory: env workers sample from them, the
   # trainer moves them from probe results.
   adr_shared = adr.shared_ranges()
+  # The pool of the learner's own snapshots that defends pool probes.
+  opponent_pool = (OpponentPool(args)
+                   if args.adr_probe_defence == POOL_DEFENCE else None)
   adr_probe_defence = args.adr_probe_defence
   snapshot_probe = adr_probe_defence not in (
-      BOT_DEFENCE, RANDOM_DEFENCE, IDLE_DEFENCE)
+      BOT_DEFENCE, RANDOM_DEFENCE, IDLE_DEFENCE, POOL_DEFENCE)
   if snapshot_probe:
     # Refreshes are checked on the evaluation epochs only, on the evaluation
     # difficulties.
@@ -1654,6 +1723,9 @@ def main():
       adr_shared=adr_shared,
       adr_probe_fraction=args.adr_probe_fraction,
       adr_probe_defence=adr_probe_defence,
+      opponent_dir=opponent_pool and opponent_pool.directory,
+      adr_opponents=opponent_pool and opponent_pool.count,
+      adr_opponent_recency=args.opponent_recency,
       bot_difficulty=bot_shared,
       frozen_defence_horizon=defence_memory_window(args))
   # The launcher exports OMP_NUM_THREADS=1 so the env workers do not each
@@ -1691,6 +1763,8 @@ def main():
       'adr_probe_defence': args.adr_probe_defence,
       'adr_probe_refresh_interval': args.adr_probe_refresh_interval,
       'adr_probe_refresh_margin': args.adr_probe_refresh_margin,
+      'opponent_snapshot_interval': args.opponent_snapshot_interval,
+      'opponent_recency': args.opponent_recency,
       'bot_check_interval': args.bot_check_interval,
       'bot_check_episodes': args.bot_check_episodes,
       'bot_saturation_bite': args.bot_saturation_bite,
@@ -1705,6 +1779,8 @@ def main():
                           network=args.network).to(args.device)
   # Before the trainer: building it resets the env workers.
   start_adr_probe_defence(args, policy, adr_probe_defence)
+  if opponent_pool is not None:
+    opponent_pool.start(policy)
   logger = None
   if args.wandb:
     logger = pufferl.WandbLogger({
@@ -1725,7 +1801,9 @@ def main():
       low_threshold=args.adr_low_threshold,
       high_threshold=args.adr_high_threshold,
       rule=args.adr_rule, significance=args.adr_significance,
-      min_improvement=args.adr_min_improvement, patience=args.adr_patience)
+      min_improvement=args.adr_min_improvement, patience=args.adr_patience,
+      opponents=opponent_pool and opponent_pool.count,
+      recency=args.opponent_recency)
   filler = None
   if args.gpu_filler and args.device == 'cuda':
     from gfootball.examples.gpu_filler import GpuFiller
@@ -1744,6 +1822,8 @@ def main():
     os._exit(0)
   try:
     while trainer.global_step < config['total_timesteps']:
+      if opponent_pool is not None:
+        opponent_pool.save_if_due(trainer.epoch, trainer.uncompiled_policy)
       if trainer.epoch % args.evaluation_interval == 0:
         started = time.time()
         metrics = trainer.adr.metrics()

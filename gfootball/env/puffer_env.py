@@ -1,6 +1,7 @@
 """PufferLib-native interface for headless 22-player self-play."""
 
 from functools import partial
+import os
 
 import gymnasium
 import numpy as np
@@ -198,6 +199,17 @@ def centralized_score_rewards(score_reward, active_mask, out=None):
   return rewards
 
 
+# How many pool snapshots a worker keeps loaded; recency keeps probes on the
+# newest few, so older ones are reloaded only now and then.
+_POOL_CACHE_SIZE = 8
+
+
+def opponent_file(index):
+  """The file name of opponent-pool snapshot `index` (0 oldest) in the
+  pool directory: the trainer saves them, 'pool' probes load them."""
+  return 'opponent_{:04d}.pt'.format(int(index))
+
+
 class FootballPufferEnv(pufferlib.PufferEnv):
   """One GRF match exposed as 22 PufferLib agents.
 
@@ -214,7 +226,12 @@ class FootballPufferEnv(pufferlib.PufferEnv):
   halfway line when the magnet is off), so bot episodes are played in a
   second engine, built at the first one, where agents control the left team
   only and the left team always attacks.  The caller still sees 22 rows;
-  the bot's are hidden like any other defence's.  `attacking_team` 'left'
+  the bot's are hidden like any other defence's.
+
+  A probe defence of defence.POOL is a saved snapshot of the learner: the
+  one in `opponent_dir` (opponent_file) that the probe's ADR `opponent`
+  value names, out of the `adr_opponents` saved so far (see adr.py).  The
+  newest few are kept loaded.  `attacking_team` 'left'
   makes the left team attack in the self-play engine too (evaluation pools,
   so every defence plays the same scenes as the bot); None alternates.
   """
@@ -226,7 +243,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                observation='simple115', player_potential_fade_speed=0.0,
                adr_shared=None, adr_probe_fraction=0.0,
                adr_probe_defence=defence.RANDOM, bot_difficulty=None,
-               attacking_team=None):
+               attacking_team=None, opponent_dir=None,
+               adr_opponents=None, adr_opponent_recency=3.0):
     if frame_stack not in (1, 4):
       raise ValueError('frame_stack must be 1 or 4')
     # 'simple115': simple115v2 made egocentric (and sorted); 'entities': the
@@ -240,7 +258,9 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._warmup_actions = None
     if not 0 <= adr_probe_fraction <= 1:
       raise ValueError('adr_probe_fraction must be in [0, 1]')
-    self._adr = adr.AutomaticDomainRandomization(shared=adr_shared)
+    self._adr = adr.AutomaticDomainRandomization(
+        shared=adr_shared, opponents=adr_opponents,
+        recency=adr_opponent_recency)
     self._adr_probe_fraction = float(adr_probe_fraction)
     self._adr_values = None
     self._adr_probe = None
@@ -294,11 +314,20 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     # The bot plays in its own engine (see the class docstring).
     self._frozen_bot = frozen_defence_path == defence.BOT
     self._probe_bot = adr_probe_defence == defence.BOT
+    # Pool probes: one Defence per loaded snapshot, by index (insertion
+    # order, so the oldest-loaded goes first when the cache is full).
+    self._probe_pool = adr_probe_defence == defence.POOL
+    if self._probe_pool and (opponent_dir is None or adr_opponents is None):
+      raise ValueError("the 'pool' probe defence needs opponent_dir and "
+                       'adr_opponents')
+    self._opponent_dir = opponent_dir
+    self._pool_defences = {}
+    self._make_side = side
     self._bot_difficulty = (adr.shared_bot_difficulty()
                             if bot_difficulty is None else bot_difficulty)
     self._frozen_defence = (None if frozen_defence_path in (None, defence.BOT)
                             else side(frozen_defence_path))
-    self._probe_defence = (None if self._probe_bot
+    self._probe_defence = (None if self._probe_bot or self._probe_pool
                            else side(adr_probe_defence))
     # The defence of the current episode (None: the caller, self-play, or
     # the bot), and its actions for the next step, computed with each
@@ -437,6 +466,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       config[adr.BOT_DIFFICULTY] = float(self._bot_difficulty.value)
     self._episode_defence = (
         None if self._bot_episode else
+        self._pool_defence(self._adr_values[adr.OPPONENT])
+        if probe and self._probe_pool else
         self._probe_defence if probe else self._frozen_defence)
     if self._episode_defence is not None:
       self._episode_defence.start_episode()
@@ -457,6 +488,19 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     if self._ball_potential_scale or self._player_potential_scale:
       self._set_potentials(observations)
     return observations
+
+  def _pool_defence(self, opponent):
+    """The Defence playing pool snapshot `opponent` (an ADR opponent
+    value), loaded on first use and kept among the _POOL_CACHE_SIZE most
+    recently loaded (the trainer writes each pool snapshot once, so the
+    cache never goes stale)."""
+    index = int(round(opponent))
+    if index not in self._pool_defences:
+      if len(self._pool_defences) >= _POOL_CACHE_SIZE:
+        del self._pool_defences[next(iter(self._pool_defences))]
+      self._pool_defences[index] = self._make_side(
+          os.path.join(self._opponent_dir, opponent_file(index)))
+    return self._pool_defences[index]
 
   def _defending_rows(self):
     return slice(11, 22) if self._attacking_left else slice(0, 11)
@@ -540,7 +584,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       # ADR settings and the defences are drawn here, not by the engine;
       # only a reseeding reset restarts the defences' streams.
       self._episode_rng = np.random.default_rng([self._seed, 0xad5])
-      for side in (self._frozen_defence, self._probe_defence):
+      for side in (self._frozen_defence, self._probe_defence,
+                   *self._pool_defences.values()):
         if side is not None:
           side.reseed(self._seed)
     self._write_observations(self._reset_match())
