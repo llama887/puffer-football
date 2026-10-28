@@ -360,21 +360,25 @@ one edge of its range, and the attack plays against the probe defence, whose
 rows are hidden from training.  Every `ADR_BUFFER_SIZE` (64) probes at an
 edge make a tally, and `ADR_RULE` decides whether the edge moves one step:
 
-- `relative` (the default): the first tally at an edge's position is its
-  baseline.  A later tally whose success rate is significantly higher than
-  the baseline (one-sided two-proportion z-test at `ADR_SIGNIFICANCE`, 0.05)
-  moves the edge outward, significantly lower inward, and the next tally is
-  the new position's baseline.  An edge grows while the policy is getting
-  better at it, whatever its success rate, instead of waiting for a fixed
-  bar that other settings may keep it under.  Comparing with the baseline
-  rather than the previous tally lets steady learning add up to a
-  significant change.  A bot raise clears the baselines.
+- `relative` (the default): each tally is compared with the edge's
+  previous tally (one-sided two-proportion z-test at `ADR_SIGNIFICANCE`,
+  0.05).  A significant gain of at least `ADR_MIN_IMPROVEMENT` (0.15) moves
+  the edge outward; a smaller or insignificant gain leaves it; a
+  significant decline, or `ADR_PATIENCE` (4) tallies in a row without a
+  significant gain, moves it inward.  The first tally at a position (and
+  after a move) is only the reference for the next, so a harder new edge is
+  not judged against the easier old one.  An edge grows when the policy is
+  clearly getting better at it, whatever its success rate, instead of
+  waiting for a fixed bar that other settings may keep it under.  During a
+  long plateau edges drift back toward their start ranges.  A bot raise
+  clears the reference tallies.
 - `absolute`: a success rate of at least `ADR_HIGH_THRESHOLD` (0.6) moves
   the edge outward, at most `ADR_LOW_THRESHOLD` (0.3) inward.
 
 Either way an edge never moves inside its start range or past its limits.
 The ADR log line also reports each edge's last tally (`adr/<setting>/<low|
-high>_rate`) and its baseline (`..._baseline`).
+high>_rate`) and its count of tallies without a significant gain
+(`..._stale`).
 
 The probe defence matters.  With `ADR_PROBE_DEFENCE=random` (uniform random
 defenders, which score the same as defenders standing still), the October 4

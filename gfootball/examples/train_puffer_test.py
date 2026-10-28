@@ -463,12 +463,16 @@ def test_bot_probes_and_the_bot_check_are_the_default():
 
 
 def test_adr_edges_move_on_significant_change_by_default():
-  """ADR edges move when probe success changes significantly from the
-  edge's baseline (relative rule, one-sided z-test at 0.05); the fixed
-  0.3/0.6 thresholds remain available as --adr-rule absolute."""
+  """ADR edges move on changes in probe success from the previous tally
+  (relative rule, one-sided z-test at 0.05): out on a significant gain of
+  at least 0.15, in on a significant decline or after 4 tallies without a
+  significant gain; the fixed 0.3/0.6 thresholds remain available as
+  --adr-rule absolute."""
   defaults = build_parser().parse_args([])
   assert defaults.adr_rule == 'relative'
   assert defaults.adr_significance == 0.05
+  assert defaults.adr_min_improvement == 0.15
+  assert defaults.adr_patience == 4
   absolute = build_parser().parse_args(['--adr-rule', 'absolute'])
   assert absolute.adr_rule == 'absolute'
 

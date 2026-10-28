@@ -271,73 +271,123 @@ def _tally(randomizer, index, edge, successes, size):
   return moved
 
 
-def test_relative_rule_moves_an_edge_on_a_significant_change():
-  """The relative rule judges an edge by its own change, not by a fixed bar:
-  the first full tally at a position is its baseline; a later tally that is
-  significantly better (one-sided two-proportion z-test) moves the edge
-  outward, significantly worse moves it inward, anything else leaves it.
-  After a move the next tally is the new position's baseline."""
-  randomizer = _fresh(buffer_size=8, rule='relative', significance=0.05)
+def _relative(**kwargs):
+  options = dict(buffer_size=8, rule='relative', significance=0.05,
+                 min_improvement=0.3, patience=3)
+  options.update(kwargs)
+  return _fresh(**options)
+
+
+def test_relative_rule_grows_an_edge_on_a_huge_significant_gain():
+  """Each full tally is compared with the edge's previous tally (one-sided
+  two-proportion z-test).  A gain that is significant and at least
+  min_improvement moves the edge outward; the first tally at a position
+  (and the first after a move) is only the reference for the next."""
+  randomizer = _relative()
   index = adr.PARAMETER_INDEX['blockers']
   step = adr.PARAMETERS[index].step
-  assert not _tally(randomizer, index, adr.UPPER, 2, 8)  # baseline 0.25
-  assert not _tally(randomizer, index, adr.UPPER, 3, 8)  # not significant
-  assert _tally(randomizer, index, adr.UPPER, 8, 8)  # 1.0 vs 0.25
+  assert not _tally(randomizer, index, adr.UPPER, 2, 8)  # reference only
+  assert _tally(randomizer, index, adr.UPPER, 8, 8)  # +0.75, significant
   np.testing.assert_allclose(randomizer.ranges()[index], [1.0, 1.0 + step])
-  assert not _tally(randomizer, index, adr.UPPER, 8, 8)  # new baseline
-  assert _tally(randomizer, index, adr.UPPER, 1, 8)  # 0.125 vs 1.0
-  np.testing.assert_allclose(randomizer.ranges()[index], [1.0, 1.0])
+  # The first tally at the new position is lower, but only a reference.
+  assert not _tally(randomizer, index, adr.UPPER, 3, 8)
   metrics = randomizer.metrics()
-  assert metrics['adr/blockers/high_rate'] == 1 / 8
-  assert np.isnan(metrics['adr/blockers/high_baseline'])
+  assert metrics['adr/blockers/high_rate'] == 3 / 8
+  assert metrics['adr/blockers/high_stale'] == 0
 
 
-def test_relative_rule_compares_with_the_baseline_not_the_last_tally():
-  """Steady learning adds up: 0.25 -> 0.5 -> 0.75 never differs
-  significantly from one tally to the next, but 0.75 does from the 0.25
-  the edge arrived with, so the edge moves."""
-  randomizer = _fresh(buffer_size=8, rule='relative', significance=0.05)
+def test_relative_rule_leaves_small_or_insignificant_gains():
+  """A significant gain below min_improvement, or any gain that is not
+  significant, leaves the edge where it is."""
+  randomizer = _relative(min_improvement=0.6)
   index = adr.PARAMETER_INDEX['blockers']
+  assert not _tally(randomizer, index, adr.UPPER, 3, 8)
+  assert not _tally(randomizer, index, adr.UPPER, 7, 8)  # +0.5: too small
+  randomizer = _relative()
   assert not _tally(randomizer, index, adr.UPPER, 2, 8)
-  assert not _tally(randomizer, index, adr.UPPER, 4, 8)
-  assert _tally(randomizer, index, adr.UPPER, 6, 8)
+  assert not _tally(randomizer, index, adr.UPPER, 4, 8)  # not significant
+  assert randomizer.ranges()[index][1] == 1.0
 
 
-def test_relative_rule_rebases_an_edge_that_cannot_move():
-  """A significant drop at the start range (or a rise at the limit) cannot
-  move the edge; that tally becomes the baseline, so the edge is judged
-  from its new level instead of being re-triggered by the old one."""
-  randomizer = _fresh(buffer_size=8, rule='relative', significance=0.05)
+def test_relative_rule_compares_with_the_previous_tally():
+  """The reference is the previous tally, not the first one: steady small
+  gains (1/8 -> 3/8 -> 5/8 -> 7/8) are never significant step to step, so
+  the edge stays, although 7/8 against the first 1/8 would be."""
+  randomizer = _relative(patience=10)
   index = adr.PARAMETER_INDEX['blockers']
-  assert not _tally(randomizer, index, adr.UPPER, 8, 8)  # baseline 1.0
-  assert not _tally(randomizer, index, adr.UPPER, 0, 8)  # at the floor
-  assert randomizer.metrics()['adr/blockers/high_baseline'] == 0.0
-  assert not _tally(randomizer, index, adr.UPPER, 0, 8)
-  assert _tally(randomizer, index, adr.UPPER, 8, 8)  # 1.0 vs 0.0
+  for successes in (1, 3, 5, 7):
+    assert not _tally(randomizer, index, adr.UPPER, successes, 8)
+  assert randomizer.ranges()[index][1] == 1.0
+  randomizer = _relative(min_improvement=0.35)
+  _tally(randomizer, index, adr.UPPER, 2, 8)
+  _tally(randomizer, index, adr.UPPER, 4, 8)
+  assert _tally(randomizer, index, adr.UPPER, 8, 8)  # +0.5 over 0.5: grows
+
+
+def test_relative_rule_shrinks_an_edge_that_gets_worse():
+  randomizer = _relative()
+  index = adr.PARAMETER_INDEX['blockers']
+  _tally(randomizer, index, adr.UPPER, 1, 8)
+  assert _tally(randomizer, index, adr.UPPER, 8, 8)  # grows to 1.2
+  _tally(randomizer, index, adr.UPPER, 8, 8)  # reference at 1.2
+  assert _tally(randomizer, index, adr.UPPER, 1, 8)  # significant drop
+  assert randomizer.ranges()[index][1] == 1.0
+
+
+def test_relative_rule_shrinks_an_edge_that_stops_improving():
+  """`patience` tallies in a row without a significant gain move the edge
+  inward; a significant gain of any size restarts the count."""
+  randomizer = _relative(patience=3, min_improvement=0.6)
+  index = adr.PARAMETER_INDEX['blockers']
+  randomizer.set_range('blockers', 1.0, 2.0)
+  _tally(randomizer, index, adr.UPPER, 3, 8)  # reference
+  assert not _tally(randomizer, index, adr.UPPER, 3, 8)  # stale 1
+  assert not _tally(randomizer, index, adr.UPPER, 7, 8)  # small gain: 0
+  assert randomizer.metrics()['adr/blockers/high_stale'] == 0
+  assert not _tally(randomizer, index, adr.UPPER, 6, 8)  # stale 1
+  assert not _tally(randomizer, index, adr.UPPER, 6, 8)  # stale 2
+  assert _tally(randomizer, index, adr.UPPER, 6, 8)  # stale 3: inward
+  step = adr.PARAMETERS[index].step
+  np.testing.assert_allclose(randomizer.ranges()[index], [1.0, 2.0 - step])
+
+
+def test_relative_rule_keeps_an_edge_that_cannot_move():
+  """At the start range a decline or stagnation cannot move the edge in;
+  the count restarts and that tally is the next reference."""
+  randomizer = _relative(patience=2)
+  index = adr.PARAMETER_INDEX['blockers']
+  _tally(randomizer, index, adr.UPPER, 4, 8)
+  assert not _tally(randomizer, index, adr.UPPER, 4, 8)
+  assert not _tally(randomizer, index, adr.UPPER, 4, 8)  # stale 2, floor
+  assert randomizer.metrics()['adr/blockers/high_stale'] == 0
+  assert randomizer.ranges()[index][1] == 1.0
 
 
 def test_relative_rule_ignores_tallies_with_nothing_to_compare():
   """Two tallies that both succeed (or both fail) every time carry no
-  variance to test, so the edge stays put."""
-  randomizer = _fresh(buffer_size=8, rule='relative', significance=0.05)
+  variance to test: no gain, no decline."""
+  randomizer = _relative(patience=10)
   index = adr.PARAMETER_INDEX['blockers']
   for _ in range(3):
     assert not _tally(randomizer, index, adr.UPPER, 8, 8)
 
 
-def test_clearing_probe_results_also_forgets_the_baselines():
-  """After a probe-defence change the old baseline says nothing about the
-  new defence: the next full tally becomes the baseline."""
-  randomizer = _fresh(buffer_size=8, rule='relative', significance=0.05)
+def test_clearing_probe_results_also_forgets_the_references():
+  """After a probe-defence change the old tallies say nothing about the
+  new defence: the next full tally is only a reference."""
+  randomizer = _relative()
   index = adr.PARAMETER_INDEX['blockers']
-  _tally(randomizer, index, adr.UPPER, 2, 8)
+  _tally(randomizer, index, adr.UPPER, 1, 8)
   randomizer.clear_probe_results()
   assert not _tally(randomizer, index, adr.UPPER, 8, 8)
 
 
 def test_decision_rule_arguments_are_checked():
   for kwargs in ({'rule': 'bogus'}, {'rule': 'relative', 'significance': 0},
-                 {'rule': 'relative', 'significance': 0.6}):
+                 {'rule': 'relative', 'significance': 0.6},
+                 {'rule': 'relative', 'min_improvement': -0.1},
+                 {'rule': 'relative', 'min_improvement': 1.5},
+                 {'rule': 'relative', 'patience': 0}):
     try:
       _fresh(**kwargs)
     except ValueError:

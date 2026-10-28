@@ -9,12 +9,16 @@ edge has a full tally of `buffer_size` results, a decision rule may move it
 one step:
   absolute  the tally's average at or above `high_threshold` moves the edge
             outward, at or below `low_threshold` inward (OpenAI's rule);
-  relative  the first tally at an edge's position is its baseline; a later
-            tally significantly better than the baseline (one-sided
-            two-proportion z-test at `significance`) moves the edge outward,
-            significantly worse inward.  An edge grows when the policy is
-            getting better at it and shrinks when it is getting worse, not
-            when it crosses a fixed success rate.
+  relative  each tally is compared with the edge's previous tally
+            (one-sided two-proportion z-test at `significance`).  A gain
+            that is significant and at least `min_improvement` moves the
+            edge outward; a smaller or insignificant gain leaves it; a
+            significant decline, or `patience` tallies in a row without a
+            significant gain, moves it inward.  The first tally at a
+            position (and after a move) is only the reference for the next.
+            An edge grows when the policy is clearly getting better at it,
+            not when it crosses a fixed success rate, and gives ground when
+            the policy stalls or slips.
 Ranges therefore grow where the policy copes and shrink where it does not,
 each setting on its own.
 
@@ -137,7 +141,8 @@ class AutomaticDomainRandomization:
   RULES = ('absolute', 'relative')
 
   def __init__(self, shared=None, buffer_size=64, low_threshold=0.3,
-               high_threshold=0.6, rule='absolute', significance=0.05):
+               high_threshold=0.6, rule='absolute', significance=0.05,
+               min_improvement=0.15, patience=4):
     if not 0 <= low_threshold < high_threshold <= 1:
       raise ValueError('need 0 <= low_threshold < high_threshold <= 1')
     if buffer_size < 1:
@@ -146,6 +151,10 @@ class AutomaticDomainRandomization:
       raise ValueError('rule must be one of {}'.format(self.RULES))
     if not 0 < significance < 0.5:
       raise ValueError('significance must be in (0, 0.5)')
+    if not 0 <= min_improvement <= 1:
+      raise ValueError('min_improvement must be in [0, 1]')
+    if patience < 1:
+      raise ValueError('patience must be positive')
     self._shared = shared if shared is not None else shared_ranges()
     self._ranges = np.frombuffer(self._shared, dtype=np.float64).reshape(
         len(PARAMETERS), 2)
@@ -155,11 +164,15 @@ class AutomaticDomainRandomization:
     self._rule = rule
     # One-sided z a difference must exceed to count as significant.
     self._critical_z = statistics.NormalDist().inv_cdf(1.0 - significance)
+    self._min_improvement = float(min_improvement)
+    self._patience = int(patience)
     self._buffers = [[[], []] for _ in PARAMETERS]
     # Per edge: the last full tally's average, and (relative rule) the
-    # baseline tally as (successes, count), or None until one is recorded.
+    # previous tally as (successes, count) or None (none yet, or the edge
+    # just moved), and how many tallies in a row lacked a significant gain.
     self._last_rates = [[math.nan, math.nan] for _ in PARAMETERS]
-    self._baselines = [[None, None] for _ in PARAMETERS]
+    self._previous = [[None, None] for _ in PARAMETERS]
+    self._stale = [[0, 0] for _ in PARAMETERS]
 
   @property
   def shared(self):
@@ -229,9 +242,10 @@ class AutomaticDomainRandomization:
     docstring) says outward, inward or stay.  An edge moves outward no
     further than the setting's limit and inward no further than its start
     range, so every run keeps practising the start scene.  Under the
-    relative rule an edge that moves gets a fresh baseline from its next
-    tally, and one that cannot move (limit or start range) takes this tally
-    as its baseline.  Returns True when this result triggered a move.
+    relative rule an edge that moves takes its next tally as a reference
+    only, and any decision (moved or blocked at a limit or the start range)
+    restarts the count of tallies without a gain.  Returns True when this
+    result triggered a move.
     """
     buffer = self._buffers[index][edge]
     buffer.append(float(success))
@@ -248,7 +262,9 @@ class AutomaticDomainRandomization:
       return False
     moved = self._move(index, edge, outward)
     if self._rule == 'relative':
-      self._baselines[index][edge] = None if moved else (successes, count)
+      self._stale[index][edge] = 0
+      if moved:
+        self._previous[index][edge] = None
     return moved
 
   def _absolute_decision(self, average):
@@ -261,22 +277,33 @@ class AutomaticDomainRandomization:
 
   def _relative_decision(self, index, edge, successes, count):
     """True (outward), False (inward) or None: this tally against the
-    edge's baseline by a one-sided two-proportion z-test.  The first tally
-    at a position only becomes the baseline."""
-    baseline = self._baselines[index][edge]
-    if baseline is None:
-      self._baselines[index][edge] = (successes, count)
+    edge's previous tally by a one-sided two-proportion z-test.
+
+    Outward on a significant gain of at least min_improvement; inward on a
+    significant decline or after `patience` tallies in a row without a
+    significant gain; otherwise stay (a smaller significant gain restarts
+    that count).  Without a previous tally (the first at a position) this
+    one only becomes the reference.
+    """
+    previous = self._previous[index][edge]
+    self._previous[index][edge] = (successes, count)
+    if previous is None:
       return None
-    base_successes, base_count = baseline
-    pooled = (successes + base_successes) / (count + base_count)
+    old_successes, old_count = previous
+    gain = successes / count - old_successes / old_count
+    pooled = (successes + old_successes) / (count + old_count)
     spread = math.sqrt(pooled * (1.0 - pooled) *
-                       (1.0 / count + 1.0 / base_count))
-    if spread == 0:
-      return None
-    z = (successes / count - base_successes / base_count) / spread
+                       (1.0 / count + 1.0 / old_count))
+    z = gain / spread if spread > 0 else 0.0
     if z >= self._critical_z:
-      return True
+      if gain >= self._min_improvement:
+        return True
+      self._stale[index][edge] = 0
+      return None
     if z <= -self._critical_z:
+      return False
+    self._stale[index][edge] += 1
+    if self._stale[index][edge] >= self._patience:
       return False
     return None
 
@@ -299,16 +326,17 @@ class AutomaticDomainRandomization:
 
   def clear_probe_results(self):
     """Drop every edge's unfinished tally of probe results, and (relative
-    rule) every baseline.
+    rule) every previous tally and count of tallies without a gain.
 
     For when the probe defence changes (BotLadder): results against the old
     one say nothing about the new one, so each edge starts a fresh tally and
-    its next full tally is its baseline.
+    its next full tally is only a reference.
     """
     for edges in self._buffers:
       for buffer in edges:
         buffer.clear()
-    self._baselines = [[None, None] for _ in PARAMETERS]
+    self._previous = [[None, None] for _ in PARAMETERS]
+    self._stale = [[0, 0] for _ in PARAMETERS]
 
   def entropy(self):
     """ADR entropy: mean log range width (nats per setting)."""
@@ -319,20 +347,19 @@ class AutomaticDomainRandomization:
   def metrics(self):
     """Both edges of every range and the entropy, as the trainer logs them
     (`adr/<setting>/low`, `adr/<setting>/high`, `adr/entropy`), and per edge
-    the last full tally's success rate (`adr/<setting>/<edge>_rate`) and the
-    relative rule's baseline rate (`.../<edge>_baseline`; NaN when there is
-    none)."""
+    the last full tally's success rate (`adr/<setting>/<edge>_rate`; NaN
+    before the first) and the relative rule's count of tallies in a row
+    without a significant gain (`.../<edge>_stale`)."""
     metrics = {'adr/entropy': self.entropy()}
     for i, (parameter, (low, high)) in enumerate(zip(PARAMETERS,
                                                      self._ranges)):
       metrics['adr/{}/low'.format(parameter.name)] = float(low)
       metrics['adr/{}/high'.format(parameter.name)] = float(high)
       for edge, name in ((LOWER, 'low'), (UPPER, 'high')):
-        baseline = self._baselines[i][edge]
         metrics['adr/{}/{}_rate'.format(parameter.name, name)] = float(
             self._last_rates[i][edge])
-        metrics['adr/{}/{}_baseline'.format(parameter.name, name)] = (
-            math.nan if baseline is None else baseline[0] / baseline[1])
+        metrics['adr/{}/{}_stale'.format(parameter.name, name)] = float(
+            self._stale[i][edge])
     return metrics
 
   def load_metrics(self, metrics):

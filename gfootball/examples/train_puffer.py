@@ -1396,15 +1396,24 @@ def build_parser():
   parser.add_argument('--adr-rule', default='relative',
                       choices=('relative', 'absolute'),
                       help='when an edge moves: relative (the default) '
-                           'when its probe success changes significantly '
-                           "from the edge's baseline, the first tally at "
-                           'its position (one-sided two-proportion z-test '
-                           'at --adr-significance); absolute when it '
-                           'crosses --adr-low-threshold / '
+                           "compares each tally with the edge's previous "
+                           'one (one-sided two-proportion z-test at '
+                           '--adr-significance): out on a significant gain '
+                           'of at least --adr-min-improvement, in on a '
+                           'significant decline or after --adr-patience '
+                           'tallies without a significant gain; absolute '
+                           'moves it when it crosses --adr-low-threshold / '
                            '--adr-high-threshold')
   parser.add_argument('--adr-significance', type=float, default=0.05,
                       help='one-sided significance level of the relative '
                            'rule')
+  parser.add_argument('--adr-min-improvement', type=float, default=0.15,
+                      help='relative rule: smallest significant gain in '
+                           'probe success over the previous tally that '
+                           'grows the edge')
+  parser.add_argument('--adr-patience', type=int, default=4,
+                      help='relative rule: tallies in a row without a '
+                           'significant gain before the edge shrinks')
   parser.add_argument('--update-epochs', type=int, default=4,
                       help='optimizer steps per rollout; each step trains on '
                            'the whole rollout (the minibatch is the rollout)')
@@ -1675,6 +1684,8 @@ def main():
       'adr_thresholds': [args.adr_low_threshold, args.adr_high_threshold],
       'adr_rule': args.adr_rule,
       'adr_significance': args.adr_significance,
+      'adr_min_improvement': args.adr_min_improvement,
+      'adr_patience': args.adr_patience,
       'adr_probe_defence': args.adr_probe_defence,
       'adr_probe_refresh_interval': args.adr_probe_refresh_interval,
       'adr_probe_refresh_margin': args.adr_probe_refresh_margin,
@@ -1711,7 +1722,8 @@ def main():
       shared=adr_shared, buffer_size=args.adr_buffer_size,
       low_threshold=args.adr_low_threshold,
       high_threshold=args.adr_high_threshold,
-      rule=args.adr_rule, significance=args.adr_significance)
+      rule=args.adr_rule, significance=args.adr_significance,
+      min_improvement=args.adr_min_improvement, patience=args.adr_patience)
   filler = None
   if args.gpu_filler and args.device == 'cuda':
     from gfootball.examples.gpu_filler import GpuFiller
