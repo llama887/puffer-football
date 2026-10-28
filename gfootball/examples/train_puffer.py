@@ -1400,8 +1400,8 @@ def build_parser():
                            'one (one-sided two-proportion z-test at '
                            '--adr-significance): out on a significant gain '
                            'of at least --adr-min-improvement, in on a '
-                           'significant decline or after --adr-patience '
-                           'tallies without a significant gain; absolute '
+                           'significant decline (or after --adr-patience '
+                           'tallies without a significant gain); absolute '
                            'moves it when it crosses --adr-low-threshold / '
                            '--adr-high-threshold')
   parser.add_argument('--adr-significance', type=float, default=0.05,
@@ -1411,9 +1411,11 @@ def build_parser():
                       help='relative rule: smallest significant gain in '
                            'probe success over the previous tally that '
                            'grows the edge')
-  parser.add_argument('--adr-patience', type=int, default=4,
+  parser.add_argument('--adr-patience', type=int, default=0,
                       help='relative rule: tallies in a row without a '
-                           'significant gain before the edge shrinks')
+                           'significant gain before the edge shrinks; 0 '
+                           '(the default) never shrinks an edge for '
+                           'standing still, only for a significant decline')
   parser.add_argument('--update-epochs', type=int, default=4,
                       help='optimizer steps per rollout; each step trains on '
                            'the whole rollout (the minibatch is the rollout)')

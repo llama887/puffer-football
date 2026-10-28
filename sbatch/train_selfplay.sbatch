@@ -98,8 +98,9 @@ PLAYER_POTENTIAL_FADE_SPEED=${PLAYER_POTENTIAL_FADE_SPEED:-0}
 # never replaced).  ADR_RULE decides when an edge moves after each tally of
 # ADR_BUFFER_SIZE probes: 'relative' (the default) compares the tally with
 # the edge's previous one (significance ADR_SIGNIFICANCE): out on a gain of
-# at least ADR_MIN_IMPROVEMENT, in on a significant decline or after
-# ADR_PATIENCE tallies without a significant gain; 'absolute' moves it when
+# at least ADR_MIN_IMPROVEMENT, in on a significant decline (or, with
+# ADR_PATIENCE above 0, after that many tallies without a significant gain);
+# 'absolute' moves it when
 # it crosses ADR_LOW_THRESHOLD / ADR_HIGH_THRESHOLD.
 ADR_ARGS=(--adr-probe-fraction "${ADR_PROBE_FRACTION:-0.2}"
           --adr-buffer-size "${ADR_BUFFER_SIZE:-64}"
@@ -108,7 +109,7 @@ ADR_ARGS=(--adr-probe-fraction "${ADR_PROBE_FRACTION:-0.2}"
           --adr-rule "${ADR_RULE:-relative}"
           --adr-significance "${ADR_SIGNIFICANCE:-0.05}"
           --adr-min-improvement "${ADR_MIN_IMPROVEMENT:-0.15}"
-          --adr-patience "${ADR_PATIENCE:-4}"
+          --adr-patience "${ADR_PATIENCE:-0}"
           --adr-probe-defence "${ADR_PROBE_DEFENCE:-bot}"
           --adr-probe-refresh-interval "${ADR_PROBE_REFRESH_INTERVAL:-1000}"
           --adr-probe-refresh-margin "${ADR_PROBE_REFRESH_MARGIN:-0.1}"

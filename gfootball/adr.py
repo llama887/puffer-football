@@ -13,8 +13,9 @@ one step:
             (one-sided two-proportion z-test at `significance`).  A gain
             that is significant and at least `min_improvement` moves the
             edge outward; a smaller or insignificant gain leaves it; a
-            significant decline, or `patience` tallies in a row without a
-            significant gain, moves it inward.  The first tally at a
+            significant decline moves it inward, and so (when `patience`
+            is above 0) do `patience` tallies in a row without a
+            significant gain.  The first tally at a
             position (and after a move) is only the reference for the next.
             An edge grows when the policy is clearly getting better at it,
             not when it crosses a fixed success rate, and gives ground when
@@ -142,7 +143,7 @@ class AutomaticDomainRandomization:
 
   def __init__(self, shared=None, buffer_size=64, low_threshold=0.3,
                high_threshold=0.6, rule='absolute', significance=0.05,
-               min_improvement=0.15, patience=4):
+               min_improvement=0.15, patience=0):
     if not 0 <= low_threshold < high_threshold <= 1:
       raise ValueError('need 0 <= low_threshold < high_threshold <= 1')
     if buffer_size < 1:
@@ -153,8 +154,8 @@ class AutomaticDomainRandomization:
       raise ValueError('significance must be in (0, 0.5)')
     if not 0 <= min_improvement <= 1:
       raise ValueError('min_improvement must be in [0, 1]')
-    if patience < 1:
-      raise ValueError('patience must be positive')
+    if patience < 0:
+      raise ValueError('patience must be non-negative (0: off)')
     self._shared = shared if shared is not None else shared_ranges()
     self._ranges = np.frombuffer(self._shared, dtype=np.float64).reshape(
         len(PARAMETERS), 2)
@@ -280,9 +281,9 @@ class AutomaticDomainRandomization:
     edge's previous tally by a one-sided two-proportion z-test.
 
     Outward on a significant gain of at least min_improvement; inward on a
-    significant decline or after `patience` tallies in a row without a
-    significant gain; otherwise stay (a smaller significant gain restarts
-    that count).  Without a previous tally (the first at a position) this
+    significant decline, or (patience above 0) after `patience` tallies in
+    a row without a significant gain; otherwise stay (a smaller significant
+    gain restarts that count).  Without a previous tally (the first at a position) this
     one only becomes the reference.
     """
     previous = self._previous[index][edge]
@@ -303,7 +304,7 @@ class AutomaticDomainRandomization:
     if z <= -self._critical_z:
       return False
     self._stale[index][edge] += 1
-    if self._stale[index][edge] >= self._patience:
+    if self._patience and self._stale[index][edge] >= self._patience:
       return False
     return None
 

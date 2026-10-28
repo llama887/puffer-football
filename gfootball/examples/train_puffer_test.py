@@ -472,7 +472,7 @@ def test_adr_edges_move_on_significant_change_by_default():
   assert defaults.adr_rule == 'relative'
   assert defaults.adr_significance == 0.05
   assert defaults.adr_min_improvement == 0.15
-  assert defaults.adr_patience == 4
+  assert defaults.adr_patience == 0  # off: no shrinking for stagnation
   absolute = build_parser().parse_args(['--adr-rule', 'absolute'])
   assert absolute.adr_rule == 'absolute'
 

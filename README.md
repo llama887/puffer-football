@@ -364,14 +364,17 @@ edge make a tally, and `ADR_RULE` decides whether the edge moves one step:
   previous tally (one-sided two-proportion z-test at `ADR_SIGNIFICANCE`,
   0.05).  A significant gain of at least `ADR_MIN_IMPROVEMENT` (0.15) moves
   the edge outward; a smaller or insignificant gain leaves it; a
-  significant decline, or `ADR_PATIENCE` (4) tallies in a row without a
-  significant gain, moves it inward.  The first tally at a position (and
+  significant decline moves it inward (and so, with `ADR_PATIENCE` above 0,
+  do that many tallies in a row without a significant gain; 0, the
+  default, keeps a flat edge where it is).  The first tally at a position (and
   after a move) is only the reference for the next, so a harder new edge is
   not judged against the easier old one.  An edge grows when the policy is
   clearly getting better at it, whatever its success rate, instead of
-  waiting for a fixed bar that other settings may keep it under.  During a
-  long plateau edges drift back toward their start ranges.  A bot raise
-  clears the reference tallies.
+  waiting for a fixed bar that other settings may keep it under.  A bot
+  raise clears the reference tallies.  (With patience 4, runs on 2026-10-27
+  pulled almost every range back to the start scene: gains between
+  consecutive 64-probe tallies are rarely significant, so edges kept
+  shrinking.)
 - `absolute`: a success rate of at least `ADR_HIGH_THRESHOLD` (0.6) moves
   the edge outward, at most `ADR_LOW_THRESHOLD` (0.3) inward.
 

@@ -351,6 +351,19 @@ def test_relative_rule_shrinks_an_edge_that_stops_improving():
   np.testing.assert_allclose(randomizer.ranges()[index], [1.0, 2.0 - step])
 
 
+def test_relative_rule_without_patience_never_shrinks_for_standing_still():
+  """patience=0 turns the stagnation rule off: an edge only shrinks on a
+  significant decline, however many flat tallies come in a row."""
+  randomizer = _relative(patience=0)
+  index = adr.PARAMETER_INDEX['blockers']
+  randomizer.set_range('blockers', 1.0, 2.0)
+  for _ in range(12):
+    assert not _tally(randomizer, index, adr.UPPER, 4, 8)
+  assert randomizer.ranges()[index][1] == 2.0
+  assert _tally(randomizer, index, adr.UPPER, 0, 8)  # significant decline
+  assert _fresh(rule='relative').metrics()['adr/blockers/high_stale'] == 0
+
+
 def test_relative_rule_keeps_an_edge_that_cannot_move():
   """At the start range a decline or stagnation cannot move the edge in;
   the count restarts and that tally is the next reference."""
@@ -387,7 +400,7 @@ def test_decision_rule_arguments_are_checked():
                  {'rule': 'relative', 'significance': 0.6},
                  {'rule': 'relative', 'min_improvement': -0.1},
                  {'rule': 'relative', 'min_improvement': 1.5},
-                 {'rule': 'relative', 'patience': 0}):
+                 {'rule': 'relative', 'patience': -1}):
     try:
       _fresh(**kwargs)
     except ValueError:
