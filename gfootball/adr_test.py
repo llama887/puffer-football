@@ -262,6 +262,89 @@ def test_clearing_probe_results_starts_every_edge_afresh():
   assert randomizer.ranges()[index][1] == adr.PARAMETERS[index].start
 
 
+def _tally(randomizer, index, edge, successes, size):
+  """Record one full tally: `successes` of `size` probe results succeed.
+  Returns whether the tally moved the edge."""
+  moved = False
+  for i in range(size):
+    moved = randomizer.record(index, edge, int(i < successes))
+  return moved
+
+
+def test_relative_rule_moves_an_edge_on_a_significant_change():
+  """The relative rule judges an edge by its own change, not by a fixed bar:
+  the first full tally at a position is its baseline; a later tally that is
+  significantly better (one-sided two-proportion z-test) moves the edge
+  outward, significantly worse moves it inward, anything else leaves it.
+  After a move the next tally is the new position's baseline."""
+  randomizer = _fresh(buffer_size=8, rule='relative', significance=0.05)
+  index = adr.PARAMETER_INDEX['blockers']
+  step = adr.PARAMETERS[index].step
+  assert not _tally(randomizer, index, adr.UPPER, 2, 8)  # baseline 0.25
+  assert not _tally(randomizer, index, adr.UPPER, 3, 8)  # not significant
+  assert _tally(randomizer, index, adr.UPPER, 8, 8)  # 1.0 vs 0.25
+  np.testing.assert_allclose(randomizer.ranges()[index], [1.0, 1.0 + step])
+  assert not _tally(randomizer, index, adr.UPPER, 8, 8)  # new baseline
+  assert _tally(randomizer, index, adr.UPPER, 1, 8)  # 0.125 vs 1.0
+  np.testing.assert_allclose(randomizer.ranges()[index], [1.0, 1.0])
+  metrics = randomizer.metrics()
+  assert metrics['adr/blockers/high_rate'] == 1 / 8
+  assert np.isnan(metrics['adr/blockers/high_baseline'])
+
+
+def test_relative_rule_compares_with_the_baseline_not_the_last_tally():
+  """Steady learning adds up: 0.25 -> 0.5 -> 0.75 never differs
+  significantly from one tally to the next, but 0.75 does from the 0.25
+  the edge arrived with, so the edge moves."""
+  randomizer = _fresh(buffer_size=8, rule='relative', significance=0.05)
+  index = adr.PARAMETER_INDEX['blockers']
+  assert not _tally(randomizer, index, adr.UPPER, 2, 8)
+  assert not _tally(randomizer, index, adr.UPPER, 4, 8)
+  assert _tally(randomizer, index, adr.UPPER, 6, 8)
+
+
+def test_relative_rule_rebases_an_edge_that_cannot_move():
+  """A significant drop at the start range (or a rise at the limit) cannot
+  move the edge; that tally becomes the baseline, so the edge is judged
+  from its new level instead of being re-triggered by the old one."""
+  randomizer = _fresh(buffer_size=8, rule='relative', significance=0.05)
+  index = adr.PARAMETER_INDEX['blockers']
+  assert not _tally(randomizer, index, adr.UPPER, 8, 8)  # baseline 1.0
+  assert not _tally(randomizer, index, adr.UPPER, 0, 8)  # at the floor
+  assert randomizer.metrics()['adr/blockers/high_baseline'] == 0.0
+  assert not _tally(randomizer, index, adr.UPPER, 0, 8)
+  assert _tally(randomizer, index, adr.UPPER, 8, 8)  # 1.0 vs 0.0
+
+
+def test_relative_rule_ignores_tallies_with_nothing_to_compare():
+  """Two tallies that both succeed (or both fail) every time carry no
+  variance to test, so the edge stays put."""
+  randomizer = _fresh(buffer_size=8, rule='relative', significance=0.05)
+  index = adr.PARAMETER_INDEX['blockers']
+  for _ in range(3):
+    assert not _tally(randomizer, index, adr.UPPER, 8, 8)
+
+
+def test_clearing_probe_results_also_forgets_the_baselines():
+  """After a probe-defence change the old baseline says nothing about the
+  new defence: the next full tally becomes the baseline."""
+  randomizer = _fresh(buffer_size=8, rule='relative', significance=0.05)
+  index = adr.PARAMETER_INDEX['blockers']
+  _tally(randomizer, index, adr.UPPER, 2, 8)
+  randomizer.clear_probe_results()
+  assert not _tally(randomizer, index, adr.UPPER, 8, 8)
+
+
+def test_decision_rule_arguments_are_checked():
+  for kwargs in ({'rule': 'bogus'}, {'rule': 'relative', 'significance': 0},
+                 {'rule': 'relative', 'significance': 0.6}):
+    try:
+      _fresh(**kwargs)
+    except ValueError:
+      continue
+    raise AssertionError('{} accepted'.format(kwargs))
+
+
 def test_bot_ladder_starts_easy_and_shares_its_difficulty():
   """The ladder starts at the easy bot (0.05) and writes the current
   difficulty to shared memory, which every env worker reads."""

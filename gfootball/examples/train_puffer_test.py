@@ -462,6 +462,17 @@ def test_bot_probes_and_the_bot_check_are_the_default():
   assert defaults.bot_minimum_idle_rate == 0.15
 
 
+def test_adr_edges_move_on_significant_change_by_default():
+  """ADR edges move when probe success changes significantly from the
+  edge's baseline (relative rule, one-sided z-test at 0.05); the fixed
+  0.3/0.6 thresholds remain available as --adr-rule absolute."""
+  defaults = build_parser().parse_args([])
+  assert defaults.adr_rule == 'relative'
+  assert defaults.adr_significance == 0.05
+  absolute = build_parser().parse_args(['--adr-rule', 'absolute'])
+  assert absolute.adr_rule == 'absolute'
+
+
 def test_bot_check_interval_is_checked_up_front():
   """The bot check runs on evaluation epochs, so its interval must be a
   multiple of --evaluation-interval; refused before training starts."""

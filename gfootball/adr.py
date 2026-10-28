@@ -4,9 +4,17 @@ OpenAI, "Solving Rubik's Cube with a Robot Hand" (2019), Section 5: every
 randomized setting has its own range [low, high].  Training episodes draw
 each setting uniformly within its current range, so what has already been
 learned stays in the mix.  Probe episodes pin one randomly chosen setting at
-one of its two edges and record whether the episode succeeded; once an edge
-has `buffer_size` results, an average at or above `high_threshold` moves that
-edge outward one step and one at or below `low_threshold` moves it inward.
+one of its two edges and record whether the episode succeeded.  Once an
+edge has a full tally of `buffer_size` results, a decision rule may move it
+one step:
+  absolute  the tally's average at or above `high_threshold` moves the edge
+            outward, at or below `low_threshold` inward (OpenAI's rule);
+  relative  the first tally at an edge's position is its baseline; a later
+            tally significantly better than the baseline (one-sided
+            two-proportion z-test at `significance`) moves the edge outward,
+            significantly worse inward.  An edge grows when the policy is
+            getting better at it and shrinks when it is getting worse, not
+            when it crosses a fixed success rate.
 Ranges therefore grow where the policy copes and shrink where it does not,
 each setting on its own.
 
@@ -17,13 +25,15 @@ episode.  An edge moves outward no further than the setting's valid limits
 and inward no further than its start range.  The ranges live in a
 shared-memory array (`shared_ranges`): the trainer's randomizer records
 probe results and moves edges, and every env worker's randomizer, built on
-the same array, samples from the current ranges with no message passing.  The scenario (SCENARIO) turns a sampled set
-of values into a scene.  Evaluation scenes use fixed ranges instead
+the same array, samples from the current ranges with no message passing.
+The scenario (SCENARIO) turns a sampled set of values into a scene.  Evaluation scenes use fixed ranges instead
 (`set_difficulty`), the same for every run.
 """
 
 import collections
+import math
 import multiprocessing
+import statistics
 
 import numpy as np
 
@@ -124,19 +134,32 @@ class AutomaticDomainRandomization:
   its own private ranges, which is what tests use.
   """
 
+  RULES = ('absolute', 'relative')
+
   def __init__(self, shared=None, buffer_size=64, low_threshold=0.3,
-               high_threshold=0.6):
+               high_threshold=0.6, rule='absolute', significance=0.05):
     if not 0 <= low_threshold < high_threshold <= 1:
       raise ValueError('need 0 <= low_threshold < high_threshold <= 1')
     if buffer_size < 1:
       raise ValueError('buffer_size must be positive')
+    if rule not in self.RULES:
+      raise ValueError('rule must be one of {}'.format(self.RULES))
+    if not 0 < significance < 0.5:
+      raise ValueError('significance must be in (0, 0.5)')
     self._shared = shared if shared is not None else shared_ranges()
     self._ranges = np.frombuffer(self._shared, dtype=np.float64).reshape(
         len(PARAMETERS), 2)
     self._buffer_size = int(buffer_size)
     self._low_threshold = float(low_threshold)
     self._high_threshold = float(high_threshold)
+    self._rule = rule
+    # One-sided z a difference must exceed to count as significant.
+    self._critical_z = statistics.NormalDist().inv_cdf(1.0 - significance)
     self._buffers = [[[], []] for _ in PARAMETERS]
+    # Per edge: the last full tally's average, and (relative rule) the
+    # baseline tally as (successes, count), or None until one is recorded.
+    self._last_rates = [[math.nan, math.nan] for _ in PARAMETERS]
+    self._baselines = [[None, None] for _ in PARAMETERS]
 
   @property
   def shared(self):
@@ -202,22 +225,63 @@ class AutomaticDomainRandomization:
   def record(self, index, edge, success):
     """Add one probe result at a setting's edge; move the edge when due.
 
-    An edge moves outward no further than the setting's limit and inward no
-    further than its start range, so every run keeps practising the start
-    scene.  Returns True when this result triggered a move.
+    When the edge's tally is full, the decision rule (see the module
+    docstring) says outward, inward or stay.  An edge moves outward no
+    further than the setting's limit and inward no further than its start
+    range, so every run keeps practising the start scene.  Under the
+    relative rule an edge that moves gets a fresh baseline from its next
+    tally, and one that cannot move (limit or start range) takes this tally
+    as its baseline.  Returns True when this result triggered a move.
     """
     buffer = self._buffers[index][edge]
     buffer.append(float(success))
     if len(buffer) < self._buffer_size:
       return False
-    average = sum(buffer) / len(buffer)
+    successes, count = sum(buffer), len(buffer)
     buffer.clear()
-    if average >= self._high_threshold:
-      outward = True
-    elif average <= self._low_threshold:
-      outward = False
+    self._last_rates[index][edge] = successes / count
+    if self._rule == 'absolute':
+      outward = self._absolute_decision(successes / count)
     else:
+      outward = self._relative_decision(index, edge, successes, count)
+    if outward is None:
       return False
+    moved = self._move(index, edge, outward)
+    if self._rule == 'relative':
+      self._baselines[index][edge] = None if moved else (successes, count)
+    return moved
+
+  def _absolute_decision(self, average):
+    """True (outward), False (inward) or None, by the fixed thresholds."""
+    if average >= self._high_threshold:
+      return True
+    if average <= self._low_threshold:
+      return False
+    return None
+
+  def _relative_decision(self, index, edge, successes, count):
+    """True (outward), False (inward) or None: this tally against the
+    edge's baseline by a one-sided two-proportion z-test.  The first tally
+    at a position only becomes the baseline."""
+    baseline = self._baselines[index][edge]
+    if baseline is None:
+      self._baselines[index][edge] = (successes, count)
+      return None
+    base_successes, base_count = baseline
+    pooled = (successes + base_successes) / (count + base_count)
+    spread = math.sqrt(pooled * (1.0 - pooled) *
+                       (1.0 / count + 1.0 / base_count))
+    if spread == 0:
+      return None
+    z = (successes / count - base_successes / base_count) / spread
+    if z >= self._critical_z:
+      return True
+    if z <= -self._critical_z:
+      return False
+    return None
+
+  def _move(self, index, edge, outward):
+    """Move one edge a step; returns whether it actually moved."""
     parameter = PARAMETERS[index]
     start_low, start_high = parameter.start_range
     low, high = self._ranges[index]
@@ -234,14 +298,17 @@ class AutomaticDomainRandomization:
     return moved
 
   def clear_probe_results(self):
-    """Drop every edge's unfinished tally of probe results.
+    """Drop every edge's unfinished tally of probe results, and (relative
+    rule) every baseline.
 
     For when the probe defence changes (BotLadder): results against the old
-    one say nothing about the new one, so each edge starts a fresh tally.
+    one say nothing about the new one, so each edge starts a fresh tally and
+    its next full tally is its baseline.
     """
     for edges in self._buffers:
       for buffer in edges:
         buffer.clear()
+    self._baselines = [[None, None] for _ in PARAMETERS]
 
   def entropy(self):
     """ADR entropy: mean log range width (nats per setting)."""
@@ -251,11 +318,21 @@ class AutomaticDomainRandomization:
 
   def metrics(self):
     """Both edges of every range and the entropy, as the trainer logs them
-    (`adr/<setting>/low`, `adr/<setting>/high`, `adr/entropy`)."""
+    (`adr/<setting>/low`, `adr/<setting>/high`, `adr/entropy`), and per edge
+    the last full tally's success rate (`adr/<setting>/<edge>_rate`) and the
+    relative rule's baseline rate (`.../<edge>_baseline`; NaN when there is
+    none)."""
     metrics = {'adr/entropy': self.entropy()}
-    for parameter, (low, high) in zip(PARAMETERS, self._ranges):
+    for i, (parameter, (low, high)) in enumerate(zip(PARAMETERS,
+                                                     self._ranges)):
       metrics['adr/{}/low'.format(parameter.name)] = float(low)
       metrics['adr/{}/high'.format(parameter.name)] = float(high)
+      for edge, name in ((LOWER, 'low'), (UPPER, 'high')):
+        baseline = self._baselines[i][edge]
+        metrics['adr/{}/{}_rate'.format(parameter.name, name)] = float(
+            self._last_rates[i][edge])
+        metrics['adr/{}/{}_baseline'.format(parameter.name, name)] = (
+            math.nan if baseline is None else baseline[0] / baseline[1])
     return metrics
 
   def load_metrics(self, metrics):

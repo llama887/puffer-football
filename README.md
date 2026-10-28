@@ -357,10 +357,24 @@ corner or throw-in would otherwise freeze the match until the timeout.
 
 `ADR_PROBE_FRACTION` (0.2) of episodes are probes: one setting is pinned at
 one edge of its range, and the attack plays against the probe defence, whose
-rows are hidden from training.  After `ADR_BUFFER_SIZE` (64) probes at an
-edge, a success rate of at least `ADR_HIGH_THRESHOLD` (0.6) moves that edge
-outward one step and at most `ADR_LOW_THRESHOLD` (0.3) moves it inward, but
-never inside the start range.
+rows are hidden from training.  Every `ADR_BUFFER_SIZE` (64) probes at an
+edge make a tally, and `ADR_RULE` decides whether the edge moves one step:
+
+- `relative` (the default): the first tally at an edge's position is its
+  baseline.  A later tally whose success rate is significantly higher than
+  the baseline (one-sided two-proportion z-test at `ADR_SIGNIFICANCE`, 0.05)
+  moves the edge outward, significantly lower inward, and the next tally is
+  the new position's baseline.  An edge grows while the policy is getting
+  better at it, whatever its success rate, instead of waiting for a fixed
+  bar that other settings may keep it under.  Comparing with the baseline
+  rather than the previous tally lets steady learning add up to a
+  significant change.  A bot raise clears the baselines.
+- `absolute`: a success rate of at least `ADR_HIGH_THRESHOLD` (0.6) moves
+  the edge outward, at most `ADR_LOW_THRESHOLD` (0.3) inward.
+
+Either way an edge never moves inside its start range or past its limits.
+The ADR log line also reports each edge's last tally (`adr/<setting>/<low|
+high>_rate`) and its baseline (`..._baseline`).
 
 The probe defence matters.  With `ADR_PROBE_DEFENCE=random` (uniform random
 defenders, which score the same as defenders standing still), the October 4
