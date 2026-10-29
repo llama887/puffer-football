@@ -99,7 +99,8 @@ PLAYER_POTENTIAL_FADE_SPEED=${PLAYER_POTENTIAL_FADE_SPEED:-0}
 # a range over them, drawn toward its newest end with OPPONENT_RECENCY), or
 # 'random' (uniform random defenders, never replaced).  ADR_RULE decides when an edge moves after each tally of
 # ADR_BUFFER_SIZE probes: 'relative' (the default) compares the tally with
-# the edge's previous one (significance ADR_SIGNIFICANCE): out on a gain of
+# the edge's reference, its first tally since it last moved (significance
+# ADR_SIGNIFICANCE): out on a gain of
 # at least ADR_MIN_IMPROVEMENT, in on a significant decline (or, with
 # ADR_PATIENCE above 0, after that many tallies without a significant gain);
 # 'absolute' moves it when

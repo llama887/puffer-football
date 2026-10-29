@@ -361,14 +361,18 @@ rows are hidden from training.  Every `ADR_BUFFER_SIZE` (64) probes at an
 edge make a tally, and `ADR_RULE` decides whether the edge moves one step:
 
 - `relative` (the default): each tally is compared with the edge's
-  previous tally (one-sided two-proportion z-test at `ADR_SIGNIFICANCE`,
-  0.05).  A significant gain of at least `ADR_MIN_IMPROVEMENT` (0.15) moves
+  reference tally (one-sided two-proportion z-test at `ADR_SIGNIFICANCE`,
+  0.05): the first tally at its position, kept until the edge moves.  A
+  fixed reference lets slow, steady gains add up; against the previous
+  tally (runs on 2026-10-28) they were too small to show from one tally to
+  the next, and the ranges stayed far narrower than the absolute rule's.  A significant gain of at least `ADR_MIN_IMPROVEMENT` (0.15) moves
   the edge outward; a smaller or insignificant gain leaves it; a
   significant decline moves it inward (and so, with `ADR_PATIENCE` above 0,
   do that many tallies in a row without a significant gain; 0, the
-  default, keeps a flat edge where it is).  The first tally at a position (and
-  after a move) is only the reference for the next, so a harder new edge is
-  not judged against the easier old one.  An edge grows when the policy is
+  default, keeps a flat edge where it is).  After a move the next tally is
+  the new reference, so a harder new edge is not judged against the easier
+  old one; a decision the edge cannot act on (at a limit or the start
+  range) makes that tally the reference.  An edge grows when the policy is
   clearly getting better at it, whatever its success rate, instead of
   waiting for a fixed bar that other settings may keep it under.  A bot
   raise clears the reference tallies.  (With patience 4, runs on 2026-10-27

@@ -1462,8 +1462,9 @@ def build_parser():
   parser.add_argument('--adr-rule', default='relative',
                       choices=('relative', 'absolute'),
                       help='when an edge moves: relative (the default) '
-                           "compares each tally with the edge's previous "
-                           'one (one-sided two-proportion z-test at '
+                           "compares each tally with the edge's reference "
+                           '(its first tally since it last moved; '
+                           'one-sided two-proportion z-test at '
                            '--adr-significance): out on a significant gain '
                            'of at least --adr-min-improvement, in on a '
                            'significant decline (or after --adr-patience '
@@ -1475,7 +1476,7 @@ def build_parser():
                            'rule')
   parser.add_argument('--adr-min-improvement', type=float, default=0.15,
                       help='relative rule: smallest significant gain in '
-                           'probe success over the previous tally that '
+                           "probe success over the edge's reference that "
                            'grows the edge')
   parser.add_argument('--adr-patience', type=int, default=0,
                       help='relative rule: tallies in a row without a '

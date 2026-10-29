@@ -516,8 +516,8 @@ def test_bot_probes_and_the_bot_check_are_the_default():
 
 
 def test_adr_edges_move_on_significant_change_by_default():
-  """ADR edges move on changes in probe success from the previous tally
-  (relative rule, one-sided z-test at 0.05): out on a significant gain of
+  """ADR edges move on changes in probe success from the edge's reference
+  tally, its first since it last moved (relative rule, one-sided z-test at 0.05): out on a significant gain of
   at least 0.15, in on a significant decline (patience, shrinking after
   tallies without a significant gain, is off by default); the fixed 0.3/0.6 thresholds remain available as
   --adr-rule absolute."""

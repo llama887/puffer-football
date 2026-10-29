@@ -281,10 +281,10 @@ def _relative(**kwargs):
 
 
 def test_relative_rule_grows_an_edge_on_a_huge_significant_gain():
-  """Each full tally is compared with the edge's previous tally (one-sided
+  """Each full tally is compared with the edge's reference tally (one-sided
   two-proportion z-test).  A gain that is significant and at least
   min_improvement moves the edge outward; the first tally at a position
-  (and the first after a move) is only the reference for the next."""
+  (and the first after a move) becomes the reference."""
   randomizer = _relative()
   index = adr.PARAMETER_INDEX['blockers']
   step = adr.PARAMETERS[index].step
@@ -311,19 +311,31 @@ def test_relative_rule_leaves_small_or_insignificant_gains():
   assert randomizer.ranges()[index][1] == 1.0
 
 
-def test_relative_rule_compares_with_the_previous_tally():
-  """The reference is the previous tally, not the first one: steady small
-  gains (1/8 -> 3/8 -> 5/8 -> 7/8) are never significant step to step, so
-  the edge stays, although 7/8 against the first 1/8 would be."""
+def test_relative_rule_compares_with_a_fixed_reference_until_the_edge_moves():
+  """The reference is the first tally at the edge's position and stays put
+  until the edge moves: steady small gains (1/8 -> 3/8 -> 5/8) are never
+  significant tally to tally, but 5/8 against the reference 1/8 is, so
+  the edge grows."""
   randomizer = _relative(patience=10)
   index = adr.PARAMETER_INDEX['blockers']
-  for successes in (1, 3, 5, 7):
+  for successes in (1, 3):
     assert not _tally(randomizer, index, adr.UPPER, successes, 8)
-  assert randomizer.ranges()[index][1] == 1.0
+  assert _tally(randomizer, index, adr.UPPER, 5, 8)
   randomizer = _relative(min_improvement=0.35)
   _tally(randomizer, index, adr.UPPER, 2, 8)
   _tally(randomizer, index, adr.UPPER, 4, 8)
-  assert _tally(randomizer, index, adr.UPPER, 8, 8)  # +0.5 over 0.5: grows
+  assert _tally(randomizer, index, adr.UPPER, 8, 8)  # +0.75 over 2/8: grows
+
+
+def test_relative_rule_rebases_an_edge_that_cannot_move():
+  """A decision the edge cannot act on (a decline at the start range) makes
+  that tally the new reference: 5/8 after a blocked drop from 6/8 to 1/8
+  is a gain over 1/8, not a shortfall against 6/8."""
+  randomizer = _relative(patience=0)
+  index = adr.PARAMETER_INDEX['blockers']
+  _tally(randomizer, index, adr.UPPER, 6, 8)
+  assert not _tally(randomizer, index, adr.UPPER, 1, 8)  # blocked inward
+  assert _tally(randomizer, index, adr.UPPER, 5, 8)
 
 
 def test_relative_rule_shrinks_an_edge_that_gets_worse():

@@ -9,17 +9,21 @@ edge has a full tally of `buffer_size` results, a decision rule may move it
 one step:
   absolute  the tally's average at or above `high_threshold` moves the edge
             outward, at or below `low_threshold` inward (OpenAI's rule);
-  relative  each tally is compared with the edge's previous tally
-            (one-sided two-proportion z-test at `significance`).  A gain
-            that is significant and at least `min_improvement` moves the
-            edge outward; a smaller or insignificant gain leaves it; a
+  relative  each tally is compared with the edge's reference tally
+            (one-sided two-proportion z-test at `significance`): the first
+            tally at the edge's position, kept until the edge moves, so
+            slow steady gains add up against a fixed target instead of
+            each being too small to show tally to tally.  A gain that is
+            significant and at least `min_improvement` moves the edge
+            outward; a smaller or insignificant gain leaves it; a
             significant decline moves it inward, and so (when `patience`
             is above 0) do `patience` tallies in a row without a
-            significant gain.  The first tally at a
-            position (and after a move) is only the reference for the next.
-            An edge grows when the policy is clearly getting better at it,
-            not when it crosses a fixed success rate, and gives ground when
-            the policy stalls or slips.
+            significant gain.  After a move the next tally is the new
+            reference; a decision the edge cannot act on (at a limit or
+            the start range) makes that tally the reference.  An edge
+            grows when the policy is clearly better at it than when it got
+            there, not when it crosses a fixed success rate, and gives
+            ground when the policy slips.
 Ranges therefore grow where the policy copes and shrink where it does not,
 each setting on its own.
 
@@ -195,10 +199,10 @@ class AutomaticDomainRandomization:
     self._patience = int(patience)
     self._buffers = [[[], []] for _ in PARAMETERS]
     # Per edge: the last full tally's average, and (relative rule) the
-    # previous tally as (successes, count) or None (none yet, or the edge
+    # reference tally as (successes, count) or None (none yet, or the edge
     # just moved), and how many tallies in a row lacked a significant gain.
     self._last_rates = [[math.nan, math.nan] for _ in PARAMETERS]
-    self._previous = [[None, None] for _ in PARAMETERS]
+    self._reference = [[None, None] for _ in PARAMETERS]
     self._stale = [[0, 0] for _ in PARAMETERS]
 
   @property
@@ -297,9 +301,9 @@ class AutomaticDomainRandomization:
     docstring) says outward, inward or stay.  An edge moves outward no
     further than the setting's limit and inward no further than its start
     range, so every run keeps practising the start scene.  Under the
-    relative rule an edge that moves takes its next tally as a reference
-    only, and any decision (moved or blocked at a limit or the start range)
-    restarts the count of tallies without a gain.  Returns True when this
+    relative rule an edge that moves takes its next tally as its new
+    reference, an edge blocked at a limit or the start range takes this
+    tally, and any decision restarts the count of tallies without a gain.  Returns True when this
     result triggered a move.
     """
     buffer = self._buffers[index][edge]
@@ -318,8 +322,8 @@ class AutomaticDomainRandomization:
     moved = self._move(index, edge, outward)
     if self._rule == 'relative':
       self._stale[index][edge] = 0
-      if moved:
-        self._previous[index][edge] = None
+      self._reference[index][edge] = (None if moved else
+                                      (successes, count))
     return moved
 
   def _absolute_decision(self, average):
@@ -332,19 +336,20 @@ class AutomaticDomainRandomization:
 
   def _relative_decision(self, index, edge, successes, count):
     """True (outward), False (inward) or None: this tally against the
-    edge's previous tally by a one-sided two-proportion z-test.
+    edge's reference tally by a one-sided two-proportion z-test.
 
     Outward on a significant gain of at least min_improvement; inward on a
     significant decline, or (patience above 0) after `patience` tallies in
     a row without a significant gain; otherwise stay (a smaller significant
-    gain restarts that count).  Without a previous tally (the first at a position) this
-    one only becomes the reference.
+    gain restarts that count).  Without a reference (the first tally at a
+    position) this one becomes the reference; otherwise the reference is
+    left as it is (record replaces it after a decision).
     """
-    previous = self._previous[index][edge]
-    self._previous[index][edge] = (successes, count)
-    if previous is None:
+    reference = self._reference[index][edge]
+    if reference is None:
+      self._reference[index][edge] = (successes, count)
       return None
-    old_successes, old_count = previous
+    old_successes, old_count = reference
     gain = successes / count - old_successes / old_count
     pooled = (successes + old_successes) / (count + old_count)
     spread = math.sqrt(pooled * (1.0 - pooled) *
@@ -381,7 +386,7 @@ class AutomaticDomainRandomization:
 
   def clear_probe_results(self):
     """Drop every edge's unfinished tally of probe results, and (relative
-    rule) every previous tally and count of tallies without a gain.
+    rule) every reference tally and count of tallies without a gain.
 
     For when the probe defence changes (BotLadder): results against the old
     one say nothing about the new one, so each edge starts a fresh tally and
@@ -390,7 +395,7 @@ class AutomaticDomainRandomization:
     for edges in self._buffers:
       for buffer in edges:
         buffer.clear()
-    self._previous = [[None, None] for _ in PARAMETERS]
+    self._reference = [[None, None] for _ in PARAMETERS]
     self._stale = [[0, 0] for _ in PARAMETERS]
 
   def entropy(self):
