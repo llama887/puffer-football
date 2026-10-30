@@ -15,6 +15,7 @@ import torch
 import pufferlib.pytorch
 
 from gfootball.env import entity_observation as entity
+from gfootball.env import kick_hold
 
 
 class RunningNormalizer(torch.nn.Module):
@@ -390,12 +391,21 @@ def save_policy_snapshot(policy, path):
   os.replace(partial, path)
 
 
+def snapshot_action_layout(path):
+  """(directions, power_kicks) of a snapshot's action head
+  (kick_hold.layout).  A 16-direction snapshot plays the engine's
+  'directions16' action set, so it needs an engine built with them."""
+  state_dict = torch.load(path, map_location='cpu', weights_only=True)
+  return kick_hold.layout(int(state_dict['actor.weight'].shape[0]))
+
+
 def load_frozen_policy(path, env):
   """Load a snapshot for inference only, on the CPU, single threaded."""
   state_dict = torch.load(path, map_location='cpu', weights_only=True)
   # Built for the observation the snapshot was trained on, which can differ
   # from `env`'s (a simple115 opponent in an entity-observation match).
-  # Its action head too: 19 default actions, or 23 with power kicks.
+  # Its action head too: 19 default actions, more with power kicks or 16
+  # directions (kick_hold.layout).
   actions = (int(state_dict['actor.weight'].shape[0])
              if 'actor.weight' in state_dict else env.single_action_space.n)
   spaces = SimpleNamespace(

@@ -34,7 +34,9 @@ from gfootball import adr
 from gfootball.env import defence
 from gfootball.env import kick_hold
 from gfootball.env import entity_observation
+from gfootball.env import football_action_set
 from gfootball.env import wrappers
+from gfootball.env.puffer_policy import snapshot_action_layout
 from gfootball.examples.train_puffer import ACTION_NAMES
 
 HORIZON = 32
@@ -146,7 +148,13 @@ def main():
   values = {p.name: float(p.start) for p in adr.PARAMETERS}
   values['ball_lateral'] = args.lateral
   values['ball_distance'] = args.distance
-  options = {'action_set': 'default', 'game_engine_random_seed': args.seed,
+  # A 16-direction checkpoint plays the engine's 16-direction action set
+  # (an engine built with them first on the path).
+  directions = (8 if args.scripted else
+                snapshot_action_layout(args.checkpoint)[0])
+  names = kick_hold.engine_action_names(directions)
+  options = {'action_set': 'default' if directions == 8 else 'directions16',
+             'game_engine_random_seed': args.seed,
              'physics_steps_per_frame': 10, 'real_time': False,
              adr.ATTACKING_TEAM: 'left'}
   if bot:
@@ -187,8 +195,8 @@ def main():
       held = scene.held_directions
       sticky.fill(0)
       attack.start_episode()
-      hold = kick_hold.KickHold(11, args.kick_hold,
-                                power_kicks=True)
+      hold = kick_hold.KickHold(11, args.kick_hold, power_kicks=True,
+                                directions=directions)
       done, step, reward = False, 0, 0.0
       path, owners, carrier = [], [], []
       keeper_had, defender_had = False, False
@@ -239,10 +247,11 @@ def main():
           at = player if team == 0 else near
           carrier.append([step, round(float(attackers[at][0]), 4),
                           round(float(attackers[at][1]), 4),
-                          ACTION_NAMES[actions[at]]])
+                          names[actions[at]]])
         for i in range(11):
-          name = ACTION_NAMES[actions[i]]
-          if name in DIRECTIONS:
+          name = names[actions[i]]
+          if (name in DIRECTIONS or
+              name in football_action_set.DIRECTION16_NAMES):
             last_dir[i] = name
           elif name == 'release_direction':
             last_dir[i] = 'none'
