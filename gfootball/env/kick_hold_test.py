@@ -87,6 +87,41 @@ def test_power_kicks_hold_full_power_while_default_kicks_stay_quick():
     assert kick_hold.ACTION_NAMES[actions[0]] == name[len('power_'):]
 
 
+def test_sixteen_directions_sit_between_the_engine_and_the_power_kicks():
+  """With 16 directions the engine's actions are the 19 default ones then the
+  8 in-between directions; power kicks follow them and map back to their
+  kick, and the directions pass through untouched."""
+  engine = kick_hold.engine_action_names(16)
+  assert engine[:kick_hold.BASE_ACTION_COUNT] == kick_hold.ACTION_NAMES
+  assert len(engine) == kick_hold.BASE_ACTION_COUNT + 8
+  names = kick_hold.action_names(power_kicks=True, directions=16)
+  assert names == engine + kick_hold.POWER_ACTION_NAMES
+  actions = np.arange(len(names))
+  kick_hold.to_base(actions, directions=16)
+  assert actions[:len(engine)].tolist() == list(range(len(engine)))
+  assert [kick_hold.ACTION_NAMES[a] for a in actions[len(engine):]] == [
+      name[len('power_'):] for name in kick_hold.POWER_ACTION_NAMES]
+  hold = kick_hold.KickHold(1, power_kicks=True, directions=16)
+  sent = []
+  for step in range(kick_hold.MAX_STEPS + 1):
+    actions = np.array([names.index('power_shot') if step == 0 else
+                        names.index('top_top_right')])
+    hold.apply(actions)
+    sent.append(names[actions[0]])
+  assert sent == ['shot'] * kick_hold.MAX_STEPS + ['top_top_right']
+  for directions, power_kicks in ((8, False), (8, True), (16, False),
+                                  (16, True)):
+    assert kick_hold.layout(len(kick_hold.action_names(
+        power_kicks, directions))) == (directions, power_kicks)
+  for bad in (lambda: kick_hold.engine_action_names(12),
+              lambda: kick_hold.layout(20)):
+    try:
+      bad()
+    except ValueError:
+      continue
+    raise AssertionError('must be refused')
+
+
 if __name__ == '__main__':
   for test_name, test in sorted(globals().items()):
     if test_name.startswith('test_'):

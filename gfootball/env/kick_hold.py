@@ -22,8 +22,12 @@ While a hold runs, the agent's own choices are replaced by the held button
 (its direction is sticky, so the aim stays put).  The engine fires a held
 kick by itself once the gauge passes 500 ms and takes every step's press as
 a new one, so a hold longer than MAX_STEPS would start a second kick; 5
-steps gives a gauge of 500 ms, shot power ~0.63.  The engine only knows the
-19 default actions: to_base maps power actions to their kick.
+steps gives a gauge of 500 ms, shot power ~0.63.  The engine only knows its
+own actions: to_base maps power actions to their kick.
+
+A match's actions are the engine's (the 19 default ones; with `directions`
+16, followed by football_action_set.DIRECTION16_NAMES, 27 in all), then the
+power kicks when enabled.
 """
 
 import numpy as np
@@ -33,6 +37,7 @@ from gfootball.env import football_action_set
 ACTION_NAMES = tuple(
     str(action) for action in football_action_set.action_set_dict['default'])
 BASE_ACTION_COUNT = len(ACTION_NAMES)
+DIRECTIONS = (8, 16)
 KICK_ACTIONS = frozenset(
     ACTION_NAMES.index(name)
     for name in ('long_pass', 'high_pass', 'short_pass', 'shot'))
@@ -44,29 +49,53 @@ _POWER_BASE = np.array([ACTION_NAMES.index(name[len('power_'):])
 MAX_STEPS = 5
 
 
-def action_names(power_kicks=False):
-  """The action names a match exposes: the 19 default ones, plus the power
-  kicks when enabled."""
-  return ACTION_NAMES + (POWER_ACTION_NAMES if power_kicks else ())
+def engine_action_names(directions=8):
+  """The engine's actions: the 19 default ones, plus the 8 in-between
+  directions with `directions` 16."""
+  if directions not in DIRECTIONS:
+    raise ValueError('directions must be one of {}'.format(DIRECTIONS))
+  return ACTION_NAMES + (football_action_set.DIRECTION16_NAMES
+                         if directions == 16 else ())
 
 
-def to_base(actions):
+def action_names(power_kicks=False, directions=8):
+  """The action names a match exposes: the engine's, plus the power kicks
+  when enabled."""
+  return (engine_action_names(directions) +
+          (POWER_ACTION_NAMES if power_kicks else ()))
+
+
+def layout(action_count):
+  """(directions, power_kicks) of a policy choosing among `action_count`
+  actions."""
+  for directions in DIRECTIONS:
+    for power_kicks in (False, True):
+      if len(action_names(power_kicks, directions)) == action_count:
+        return directions, power_kicks
+  raise ValueError('no action layout has {} actions'.format(action_count))
+
+
+def to_base(actions, directions=8):
   """Map power-kick actions to their base kick, in place; returns actions."""
-  power = actions >= BASE_ACTION_COUNT
+  base = len(engine_action_names(directions))
+  power = actions >= base
   if power.any():
-    actions[power] = _POWER_BASE[actions[power] - BASE_ACTION_COUNT]
+    actions[power] = _POWER_BASE[actions[power] - base]
   return actions
 
 
 class KickHold:
   """Per-agent kick holds for one match (`agents` action rows)."""
 
-  def __init__(self, agents, steps=1, power_kicks=False):
+  def __init__(self, agents, steps=1, power_kicks=False, directions=8):
     steps = int(steps)
     if not 1 <= steps <= MAX_STEPS:
       raise ValueError('kick hold steps must be in [1, {}]'.format(MAX_STEPS))
     self.steps = steps
     self.power_kicks = bool(power_kicks)
+    self.directions = directions
+    # Power actions come right after the engine's.
+    self._base = len(engine_action_names(directions))
     self._button = np.zeros(agents, dtype=np.int64)
     self._left = np.zeros(agents, dtype=np.int64)
 
@@ -88,13 +117,13 @@ class KickHold:
       self._left[held] -= 1
     free = ~held if controlled is None else ~held & controlled
     if self.power_kicks:
-      power = free & (actions >= BASE_ACTION_COUNT)
+      power = free & (actions >= self._base)
       if power.any():
-        self._button[power] = _POWER_BASE[actions[power] - BASE_ACTION_COUNT]
+        self._button[power] = _POWER_BASE[actions[power] - self._base]
         self._left[power] = MAX_STEPS - 1
     if self.steps > 1:
       starts = free & np.isin(actions, tuple(KICK_ACTIONS))
       self._button[starts] = actions[starts]
       self._left[starts] = self.steps - 1
-    to_base(actions)
+    to_base(actions, self.directions)
     return held

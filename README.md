@@ -366,6 +366,16 @@ of training (non-probe) episodes' `ball_lateral` over ±1.6 one-kick reaches
 (`adr.WIDE_PRACTICE_REACHES`), so balls one kick cannot score from are
 practised whatever the lateral range; infos mark them `wide_practice`.
 
+`DIRECTIONS=16` adds a movement direction between every two of the default
+eight (`right_top_right`, `top_top_right`, ... 22.5° apart; 27 actions, 31
+with power kicks), and a kick goes along the held direction, so kicks can
+aim 16 ways too.  The stock engine does not have them: build an engine with
+the eight extra cases in `game_env.cpp` and `ai.cpp` and point `ENGINE_DIR`
+at the directory holding that `gfootball_engine`, which the launcher puts
+ahead of the repo's on `PYTHONPATH` (the env refuses `directions=16`
+otherwise).  The entity observation keeps its size: an in-between direction
+shows as 0.5 on each of the two default directions it lies between.
+
 `LATERAL_SCALING=reach` couples the lateral position to the distance.  With
 the magnet off a kick goes along the pressed direction (straight or a ~37°
 diagonal), so one kick scores from |y| up to about `0.044 + 0.49 * distance`

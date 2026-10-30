@@ -421,6 +421,67 @@ class PufferEnvTest(absltest.TestCase):
     finally:
       env.close()
 
+  def test_sixteen_directions_reach_the_engine_and_the_sticky_buttons(self):
+    """directions=16 puts the 8 in-between directions after the default
+    actions (power kicks after them).  They reach the engine unchanged, the
+    agent's sticky buttons show half of each neighbour, and the right
+    team's are turned like the default ones.  An engine without them
+    refuses the option."""
+    from gfootball.env import football_action_set
+    from gfootball.env import kick_hold
+
+    with self.assertRaisesRegex(ValueError, 'directions must be'):
+      puffer_env.FootballPufferEnv(directions=12)
+    if not football_action_set.DIRECTION16_SUPPORTED:
+      with self.assertRaisesRegex(ValueError, 'ENGINE_DIR'):
+        puffer_env.FootballPufferEnv(directions=16)
+      return
+
+    class Recording:
+      def __init__(self, wrapped):
+        self.wrapped, self.sent = wrapped, []
+
+      def step(self, actions):
+        self.sent.append(np.asarray(actions).copy())
+        return self.wrapped.step(actions)
+
+      def __getattr__(self, name):
+        return getattr(self.wrapped, name)
+
+    names = kick_hold.action_names(power_kicks=True, directions=16)
+    env = puffer_env.FootballPufferEnv(frame_stack=1, seed=5,
+                                       adr_shared=adr.shared_ranges(),
+                                       observation='entities',
+                                       power_kicks=True, directions=16)
+    try:
+      self.assertEqual(env.single_action_space.n, len(names))
+      env.reset()
+      env._engine = Recording(env._engine)
+      actions = np.full(22, names.index('idle'), dtype=np.int32)
+      actions[3] = names.index('top_top_right')
+      actions[4] = names.index('power_shot')
+      actions[14] = names.index('right_top_right')
+      env.step(actions)
+      sent = env._engine.sent[0]
+      self.assertEqual(names[sent[3]], 'top_top_right')
+      self.assertEqual(names[sent[4]], 'shot')
+      self.assertEqual(names[sent[14]], 'right_top_right')
+      sticky_names = entity_observation._STICKY_NAMES
+      held = {sticky_names[i]: float(env._sticky[3, i])
+              for i in np.flatnonzero(env._sticky[3])}
+      self.assertEqual(held, {'top_right': 0.5, 'top': 0.5})
+    finally:
+      env.close()
+    flipped = {
+        str(action): str(observation_rotation.flip_single_action(
+            action, {'action_set': 'directions16'}))
+        for action in football_action_set.action_set_dict['directions16']}
+    self.assertEqual(flipped['right_top_right'], 'left_bottom_left')
+    self.assertEqual(flipped['top_top_right'], 'bottom_bottom_left')
+    self.assertEqual(flipped['top_top_left'], 'bottom_bottom_right')
+    self.assertEqual(flipped['left_top_left'], 'right_bottom_right')
+    self.assertTrue(all(flipped[flipped[name]] == name for name in flipped))
+
   def test_adr_values_build_the_scene_they_describe(self):
     """With adr.VALUES the scene comes from explicit settings.
 

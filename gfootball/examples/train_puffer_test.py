@@ -333,7 +333,8 @@ def test_evaluation_scores_on_fixed_adr_difficulty_scenes():
   assert build_parser().parse_args([]).evaluation_difficulties == '0.25,0.5,1.0'
   seen = []
 
-  def fake_evaluate(policy, pool, episodes, seed, device, recurrent_horizon):
+  def fake_evaluate(policy, pool, episodes, seed, device, recurrent_horizon,
+                    directions=8):
     ranges = adr.AutomaticDomainRandomization(
         shared=pool.kwargs['adr_shared']).ranges()
     seen.append((pool.kwargs, seed, episodes))
@@ -517,7 +518,8 @@ def test_evaluation_pools_attack_from_the_left_and_read_the_bot_difficulty():
   evaluator = Evaluator(args, make_pool=pools, bot_difficulty=bot)
   seen = []
 
-  def fake_evaluate(policy, pool, episodes, seed, device, recurrent_horizon):
+  def fake_evaluate(policy, pool, episodes, seed, device, recurrent_horizon,
+                    directions=8):
     played = adr.AutomaticDomainRandomization(
         shared=pool.kwargs['adr_shared']).ranges()
     seen.append((pool.kwargs['frozen_defence_path'], played, seed, episodes))
@@ -612,6 +614,69 @@ def test_power_kicks_are_opt_in_reach_evaluation_and_load_either_head():
       save_policy_snapshot(FootballPolicy(saved, hidden_size=16), path)
       loaded = load_frozen_policy(path, other)
       assert loaded.actor.out_features == saved.single_action_space.n
+
+
+def test_sixteen_directions_reach_evaluation_and_its_action_counts():
+  """--directions defaults to 8 and reaches every evaluation pool; with 16,
+  evaluation counts the in-between directions under their own names and
+  power kicks as their kick."""
+  from gfootball import adr
+  from gfootball.env import kick_hold
+  from gfootball.examples import train_puffer
+  assert build_parser().parse_args([]).directions == 8
+  args = build_parser().parse_args(['--directions', '16', '--power-kicks',
+                                    '--evaluation-difficulties', '0.5'])
+  pools = _RecordingPools()
+  evaluator = Evaluator(args, make_pool=pools)
+  calls = []
+  with patch.object(train_puffer, 'evaluate_episodes',
+                    lambda *a, **k: calls.append(k) or {'success_rate': 0.5}):
+    evaluator.score(None, 0.5, 'idle')
+    evaluator.score_ranges(None, adr.AutomaticDomainRandomization().ranges(),
+                           'bot', 16)
+  assert all(kwargs['directions'] == 16 for kwargs in pools.built)
+  assert all(kwargs['directions'] == 16 for kwargs in calls)
+
+  names = kick_hold.action_names(power_kicks=True, directions=16)
+  played = [names.index('top_top_right'), names.index('power_shot'),
+            names.index('right'), names.index('top_top_right')]
+
+  class ScriptedPlayer:
+    def __init__(self, *args, **kwargs):
+      self.step = 0
+
+    def act(self, observations, match_ids, terminals):
+      action = played[self.step % len(played)]
+      self.step += 1
+      return (torch.tensor([action]), torch.zeros(1, len(names)))
+
+  class OneMatch:
+    num_agents = 1
+    driver_env = SimpleNamespace(num_agents=1)
+
+    def async_reset(self, seed):
+      self.seed, self.steps = seed, 0
+
+    def recv(self):
+      infos = []
+      if self.steps == len(played):
+        infos.append({'success': 1.0, 'env_seed': float(self.seed),
+                      'episode_length': self.steps})
+      return (np.ones((1, 4), np.float32), np.zeros(1), np.zeros(1, bool),
+              np.zeros(1, bool), infos, np.zeros(1, int), np.ones(1, bool))
+
+    def send(self, actions):
+      self.steps += 1
+
+  policy = SimpleNamespace(training=False, eval=lambda: None,
+                           train=lambda mode: None)
+  with patch.object(train_puffer, 'PolicyPlayer', ScriptedPlayer):
+    metrics = train_puffer.evaluate_episodes(policy, OneMatch(), 1, 0, 'cpu',
+                                             32, directions=16)
+  assert metrics['action_top_top_right_fraction'] == 0.5
+  assert metrics['action_shot_fraction'] == 0.25
+  assert metrics['action_right_fraction'] == 0.25
+  assert 'action_power_shot_fraction' not in metrics
 
 
 def test_evaluation_needs_two_workers():

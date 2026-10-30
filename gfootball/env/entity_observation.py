@@ -27,8 +27,9 @@ tokens (better generalization) and only the landmark offsets say where it
 is.  Offsets are divided by the pitch's length and width (PITCH_SIZE), so
 they lie in [-1, 1].  The axes stay aligned with the pitch, +x toward the
 goal the agent attacks (the engine turns the pitch for the right team):
-the eight movement actions are pitch directions, so a frame that turned
-with the player would no longer match what an action does.
+the movement actions (8, or 16 with the in-between ones) are pitch
+directions, so a frame that turned with the player would no longer match
+what an action does.
 """
 
 import numpy as np
@@ -47,8 +48,11 @@ _BALL_VELOCITY_SCALE = 0.05
 # [-0.42, 0.42]); offsets are divided by these.
 PITCH_SIZE = np.array([2.0, 0.84], dtype=np.float32)
 
+# The engine's actions, with the 16-direction ones (football_action_set.
+# DIRECTION16_NAMES) after the default 19, so the button tables cover both.
 _ACTION_NAMES = [str(action) for action in
-                 football_action_set.action_set_dict['default']]
+                 football_action_set.action_set_dict['default']] + list(
+                     football_action_set.DIRECTION16_NAMES)
 _STICKY_NAMES = [str(action) for action in
                  football_action_set.get_sticky_actions(
                      {'action_set': 'default'})]
@@ -87,27 +91,46 @@ PLAYERS_START = CONTEXT_FEATURES + BALL_FEATURES
 SIZE = PLAYERS_START + PLAYERS * PLAYER_FEATURES
 
 
+# The two default directions each 16-direction one lies between.
+_BETWEEN = {
+    'right_top_right': ('right', 'top_right'),
+    'top_top_right': ('top_right', 'top'),
+    'top_top_left': ('top', 'top_left'),
+    'left_top_left': ('top_left', 'left'),
+    'left_bottom_left': ('left', 'bottom_left'),
+    'bottom_bottom_left': ('bottom_left', 'bottom'),
+    'bottom_bottom_right': ('bottom', 'bottom_right'),
+    'right_bottom_right': ('bottom_right', 'right'),
+}
+
+
 def _button_tables():
-  """Per action: which sticky buttons it keeps and which it presses.
+  """Per action: which sticky buttons it keeps and what it presses.
 
   A direction replaces the held direction; release_direction drops it;
   sprint/dribble and their releases set or clear their own button; every
-  other action leaves the buttons alone.
+  other action leaves the buttons alone.  A 16-direction one holds 0.5 on
+  each of the two default directions it lies between, so the row keeps its
+  size and an 8-direction policy reads it as the nearest directions.
   """
-  keep = np.ones((len(_ACTION_NAMES), STICKY_ACTIONS), dtype=bool)
-  press = np.zeros((len(_ACTION_NAMES), STICKY_ACTIONS), dtype=bool)
+  keep = np.ones((len(_ACTION_NAMES), STICKY_ACTIONS), dtype=np.float32)
+  press = np.zeros((len(_ACTION_NAMES), STICKY_ACTIONS), dtype=np.float32)
   directions = [i for i, name in enumerate(_STICKY_NAMES)
                 if name not in ('sprint', 'dribble')]
   for action, name in enumerate(_ACTION_NAMES):
     if name in _STICKY_NAMES:
       button = _STICKY_NAMES.index(name)
       if button in directions:
-        keep[action, directions] = False
-      press[action, button] = True
+        keep[action, directions] = 0
+      press[action, button] = 1
+    elif name in _BETWEEN:
+      keep[action, directions] = 0
+      for neighbour in _BETWEEN[name]:
+        press[action, _STICKY_NAMES.index(neighbour)] = 0.5
     elif name == 'release_direction':
-      keep[action, directions] = False
+      keep[action, directions] = 0
     elif name in ('release_sprint', 'release_dribble'):
-      keep[action, _STICKY_NAMES.index(name[len('release_'):])] = False
+      keep[action, _STICKY_NAMES.index(name[len('release_'):])] = 0
   return keep, press
 
 
@@ -123,7 +146,7 @@ def press_buttons(sticky, actions):
   engine queries per player per step of asking the engine.
   """
   sticky *= _KEEP_BUTTONS[actions]
-  sticky[_PRESS_BUTTONS[actions]] = 1
+  np.maximum(sticky, _PRESS_BUTTONS[actions], out=sticky)
   return sticky
 
 

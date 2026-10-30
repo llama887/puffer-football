@@ -102,7 +102,12 @@ POWER_KICK_ARGS=(--no-power-kicks)
 if [[ ${POWER_KICKS:-0} == 1 ]]; then
   POWER_KICK_ARGS=(--power-kicks)
 fi
+# DIRECTIONS=16 adds a direction between every two of the default eight
+# (22.5 degrees apart, 8 more actions).  The engine has to be built with
+# them: ENGINE_DIR names the directory holding that gfootball_engine, put
+# ahead of the repo's on PYTHONPATH.
 ADR_ARGS=("${POWER_KICK_ARGS[@]}"
+          --directions "${DIRECTIONS:-8}"
           --kick-hold-steps "${KICK_HOLD_STEPS:-1}"
           --wide-practice-fraction "${WIDE_PRACTICE_FRACTION:-0}"
           --lateral-scaling "${LATERAL_SCALING:-absolute}"
@@ -214,7 +219,7 @@ if [ ! -x "$ENV_PREFIX/bin/python" ]; then
 fi
 export PATH="$ENV_PREFIX/bin:$PATH"
 export LD_LIBRARY_PATH="$TOOLCHAIN_PREFIX/lib:$ENV_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export PYTHONPATH="$REPO:$REPO/third_party"
+export PYTHONPATH="${ENGINE_DIR:+$ENGINE_DIR:}$REPO:$REPO/third_party"
 export GFOOTBALL_DATA_DIR="$REPO/third_party/gfootball_engine/data"
 # Every engine reset re-reads animations, meshes and bitmaps from the data
 # dir.  From /scratch that is ~280 ms per reset with multi-second stragglers

@@ -229,7 +229,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                adr_probe_defence=defence.RANDOM, bot_difficulty=None,
                attacking_team=None, lateral_scaling='absolute',
                kick_hold_steps=1, wide_practice_fraction=0.0,
-               power_kicks=False):
+               power_kicks=False, directions=8):
     if frame_stack not in (1, 4):
       raise ValueError('frame_stack must be 1 or 4')
     # 'simple115': simple115v2 made egocentric (and sorted); 'entities': the
@@ -246,11 +246,21 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._lateral_scaling = lateral_scaling
     # One kick press counts as kick_hold_steps held steps (kick power,
     # gfootball/env/kick_hold.py), for the rows the caller acts for.
-    # power_kicks adds kick_hold.POWER_ACTION_NAMES after the 19 default
+    # power_kicks adds kick_hold.POWER_ACTION_NAMES after the engine's
     # actions: a power kick holds its kick for full power, the default kicks
-    # stay quick single presses.
+    # stay quick single presses.  directions 16 adds the 8 in-between
+    # directions (football_action_set.DIRECTION16_NAMES) to the engine's
+    # actions, which needs an engine built with them.
+    if directions not in kick_hold.DIRECTIONS:
+      raise ValueError('directions must be one of {}'.format(
+          kick_hold.DIRECTIONS))
+    if directions == 16 and not football_action_set.DIRECTION16_SUPPORTED:
+      raise ValueError('directions=16 needs an engine built with the 16 '
+                       'directions first on the path (ENGINE_DIR)')
+    self._directions = directions
     self._power_kicks = bool(power_kicks)
-    self._kick_hold = kick_hold.KickHold(22, kick_hold_steps, power_kicks)
+    self._kick_hold = kick_hold.KickHold(22, kick_hold_steps, power_kicks,
+                                         directions)
     # Training (non-probe) episodes with ball_lateral drawn over
     # +- adr.WIDE_PRACTICE_REACHES one-kick reaches, so the policy practises
     # balls a single kick cannot score from.
@@ -285,7 +295,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       self.single_observation_space = gymnasium.spaces.Box(
           low=-1, high=1, shape=(115 * frame_stack,), dtype=np.float32)
     self.single_action_space = gymnasium.spaces.Discrete(
-        len(kick_hold.action_names(self._power_kicks)))
+        len(kick_hold.action_names(self._power_kicks, self._directions)))
     super().__init__(buf)
 
     self._env_name = env_name
@@ -307,9 +317,9 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     # defence plays ADR probe episodes.  Either way the defending rows are
     # hidden from the caller, so they are never trained.
     def side(spec):
-      # Defences act in the engine's own 19 actions (random and idle draw
-      # from them; a snapshot brings its own head, and to_base maps any
-      # power kick it plays).
+      # Random and idle defences draw from the 19 default actions; a
+      # snapshot brings its own head, and to_base maps any power kick it
+      # plays.
       return defence.Defence(spec, kick_hold.BASE_ACTION_COUNT, self._seed,
                              memory_window=frozen_defence_horizon,
                              sort_players=sort_players)
@@ -410,7 +420,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     the left team only, the left team attacking every episode and the right
     team left to the engine's AI."""
     options = {
-        'action_set': 'default',
+        'action_set': 'default' if self._directions == 8 else 'directions16',
         'fast_mode': True,
         'game_engine_random_seed': self._seed,
         # simple115v2 does not encode sticky actions, and producing them
@@ -605,7 +615,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._kick_hold.apply(actions, controlled=episode_active_mask)
     if self._episode_defence is not None:
       actions[self._defending_rows()] = self._defence_actions
-      kick_hold.to_base(actions)
+      kick_hold.to_base(actions, self._directions)
     warmup = self._warmup_actions is not None
     if warmup:
       pressed = self._warmup_actions > 0
