@@ -199,6 +199,37 @@ def centralized_score_rewards(score_reward, active_mask, out=None):
   return rewards
 
 
+# Fetch drill rewards (FootballPufferEnv's fetch_reward).
+FETCH_REWARDS = ('none', 'team_potential', 'agent_potential', 'touch_team',
+                 'touch_agent')
+_FETCH_POTENTIAL_SCALE = 1.0
+_FETCH_DIRECTIONS = np.array(
+    [[-1, 0], [-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1]],
+    dtype=np.float64) / np.linalg.norm(
+        [[-1, 0], [-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1]],
+        axis=1, keepdims=True)
+
+
+def fetch_drill_values(rng):
+  """The ADR settings of one fetch drill episode.
+
+  A race for a still ball somewhere on the attacking half and beyond, nearest
+  attacker 0.1 to 0.6 away, nobody holding a direction, no blockers.  Unlike
+  the ADR ranges these never move: the drill asks only whether a policy can
+  learn to go to the ball, not how hard a scene it copes with.
+  """
+  values = {parameter.name: parameter.start for parameter in adr.PARAMETERS}
+  values.update({
+      'ball_distance': float(rng.uniform(0.2, 0.9)),
+      'ball_lateral': float(rng.uniform(-0.3, 0.3)),
+      'blockers': 0.0,
+      'fetch_distance': float(rng.uniform(0.1, 0.6)),
+      'defender_head_start': 0.5,
+      'formation': float(rng.uniform(0.0, 1.0)),
+  })
+  return values
+
+
 # How many pool snapshots a worker keeps loaded; recency keeps probes on the
 # newest few, so older ones are reloaded only now and then.
 _POOL_CACHE_SIZE = 8
@@ -231,7 +262,17 @@ class FootballPufferEnv(pufferlib.PufferEnv):
   A probe defence of defence.POOL is a saved snapshot of the learner: the
   one in `opponent_dir` (opponent_file) that the probe's ADR `opponent`
   value names, out of the `adr_opponents` saved so far (see adr.py).  The
-  newest few are kept loaded.  `attacking_team` 'left'
+  newest few are kept loaded.
+
+  `fetch_reward` (FETCH_REWARDS, entity observations only) turns every
+  episode into the fetch drill: a still ball (fetch_drill_values), the left
+  team fetching, idle hidden defenders, and the first attacker touch ending
+  the episode.  It replaces every other reward with: 'none' nothing;
+  'team_potential' strict shaping on the nearest attacker's distance, paid
+  to all attackers; 'agent_potential' strict shaping on each attacker's own
+  distance; 'touch_team' 1 to all attackers on the touch; 'touch_agent' 1 to
+  the toucher.  The potentials telescope, so they cannot change any action's
+  true advantage; the touch rewards can.  `attacking_team` 'left'
   makes the left team attack in the self-play engine too (evaluation pools,
   so every defence plays the same scenes as the bot); None alternates.
   """
@@ -244,7 +285,23 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                adr_shared=None, adr_probe_fraction=0.0,
                adr_probe_defence=defence.RANDOM, bot_difficulty=None,
                attacking_team=None, opponent_dir=None,
-               adr_opponents=None, adr_opponent_recency=3.0):
+               adr_opponents=None, adr_opponent_recency=3.0,
+               fetch_reward=None):
+    if fetch_reward is not None:
+      if fetch_reward not in FETCH_REWARDS:
+        raise ValueError('fetch_reward must be one of {}'.format(FETCH_REWARDS))
+      if observation != 'entities':
+        raise ValueError('the fetch drill needs entity observations')
+      frozen_defence_path = defence.IDLE
+      attacking_team = 'left'
+      ball_potential_scale = 0.0
+      player_potential_scale = 0.0
+      adr_probe_fraction = 0.0
+    self._fetch_reward = fetch_reward
+    self._fetch_potential = None
+    self._fetch_steps = 0
+    self._fetch_held_toward = 0
+    self._fetch_pressed_direction = 0
     if frame_stack not in (1, 4):
       raise ValueError('frame_stack must be 1 or 4')
     # 'simple115': simple115v2 made egocentric (and sorted); 'entities': the
@@ -457,6 +514,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       self._adr_probe = (index, edge)
     else:
       self._adr_values = self._adr.sample(self._episode_rng)
+    if self._fetch_reward:
+      self._adr_values = fetch_drill_values(self._episode_rng)
     probe = self._adr_probe is not None
     self._bot_episode = self._probe_bot if probe else self._frozen_bot
     self._engine = self._bot_engine() if self._bot_episode else self._env
@@ -487,7 +546,57 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       self._active_mask.fill(False)
     if self._ball_potential_scale or self._player_potential_scale:
       self._set_potentials(observations)
+    if self._fetch_reward in ('team_potential', 'agent_potential'):
+      self._fetch_potential = self._fetch_potentials()
+    self._fetch_steps = 0
+    self._fetch_held_toward = 0
+    self._fetch_pressed_direction = 0
     return observations
+
+  def _fetch_offsets(self):
+    """The attackers' (agent order) offsets to the ball, y in x-distance
+    units, where the eight directions are evenly spaced."""
+    view = self._raw_views[0]
+    players = [self._raw_views[agent]['active'] for agent in range(11)]
+    offsets = (np.asarray(view['ball'][:2], dtype=np.float64) -
+               np.asarray(view['left_team'], dtype=np.float64)[players])
+    offsets[:, 1] *= _Y_TO_X_DISTANCE
+    return offsets
+
+  def _fetch_potentials(self):
+    """Each attacker's potential: minus its own distance to the ball, or
+    with 'team_potential' minus the nearest attacker's, for all of them."""
+    distances = np.linalg.norm(self._fetch_offsets(), axis=1)
+    if self._fetch_reward == 'team_potential':
+      distances = np.full(11, distances.min())
+    return -_FETCH_POTENTIAL_SCALE * distances
+
+  def _record_fetch_behaviour(self, actions):
+    """Count, for this step's nearest attacker, whether it pressed a
+    direction and whether the direction it now holds points at the ball."""
+    offsets = self._fetch_offsets()
+    nearest = int(np.argmin(np.linalg.norm(offsets, axis=1)))
+    held = self._sticky[nearest, :8]
+    toward = int(np.argmax(_FETCH_DIRECTIONS @ offsets[nearest]))
+    self._fetch_steps += 1
+    self._fetch_held_toward += int(held.any() and held.argmax() == toward)
+    self._fetch_pressed_direction += int(1 <= actions[nearest] <= 8)
+
+  def _fetch_rewards(self, touched, done):
+    """This step's rewards for all 22 rows under the drill's reward."""
+    rewards = np.zeros(self.num_agents, dtype=np.float32)
+    if self._fetch_potential is not None:
+      current = self._fetch_potentials()
+      rewards[:11] = (0.0 if done else self._potential_gamma * current
+                      ) - self._fetch_potential
+      self._fetch_potential = current
+    if touched and self._fetch_reward == 'touch_team':
+      rewards[:11] = 1.0
+    if touched and self._fetch_reward == 'touch_agent':
+      owner = self._raw_views[0]['ball_owned_player']
+      players = [self._raw_views[agent]['active'] for agent in range(11)]
+      rewards[players.index(owner)] = 1.0
+    return rewards
 
   def _pool_defence(self, opponent):
     """The Defence playing pool snapshot `opponent` (an ADR opponent
@@ -618,6 +727,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       self._warmup_actions = None
     if self._observation == 'entities':
       entity_observation.press_buttons(self._sticky, actions)
+    if self._fetch_reward:
+      self._record_fetch_behaviour(actions)
     # The bot engine takes the left team's 11 actions only.
     observations, _, done, info = self._engine.step(
         actions[:11] if self._bot_episode else actions)
@@ -636,6 +747,10 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     attacking_owner = 1 if self._attacking_left else 2
     if owner == attacking_owner:
       self._possession_steps += 1
+    touched = bool(self._fetch_reward) and owner == attacking_owner
+    if self._fetch_reward:
+      done = bool(done) or touched
+      rewards = self._fetch_rewards(touched, done)
     # +1 means the ball is on the goal being attacked, -1 the other end.
     advance = float(frame[88] if self._attacking_left else -frame[88])
     self._advance_sum += advance
@@ -691,6 +806,15 @@ class FootballPufferEnv(pufferlib.PufferEnv):
               self._shaping_return[0 if self._attacking_left else 1]),
           'score_reward': float(info['score_reward']),
       })
+      if self._fetch_reward:
+        infos[0].update({
+            'success': float(touched),
+            'fetch_touched': float(touched),
+            'fetch_held_toward': (
+                self._fetch_held_toward / max(1, self._fetch_steps)),
+            'fetch_pressed_direction': (
+                self._fetch_pressed_direction / max(1, self._fetch_steps)),
+        })
       observations = self._reset_match()
       self._episode_return.fill(0)
       self._shaping_return.fill(0)

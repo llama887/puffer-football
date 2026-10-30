@@ -571,6 +571,93 @@ class PufferEnvTest(absltest.TestCase):
     finally:
       env.close()
 
+  def _run_at_the_ball(self, env, steps=400):
+    """Every attacker runs at the ball until the episode ends; returns the
+    rewards per step, the potentials first seen and the final infos."""
+    rewards, infos = [], []
+    directions = np.array([[-1, 0], [-1, -1], [0, -1], [1, -1], [1, 0],
+                           [1, 1], [0, 1], [-1, 1]], dtype=np.float64)
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+    for _ in range(steps):
+      view = env._raw_views[0]
+      ball = np.asarray(view['ball'][:2])
+      actions = np.zeros(22, dtype=np.int32)
+      for agent in range(11):
+        player = env._raw_views[agent]['active']
+        offset = ball - np.asarray(view['left_team'][player])
+        offset[1] *= 83.6 / 54.4
+        actions[agent] = 1 + int(np.argmax(directions @ offset))
+      _, step_rewards, _, _, infos = env.step(actions)
+      rewards.append(step_rewards.copy())
+      if infos:
+        break
+    return np.array(rewards), infos
+
+  def test_fetch_drill_scene_is_a_still_ball_with_idle_defenders(self):
+    """A drill episode is a race for a still ball: no blockers, no carrier,
+    defenders idle and hidden, the left team fetching."""
+    env = puffer_env.FootballPufferEnv(frame_stack=1, seed=3,
+                                       observation='entities',
+                                       fetch_reward='none')
+    try:
+      observations, _ = env.reset()
+      self.assertTrue(env._attacking_left)
+      self.assertTrue(env._episode_loose_ball)
+      self.assertFalse(np.any(observations[11:]))
+      self.assertEqual(env._adr_values['blockers'], 0.0)
+      self.assertEqual(int(env._raw_views[0]['ball_owned_team']), -1)
+      np.testing.assert_array_equal(env._defence_actions, np.zeros(11))
+    finally:
+      env.close()
+
+  def test_fetch_drill_ends_on_the_first_touch_and_pays_by_its_reward(self):
+    """The first attacker touch ends the episode.  'touch_team' pays every
+    attacker 1, 'touch_agent' only the toucher, 'none' nobody."""
+    expected = {'none': 0.0, 'touch_team': 11.0, 'touch_agent': 1.0}
+    for reward, total in expected.items():
+      env = puffer_env.FootballPufferEnv(frame_stack=1, seed=3,
+                                         observation='entities',
+                                         fetch_reward=reward)
+      try:
+        env.reset()
+        rewards, infos = self._run_at_the_ball(env)
+        self.assertTrue(infos, 'episode must end')
+        self.assertEqual(infos[0]['fetch_touched'], 1.0)
+        self.assertEqual(infos[0]['success'], 1.0)
+        self.assertLess(infos[0]['episode_length'], 400)
+        self.assertEqual(float(rewards[-1][:11].sum()), total)
+        self.assertFalse(np.any(rewards[:, 11:]))
+        self.assertFalse(np.any(rewards[:-1]))
+      finally:
+        env.close()
+
+  def test_fetch_drill_potentials_are_strict(self):
+    """Both potentials telescope: each attacker's discounted shaping return
+    is exactly minus its starting potential, whatever is played, so shaping
+    alone changes no action's true advantage.  The team potential pays every
+    attacker for the nearest one's distance, the agent potential each
+    attacker for its own."""
+    gamma = 0.99
+    for reward in ('team_potential', 'agent_potential'):
+      env = puffer_env.FootballPufferEnv(frame_stack=1, seed=3,
+                                         observation='entities',
+                                         potential_gamma=gamma,
+                                         fetch_reward=reward)
+      try:
+        env.reset()
+        start = env._fetch_potential.copy()
+        rewards, infos = self._run_at_the_ball(env)
+        self.assertTrue(infos, 'episode must end')
+        discounts = gamma ** np.arange(len(rewards))
+        returns = (rewards[:, :11] * discounts[:, None]).sum(axis=0)
+        np.testing.assert_allclose(returns, -start, atol=1e-4)
+        if reward == 'team_potential':
+          self.assertEqual(len(set(start.tolist())), 1)
+        else:
+          self.assertGreater(len(set(start.tolist())), 1)
+      finally:
+        env.close()
+
   def test_adr_probe_defence_snapshot_plays_probes_and_reloads_when_replaced(
       self):
     """With adr_probe_defence set to a snapshot, probe episodes are defended

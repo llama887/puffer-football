@@ -501,6 +501,26 @@ def test_opponent_pool_flags_default_to_a_snapshot_every_1000_epochs():
   assert defaults.opponent_recency == 3.0
 
 
+def test_fetch_drill_flag_and_stats():
+  """--fetch-reward selects a drill reward (off by default); the trainer
+  sums the drill's episodes into one log line and starts over."""
+  from gfootball.examples import train_puffer
+  assert build_parser().parse_args([]).fetch_reward is None
+  args = build_parser().parse_args(['--fetch-reward', 'touch_agent'])
+  assert args.fetch_reward == 'touch_agent'
+  stats = train_puffer.FetchDrillStats()
+  assert stats.summary() is None
+  stats.add([{'fetch_touched': 1.0, 'episode_length': 10,
+              'fetch_held_toward': 0.75, 'fetch_pressed_direction': 0.25},
+             {'success': 1.0},
+             {'fetch_touched': 0.0, 'episode_length': 30,
+              'fetch_held_toward': 0.25, 'fetch_pressed_direction': 0.5}])
+  assert stats.summary() == {
+      'episodes': 2, 'touch_rate': 0.5, 'episode_length': 20.0,
+      'held_toward': 0.5, 'pressed_direction': 0.375}
+  assert stats.summary() is None
+
+
 def test_bot_probes_and_the_bot_check_are_the_default():
   """The built-in bot defends the ADR probes by default; the bot check runs
   every 1000 epochs on 128 episodes, raising the bot after two checks in a

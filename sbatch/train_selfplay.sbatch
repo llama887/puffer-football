@@ -123,6 +123,12 @@ ADR_ARGS=(--adr-probe-fraction "${ADR_PROBE_FRACTION:-0.2}"
           --bot-saturation-bite "${BOT_SATURATION_BITE:-0.2}"
           --bot-toothless-checks "${BOT_TOOTHLESS_CHECKS:-2}"
           --bot-minimum-idle-rate "${BOT_MINIMUM_IDLE_RATE:-0.15}")
+# FETCH_REWARD plays the fetch drill instead of ADR scenes (FETCH_REWARDS in
+# gfootball/env/puffer_env.py); empty trains normally.
+FETCH_ARGS=()
+if [[ -n ${FETCH_REWARD:-} ]]; then
+  FETCH_ARGS=(--fetch-reward "$FETCH_REWARD")
+fi
 # Every EVALUATION_INTERVAL epochs the policy is scored against uniform random
 # defenders on fixed ADR scenes at each test difficulty (every setting from
 # its start value out to that share of the way to its limits); empty
@@ -285,6 +291,7 @@ cd "$RUN_ROOT"
   --player-potential "$PLAYER_POTENTIAL" \
   --player-potential-fade-speed "$PLAYER_POTENTIAL_FADE_SPEED" \
   "${ADR_ARGS[@]}" \
+  "${FETCH_ARGS[@]}" \
   --evaluation-interval "$EVALUATION_INTERVAL" \
   --evaluation-difficulties "$EVALUATION_DIFFICULTIES" \
   --evaluation-episodes "$EVALUATION_EPISODES" \

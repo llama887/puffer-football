@@ -30,7 +30,8 @@ from gfootball.env.defence import BOT as BOT_DEFENCE
 from gfootball.env.defence import IDLE as IDLE_DEFENCE
 from gfootball.env.defence import POOL as POOL_DEFENCE
 from gfootball.env.defence import RANDOM as RANDOM_DEFENCE
-from gfootball.env.puffer_env import make_vector_env, opponent_file
+from gfootball.env.puffer_env import (
+    FETCH_REWARDS, make_vector_env, opponent_file)
 from gfootball.env import football_action_set
 # Re-exported: scripts and tests import the policy from this module.
 from gfootball.env.puffer_policy import (  # noqa: F401
@@ -871,12 +872,14 @@ class FootballPuffeRL(pufferl.PuffeRL):
     # Diagnostics are only computed on epochs that are logged, so this also
     # sets how often the trainer pays for them.
     self.log_interval_seconds = float(log_interval_seconds)
+    self.fetch_drill_stats = FetchDrillStats()
 
   def _record_batch(self, infos, steps):
     """Count a collected batch's agent steps; log its finished episodes."""
     self.global_step += steps
     if self.adr is not None:
       record_adr_probes(self.adr, infos)
+    self.fetch_drill_stats.add(infos)
     for i in infos:
       for k, v in pufferlib.unroll_nested_dict(i):
         if isinstance(v, np.ndarray):
@@ -1227,6 +1230,36 @@ class BotCheck:
     return metrics
 
 
+class FetchDrillStats:
+  """The fetch drill's finished episodes since its last log line.
+
+  The drill's learning curve lives here rather than in self.stats, which is
+  emptied at whatever pace the dashboard logs at.
+  """
+
+  def __init__(self):
+    self._rows = []
+
+  def add(self, infos):
+    """Keep the drill's fields of each finished episode in `infos`."""
+    self._rows.extend(info for info in infos if 'fetch_touched' in info)
+
+  def summary(self):
+    """Means over the episodes kept since the last call, then start over;
+    None when there are none."""
+    rows, self._rows = self._rows, []
+    if not rows:
+      return None
+
+    def mean(key):
+      return sum(float(row[key]) for row in rows) / len(rows)
+
+    return {'episodes': len(rows), 'touch_rate': mean('fetch_touched'),
+            'episode_length': mean('episode_length'),
+            'held_toward': mean('fetch_held_toward'),
+            'pressed_direction': mean('fetch_pressed_direction')}
+
+
 class OpponentPool:
   """The learner's own snapshots that defend ADR probes with
   --adr-probe-defence pool.
@@ -1428,6 +1461,11 @@ def build_parser():
                       help='replace the probe defence once the learner '
                            'scores at least this much more against it than '
                            'against its own defence')
+  parser.add_argument('--fetch-reward', default=None, choices=FETCH_REWARDS,
+                      help='play the fetch drill instead of ADR scenes: a '
+                           'still ball, idle defenders, the first attacker '
+                           'touch ending the episode, and this reward (see '
+                           'FootballPufferEnv)')
   parser.add_argument('--opponent-snapshot-interval', type=int,
                       default=1000,
                       help="--adr-probe-defence pool: epochs between "
@@ -1727,6 +1765,7 @@ def main():
       opponent_dir=opponent_pool and opponent_pool.directory,
       adr_opponents=opponent_pool and opponent_pool.count,
       adr_opponent_recency=args.opponent_recency,
+      fetch_reward=args.fetch_reward,
       bot_difficulty=bot_shared,
       frozen_defence_horizon=defence_memory_window(args))
   # The launcher exports OMP_NUM_THREADS=1 so the env workers do not each
@@ -1766,6 +1805,7 @@ def main():
       'adr_probe_refresh_margin': args.adr_probe_refresh_margin,
       'opponent_snapshot_interval': args.opponent_snapshot_interval,
       'opponent_recency': args.opponent_recency,
+      'fetch_reward': args.fetch_reward,
       'bot_check_interval': args.bot_check_interval,
       'bot_check_episodes': args.bot_check_episodes,
       'bot_saturation_bite': args.bot_saturation_bite,
@@ -1855,6 +1895,12 @@ def main():
              **metrics}, sort_keys=True)), flush=True)
       trainer.evaluate()
       trainer.train()
+      if args.fetch_reward and trainer.epoch % 50 == 0:
+        summary = trainer.fetch_drill_stats.summary()
+        if summary is not None:
+          print('DRILL {}'.format(json.dumps(
+              {'epoch': trainer.epoch, 'step': trainer.global_step,
+               **summary}, sort_keys=True)), flush=True)
   finally:
     if filler is not None:
       filler.stop()
