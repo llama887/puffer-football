@@ -658,6 +658,88 @@ class PufferEnvTest(absltest.TestCase):
       finally:
         env.close()
 
+  def _touch_env(self, attacking_team, scale):
+    """A race for a still ball, idle hidden defenders, no other shaping."""
+    shared = adr.shared_ranges()
+    ranges = adr.AutomaticDomainRandomization(shared=shared)
+    ranges.set_range('fetch_distance', 0.3, 0.3)
+    ranges.set_range('blockers', 0.0, 0.0)
+    ranges.set_range('defender_head_start', 0.5, 0.5)
+    touch_scale = puffer_env.shared_touch_scale()
+    touch_scale.value = scale
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=3, observation='entities', adr_shared=shared,
+        frozen_defence_path='idle', attacking_team=attacking_team,
+        touch_scale=touch_scale)
+    return env, touch_scale
+
+  def _everyone_runs_at_the_ball(self, env, rows):
+    """Actions sending each of `rows` at the ball, from its own team's view
+    (each team's views are turned to attack +x)."""
+    directions = np.array([[-1, 0], [-1, -1], [0, -1], [1, -1], [1, 0],
+                           [1, 1], [0, 1], [-1, 1]], dtype=np.float64)
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+    actions = np.zeros(22, dtype=np.int32)
+    for agent in rows:
+      view = env._raw_views[agent]
+      offset = (np.asarray(view['ball'][:2]) -
+                np.asarray(view['left_team'][view['active']]))
+      offset[1] *= 83.6 / 54.4
+      actions[agent] = 1 + int(np.argmax(directions @ offset))
+    return actions
+
+  def test_touch_reward_pays_the_agent_gaining_the_ball_once_per_episode(self):
+    """The agent whose team gains the ball is paid the current scale, on
+    either team, and no agent is paid twice in one episode however often it
+    regains the ball.  The pay never counts as a goal."""
+    for team, rows in (('left', range(11)), ('right', range(11, 22))):
+      env, _ = self._touch_env(team, 0.5)
+      try:
+        env.reset()
+        paid, infos = [], []
+        for _ in range(500):
+          actions = self._everyone_runs_at_the_ball(env, rows)
+          # Anyone holding the ball kicks it away, to regain it again.
+          for agent in rows:
+            view = env._raw_views[agent]
+            if (view['ball_owned_team'] == 0 and
+                view['ball_owned_player'] == view['active']):
+              actions[agent] = 11  # short pass
+          _, rewards, _, _, infos = env.step(actions)
+          paid.append(rewards.copy())
+          if infos:
+            break
+        paid = np.array(paid)
+        self.assertTrue(infos, 'episode must end')
+        hidden = [row for row in range(22) if row not in rows]
+        self.assertFalse(np.any(paid[:, hidden]))
+        goal = infos[0]['score_reward'] != 0
+        touches = paid[:-1] if goal else paid
+        self.assertGreaterEqual(int((touches == 0.5).sum()), 1)
+        self.assertLessEqual(int((touches == 0.5).sum(axis=0).max()), 1)
+        self.assertEqual(infos[0]['touches'], float((touches == 0.5).sum()))
+      finally:
+        env.close()
+
+  def test_touch_reward_follows_the_shared_scale_and_is_off_at_zero(self):
+    """Workers read the scale at every payment, so the trainer's anneal
+    reaches them; at 0 nothing is paid and no touch is counted as paid."""
+    env, scale = self._touch_env('left', 0.25)
+    try:
+      env.reset()
+      scale.value = 0.0
+      paid, infos = 0.0, []
+      for _ in range(500):
+        actions = self._everyone_runs_at_the_ball(env, range(11))
+        _, rewards, _, _, infos = env.step(actions)
+        paid += float(np.abs(rewards).sum())
+        if infos:
+          break
+      self.assertEqual(paid, 0.0)
+      self.assertTrue(infos, 'episode must end')
+    finally:
+      env.close()
+
   def test_adr_probe_defence_snapshot_plays_probes_and_reloads_when_replaced(
       self):
     """With adr_probe_defence set to a snapshot, probe episodes are defended

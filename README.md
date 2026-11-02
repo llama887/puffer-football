@@ -431,6 +431,15 @@ window such a defence trained by another run used (0: whole episodes).
 whole run.  Evaluation pools always have the left team attack, as the bot's
 engine must, so every defence is scored on the same scenes.
 
+`TOUCH_REWARD` (off by default) pays an agent for gaining the ball from a
+loose ball or the other team, at most once per agent per episode, annealed
+linearly to 0 at `TOUCH_REWARD_ANNEAL_END` (0.8) of the run.  It is not
+potential-based, so the last stretch trains on goals alone.  In the fetch
+drill (`FETCH_REWARD`, 2026-10-30) a touch reward taught players to go to a
+still ball where no reward and team potential did not; per-agent potential
+rose and collapsed repeatedly.  The ADR line adds `touch/scale` and
+`touch/per_episode`.
+
 `ADR_PROBE_DEFENCE=pool` makes the probe opponent an ADR setting instead.
 The learner's starting weights are snapshot 0 of a pool in
 `<run>/checkpoints/opponents/`, and every `OPPONENT_SNAPSHOT_INTERVAL` (1000)

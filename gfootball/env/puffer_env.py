@@ -1,6 +1,7 @@
 """PufferLib-native interface for headless 22-player self-play."""
 
 from functools import partial
+import multiprocessing
 import os
 
 import gymnasium
@@ -199,6 +200,12 @@ def centralized_score_rewards(score_reward, active_mask, out=None):
   return rewards
 
 
+def shared_touch_scale():
+  """The current touch reward, in shared memory: the trainer anneals it,
+  every env worker reads it when it pays a touch."""
+  return multiprocessing.RawValue('d', 0.0)
+
+
 # Fetch drill rewards (FootballPufferEnv's fetch_reward).
 FETCH_REWARDS = ('none', 'team_potential', 'agent_potential', 'touch_team',
                  'touch_agent')
@@ -264,6 +271,14 @@ class FootballPufferEnv(pufferlib.PufferEnv):
   value names, out of the `adr_opponents` saved so far (see adr.py).  The
   newest few are kept loaded.
 
+  `touch_scale` (shared_touch_scale, entity observations only) pays an agent
+  that many reward when it gains the ball from a loose ball or the other
+  team, at most once per agent per episode, so kicking the ball to regain it
+  cannot farm the reward.  Learners on either team are paid; hidden rows are
+  not.  It is not potential-based: it changes what is optimal while it
+  lasts, which is why the trainer anneals it to 0 (--touch-reward).  It
+  never counts as a goal.
+
   `fetch_reward` (FETCH_REWARDS, entity observations only) turns every
   episode into the fetch drill: a still ball (fetch_drill_values), the left
   team fetching, idle hidden defenders, and the first attacker touch ending
@@ -286,7 +301,15 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                adr_probe_defence=defence.RANDOM, bot_difficulty=None,
                attacking_team=None, opponent_dir=None,
                adr_opponents=None, adr_opponent_recency=3.0,
-               fetch_reward=None):
+               fetch_reward=None, touch_scale=None):
+    if touch_scale is not None and observation != 'entities':
+      raise ValueError('the touch reward needs entity observations')
+    self._touch_scale = touch_scale
+    # Per team (0: rows 0-10, 1: rows 11-21): whether it held the ball last
+    # step; per row: whether it has been paid this episode.
+    self._team_owned = np.zeros(2, dtype=bool)
+    self._touch_paid = np.zeros(22, dtype=bool)
+    self._touches = 0
     if fetch_reward is not None:
       if fetch_reward not in FETCH_REWARDS:
         raise ValueError('fetch_reward must be one of {}'.format(FETCH_REWARDS))
@@ -551,7 +574,40 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._fetch_steps = 0
     self._fetch_held_toward = 0
     self._fetch_pressed_direction = 0
+    if self._touch_scale is not None:
+      self._team_owned.fill(False)
+      self._touch_paid.fill(False)
+      self._touches = 0
+      self._read_touches()
     return observations
+
+  def _read_touches(self):
+    """The rows that just gained the ball for their team (none or one), as
+    each team's own views report it, and remember who holds it now."""
+    gained = []
+    for team, start in enumerate((0, 11)):
+      view = self._raw_views[start]
+      owned = int(view['ball_owned_team']) == 0
+      if owned and not self._team_owned[team]:
+        owner = view['ball_owned_player']
+        gained.extend(
+            start + agent for agent in range(11)
+            if self._raw_views[start + agent]['active'] == owner)
+      self._team_owned[team] = owned
+    return gained
+
+  def _touch_rewards(self, active_mask):
+    """This step's touch pay for all 22 rows: the current scale to any
+    visible row that just gained the ball and has not been paid this
+    episode."""
+    rewards = np.zeros(self.num_agents, dtype=np.float32)
+    scale = float(self._touch_scale.value)
+    for row in self._read_touches():
+      if active_mask[row] and not self._touch_paid[row] and scale > 0:
+        self._touch_paid[row] = True
+        self._touches += 1
+        rewards[row] = scale
+    return rewards
 
   def _fetch_offsets(self):
     """The attackers' (agent order) offsets to the ball, y in x-distance
@@ -778,6 +834,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       if not done:
         self._attack_potential = current_attack
         self._defence_potential = current_defence
+    if self._touch_scale is not None:
+      rewards = rewards + self._touch_rewards(episode_active_mask)
     self.rewards[:] = rewards
     self.terminals.fill(done)
     self.truncations.fill(False)
@@ -806,6 +864,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
               self._shaping_return[0 if self._attacking_left else 1]),
           'score_reward': float(info['score_reward']),
       })
+      if self._touch_scale is not None:
+        infos[0]['touches'] = float(self._touches)
       if self._fetch_reward:
         infos[0].update({
             'success': float(touched),

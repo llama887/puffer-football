@@ -31,7 +31,7 @@ from gfootball.env.defence import IDLE as IDLE_DEFENCE
 from gfootball.env.defence import POOL as POOL_DEFENCE
 from gfootball.env.defence import RANDOM as RANDOM_DEFENCE
 from gfootball.env.puffer_env import (
-    FETCH_REWARDS, make_vector_env, opponent_file)
+    FETCH_REWARDS, make_vector_env, opponent_file, shared_touch_scale)
 from gfootball.env import football_action_set
 # Re-exported: scripts and tests import the policy from this module.
 from gfootball.env.puffer_policy import (  # noqa: F401
@@ -873,6 +873,7 @@ class FootballPuffeRL(pufferl.PuffeRL):
     # sets how often the trainer pays for them.
     self.log_interval_seconds = float(log_interval_seconds)
     self.fetch_drill_stats = FetchDrillStats()
+    self._touches = []
 
   def _record_batch(self, infos, steps):
     """Count a collected batch's agent steps; log its finished episodes."""
@@ -880,6 +881,9 @@ class FootballPuffeRL(pufferl.PuffeRL):
     if self.adr is not None:
       record_adr_probes(self.adr, infos)
     self.fetch_drill_stats.add(infos)
+    for info in infos:
+      if 'touches' in info:
+        self._touches.append(float(info['touches']))
     for i in infos:
       for k, v in pufferlib.unroll_nested_dict(i):
         if isinstance(v, np.ndarray):
@@ -888,6 +892,12 @@ class FootballPuffeRL(pufferl.PuffeRL):
           self.stats[k].extend(v)
         else:
           self.stats[k].append(v)
+
+  def take_touches_per_episode(self):
+    """Mean paid touches per finished episode since the last call (NaN
+    before any); starts over."""
+    touches, self._touches = self._touches, []
+    return float(np.mean(touches)) if touches else float('nan')
 
   def evaluate(self):
     profile = self.profile
@@ -1230,6 +1240,16 @@ class BotCheck:
     return metrics
 
 
+def touch_reward_scale(step, total_steps, start, anneal_end):
+  """The touch reward at `step`: `start`, falling linearly to 0 at
+  `anneal_end` of `total_steps` and staying 0.
+
+  It teaches going to the ball, then hands over: the touch reward is not
+  potential-based, so the run's last stretch trains on goals alone.
+  """
+  return float(start) * max(0.0, 1.0 - step / (anneal_end * total_steps))
+
+
 class FetchDrillStats:
   """The fetch drill's finished episodes since its last log line.
 
@@ -1461,6 +1481,14 @@ def build_parser():
                       help='replace the probe defence once the learner '
                            'scores at least this much more against it than '
                            'against its own defence')
+  parser.add_argument('--touch-reward', type=float, default=0.0,
+                      help='reward for gaining the ball from a loose ball or '
+                           'the other team, at most once per agent per '
+                           'episode; annealed linearly to 0 by '
+                           '--touch-reward-anneal-end; 0 is off')
+  parser.add_argument('--touch-reward-anneal-end', type=float, default=0.8,
+                      help='share of --total-timesteps at which the touch '
+                           'reward reaches 0')
   parser.add_argument('--fetch-reward', default=None, choices=FETCH_REWARDS,
                       help='play the fetch drill instead of ADR scenes: a '
                            'still ball, idle defenders, the first attacker '
@@ -1747,6 +1775,12 @@ def main():
                        '--adr-probe-refresh-interval 0)')
     # Written by start_adr_probe_defence once the policy exists.
     adr_probe_defence = os.path.join(args.data_dir, 'adr_probe_defence.pt')
+  touch_scale = None
+  if args.touch_reward:
+    if not 0 < args.touch_reward_anneal_end <= 1:
+      raise ValueError('--touch-reward-anneal-end must lie in (0, 1]')
+    touch_scale = shared_touch_scale()
+    touch_scale.value = args.touch_reward
   num_envs = args.num_workers * args.envs_per_worker
   env = make_vector_env(
       num_envs=num_envs, num_workers=args.num_workers, batch_size=num_envs,
@@ -1766,6 +1800,7 @@ def main():
       adr_opponents=opponent_pool and opponent_pool.count,
       adr_opponent_recency=args.opponent_recency,
       fetch_reward=args.fetch_reward,
+      touch_scale=touch_scale,
       bot_difficulty=bot_shared,
       frozen_defence_horizon=defence_memory_window(args))
   # The launcher exports OMP_NUM_THREADS=1 so the env workers do not each
@@ -1806,6 +1841,8 @@ def main():
       'opponent_snapshot_interval': args.opponent_snapshot_interval,
       'opponent_recency': args.opponent_recency,
       'fetch_reward': args.fetch_reward,
+      'touch_reward': args.touch_reward,
+      'touch_reward_anneal_end': args.touch_reward_anneal_end,
       'bot_check_interval': args.bot_check_interval,
       'bot_check_episodes': args.bot_check_episodes,
       'bot_saturation_bite': args.bot_saturation_bite,
@@ -1865,9 +1902,16 @@ def main():
     while trainer.global_step < config['total_timesteps']:
       if opponent_pool is not None:
         opponent_pool.save_if_due(trainer.epoch, trainer.uncompiled_policy)
+      if touch_scale is not None:
+        touch_scale.value = touch_reward_scale(
+            trainer.global_step, config['total_timesteps'], args.touch_reward,
+            args.touch_reward_anneal_end)
       if trainer.epoch % args.evaluation_interval == 0:
         started = time.time()
         metrics = trainer.adr.metrics()
+        if touch_scale is not None:
+          metrics['touch/scale'] = touch_scale.value
+          metrics['touch/per_episode'] = trainer.take_touches_per_episode()
         metrics.update(evaluator.baseline(trainer.uncompiled_policy))
         if bot_check is not None:
           if bot_check.due(trainer.epoch):

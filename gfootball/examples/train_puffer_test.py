@@ -521,6 +521,21 @@ def test_fetch_drill_flag_and_stats():
   assert stats.summary() is None
 
 
+def test_touch_reward_anneals_linearly_to_zero():
+  """The touch reward starts at --touch-reward and falls linearly to 0 at
+  --touch-reward-anneal-end of the run, staying 0 after; off by default."""
+  from gfootball.examples import train_puffer
+  defaults = build_parser().parse_args([])
+  assert defaults.touch_reward == 0.0
+  assert defaults.touch_reward_anneal_end == 0.8
+  schedule = train_puffer.touch_reward_scale
+  assert schedule(0, 1000, 1.0, 0.8) == 1.0
+  assert schedule(400, 1000, 1.0, 0.8) == 0.5
+  assert schedule(800, 1000, 1.0, 0.8) == 0.0
+  assert schedule(1000, 1000, 1.0, 0.8) == 0.0
+  assert schedule(0, 1000, 0.0, 0.8) == 0.0
+
+
 def test_bot_probes_and_the_bot_check_are_the_default():
   """The built-in bot defends the ADR probes by default; the bot check runs
   every 1000 epochs on 128 episodes, raising the bot after two checks in a

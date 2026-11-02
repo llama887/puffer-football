@@ -123,6 +123,10 @@ ADR_ARGS=(--adr-probe-fraction "${ADR_PROBE_FRACTION:-0.2}"
           --bot-saturation-bite "${BOT_SATURATION_BITE:-0.2}"
           --bot-toothless-checks "${BOT_TOOTHLESS_CHECKS:-2}"
           --bot-minimum-idle-rate "${BOT_MINIMUM_IDLE_RATE:-0.15}")
+# TOUCH_REWARD pays an agent for gaining the ball, at most once per episode,
+# annealed linearly to 0 at TOUCH_REWARD_ANNEAL_END of the run; 0 is off.
+TOUCH_ARGS=(--touch-reward "${TOUCH_REWARD:-0}"
+            --touch-reward-anneal-end "${TOUCH_REWARD_ANNEAL_END:-0.8}")
 # FETCH_REWARD plays the fetch drill instead of ADR scenes (FETCH_REWARDS in
 # gfootball/env/puffer_env.py); empty trains normally.
 FETCH_ARGS=()
@@ -292,6 +296,7 @@ cd "$RUN_ROOT"
   --player-potential-fade-speed "$PLAYER_POTENTIAL_FADE_SPEED" \
   "${ADR_ARGS[@]}" \
   "${FETCH_ARGS[@]}" \
+  "${TOUCH_ARGS[@]}" \
   --evaluation-interval "$EVALUATION_INTERVAL" \
   --evaluation-difficulties "$EVALUATION_DIFFICULTIES" \
   --evaluation-episodes "$EVALUATION_EPISODES" \
