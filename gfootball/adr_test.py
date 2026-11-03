@@ -52,6 +52,29 @@ def test_ball_lateral_starts_wider_than_the_posts():
   assert 0.25 < outside < 0.75, outside
 
 
+def test_reach_scaling_keeps_a_lateral_value_at_the_same_one_kick_share():
+  """'absolute' places the ball at y = ball_lateral; 'reach' gives that y at
+  the reference distance and widens it in step with one_kick_reach further
+  out, keeping the sign and the touchline margin."""
+  reach = adr.one_kick_reach
+  assert abs(reach(0.1) - (adr.POST_Y + 0.049)) < 1e-12
+  assert adr.ball_y(0.08, 0.3) == 0.08
+  assert adr.ball_y(0.08, adr.REACH_REFERENCE_DISTANCE, 'reach') == 0.08
+  for distance in (0.05, 0.2, 0.3, 0.6):
+    for lateral in (0.03, -0.08):
+      y = adr.ball_y(lateral, distance, 'reach')
+      assert np.isclose(y / reach(distance), lateral / reach(0.1))
+  limit = adr.PARAMETERS[adr.PARAMETER_INDEX['ball_lateral']].maximum
+  assert adr.ball_y(0.3, 1.0, 'reach') == limit
+  assert adr.ball_y(-0.3, 1.0, 'reach') == -limit
+  try:
+    adr.ball_y(0.1, 0.3, 'angle')
+  except ValueError:
+    pass
+  else:
+    raise AssertionError('an unknown scaling must be refused')
+
+
 def test_training_samples_are_uniform_over_every_current_range():
   """Non-probe episodes draw each setting uniformly within its range, so the
   easy settings already learned stay in the training mix."""

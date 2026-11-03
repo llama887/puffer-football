@@ -355,6 +355,51 @@ ends as soon as the ball goes out of play: with the magnet off the engine
 never completes a set piece for agent-controlled players, so a goal kick,
 corner or throw-in would otherwise freeze the match until the timeout.
 
+`KICK_HOLD_STEPS=k` makes one kick press count as `k` held steps.  The engine
+sets a kick's power from how long its button is held (100 ms per env step)
+and an agent's press lasts one step, so a single press gives a shot power of
+about 0.15 of full; trained policies almost never press twice in a row, so
+their kicks are weak.  With `k` > 1 the same button is pressed for the agent
+on the next `k - 1` steps whatever it chooses (its direction is sticky, so
+the aim holds); 5, the most before the engine fires a held kick by itself,
+gives about 0.63.  The evaluation pools, `scripts/attack_vs_defence.py
+--kick-hold` and the trace script use the same rule
+(`gfootball/env/kick_hold.py`).  Forcing every kick to wait `k` steps cost
+more than it gained against trained defenders (2026-10-21, `pr3-hold`), so
+`POWER_KICKS=1` instead adds four actions after the 19 default ones
+(`power_long_pass`, `power_high_pass`, `power_short_pass`, `power_shot`, 23
+actions in all): each presses its kick for 5 held steps (full power) while
+the default kicks stay quick single presses, so the policy chooses.  The
+engine only ever receives the 19 default actions, snapshots load with their
+own action head, and the scoring scripts handle either.  `WIDE_PRACTICE_FRACTION=f` draws that share
+of training (non-probe) episodes' `ball_lateral` over ±1.6 one-kick reaches
+(`adr.WIDE_PRACTICE_REACHES`), so balls one kick cannot score from are
+practised whatever the lateral range; infos mark them `wide_practice`.
+
+`DIRECTIONS=16` adds a movement direction between every two of the default
+eight (`right_top_right`, `top_top_right`, ... 22.5° apart; 27 actions, 31
+with power kicks), and a kick goes along the held direction, so kicks can
+aim 16 ways too.  The stock engine does not have them: build an engine with
+the eight extra cases in `game_env.cpp` and `ai.cpp` and point `ENGINE_DIR`
+at the directory holding that `gfootball_engine`, which the launcher puts
+ahead of the repo's on `PYTHONPATH` (the env refuses `directions=16`
+otherwise).  The entity observation keeps its size: an in-between direction
+shows as 0.5 on each of the two default directions it lies between.
+
+`LATERAL_SCALING=reach` couples the lateral position to the distance.  With
+the magnet off a kick goes along the pressed direction (straight or a ~37°
+diagonal), so one kick scores from |y| up to about `0.044 + 0.49 * distance`
+(`adr.one_kick_reach`): a lateral edge that is easy 0.3 from the goal line
+is out of reach 0.1 from it, and probes at that edge, which draw the
+distance at random, mix the two.  Under `reach`, a training scene's
+`ball_lateral` is its y at 0.1 from the goal line, scaled by
+`one_kick_reach(distance) / one_kick_reach(0.1)` (`adr.ball_y`), so an edge
+is the same share of one-kick reach at every distance.  ADR, its logged
+ranges and the test difficulties are unchanged (test scenes always place
+the ball at `ball_lateral` itself, so scores compare across runs); the bot
+checks on training's ranges place it as training does.  The default,
+`absolute`, puts the ball at `ball_lateral`.
+
 `ADR_PROBE_FRACTION` (0.2) of episodes are probes: one setting is pinned at
 one edge of its range, and the attack plays against the probe defence, whose
 rows are hidden from training.  Every `ADR_BUFFER_SIZE` (64) probes at an

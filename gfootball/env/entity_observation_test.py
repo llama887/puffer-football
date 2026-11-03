@@ -237,6 +237,34 @@ class EntityObservationTest(absltest.TestCase):
     self.assertEqual(press('release_dribble'), set())
     self.assertEqual(press('idle'), set())
 
+  def test_a_sixteen_direction_holds_half_of_each_neighbour(self):
+    """An in-between direction replaces the held direction with 0.5 on the
+    two default directions it lies between; a default one replaces it back
+    with a single 1."""
+    sticky = np.zeros((1, entity.STICKY_ACTIONS), np.float32)
+    sticky_names = [str(action) for action in
+                    football_action_set.get_sticky_actions(
+                        {'action_set': 'default'})]
+    names = entity._ACTION_NAMES
+
+    def press(name):
+      entity.press_buttons(sticky, np.array([names.index(name)]))
+      return {sticky_names[i]: float(sticky[0, i])
+              for i in np.flatnonzero(sticky[0])}
+
+    self.assertEqual(press('left'), {'left': 1.0})
+    self.assertEqual(press('sprint'), {'left': 1.0, 'sprint': 1.0})
+    self.assertEqual(press('top_top_right'),
+                     {'top_right': 0.5, 'top': 0.5, 'sprint': 1.0})
+    self.assertEqual(press('shot'),
+                     {'top_right': 0.5, 'top': 0.5, 'sprint': 1.0})
+    self.assertEqual(press('right_bottom_right'),
+                     {'bottom_right': 0.5, 'right': 0.5, 'sprint': 1.0})
+    self.assertEqual(press('bottom'), {'bottom': 1.0, 'sprint': 1.0})
+    self.assertEqual(press('left_top_left'),
+                     {'top_left': 0.5, 'left': 0.5, 'sprint': 1.0})
+    self.assertEqual(press('release_direction'), {'sprint': 1.0})
+
 
 if __name__ == '__main__':
   absltest.main()

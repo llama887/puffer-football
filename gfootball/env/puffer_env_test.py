@@ -293,6 +293,195 @@ class PufferEnvTest(absltest.TestCase):
     finally:
       env.close()
 
+  def test_reach_scaling_places_the_ball_by_its_distance(self):
+    """With adr.LATERAL_SCALING 'reach' the scenario puts the ball at
+    adr.ball_y of its settings; without it, at ball_lateral itself.  The env
+    hands its lateral_scaling to the engine and refuses unknown ones."""
+    values = dict(START, ball_lateral=0.08, ball_distance=0.3)
+    for scaling in ('absolute', 'reach'):
+      cfg = _scene_config(seed=3, values=values)
+      if scaling == 'reach':
+        cfg[adr.LATERAL_SCALING] = 'reach'
+      cfg.NewScenario(0)
+      ball_y = abs(cfg.ScenarioConfig().ball_position[1])
+      self.assertAlmostEqual(ball_y, adr.ball_y(0.08, 0.3, scaling), places=6)
+    self.assertGreater(adr.ball_y(0.08, 0.3, 'reach'), 0.08)
+    with self.assertRaisesRegex(ValueError, 'lateral_scaling'):
+      puffer_env.FootballPufferEnv(lateral_scaling='angle')
+    env = puffer_env.FootballPufferEnv(frame_stack=1, seed=3,
+                                       adr_shared=adr.shared_ranges(),
+                                       lateral_scaling='reach')
+    try:
+      self.assertEqual(env._env.unwrapped._config[adr.LATERAL_SCALING],
+                       'reach')
+    finally:
+      env.close()
+
+  def test_kick_hold_and_wide_practice_reach_the_engine(self):
+    """kick_hold_steps holds a policy's kick press for that many steps in
+    what the engine receives; wide_practice_fraction draws training
+    ball_lateral over +- WIDE_PRACTICE_REACHES one-kick reaches and marks
+    the episode.  Both are off by default and refuse bad values."""
+    from gfootball.env import kick_hold
+
+    class Recording:
+      def __init__(self, wrapped):
+        self.wrapped, self.sent = wrapped, []
+
+      def step(self, actions):
+        self.sent.append(np.asarray(actions).copy())
+        return self.wrapped.step(actions)
+
+      def __getattr__(self, name):
+        return getattr(self.wrapped, name)
+
+    shot = kick_hold.ACTION_NAMES.index('shot')
+    idle = kick_hold.ACTION_NAMES.index('idle')
+    for steps, expected in ((1, [shot, idle, idle, idle]),
+                            (3, [shot, shot, shot, idle])):
+      env = puffer_env.FootballPufferEnv(
+          frame_stack=1, seed=5, adr_shared=adr.shared_ranges(),
+          kick_hold_steps=steps)
+      try:
+        env.reset()
+        env._engine = Recording(env._engine)
+        for first in (True, False, False, False):
+          actions = np.full(22, idle, dtype=np.int32)
+          if first:
+            actions[3] = shot
+          env.step(actions)
+        self.assertEqual([int(a[3]) for a in env._engine.sent[:4]], expected)
+        self.assertTrue(all(int(a[4]) == idle for a in env._engine.sent[:4]))
+      finally:
+        env.close()
+    with self.assertRaisesRegex(ValueError, 'kick hold'):
+      puffer_env.FootballPufferEnv(kick_hold_steps=6)
+    with self.assertRaisesRegex(ValueError, 'wide_practice_fraction'):
+      puffer_env.FootballPufferEnv(wide_practice_fraction=1.5)
+    width = adr.WIDE_PRACTICE_REACHES * adr.one_kick_reach(
+        adr.REACH_REFERENCE_DISTANCE)
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=3, adr_shared=adr.shared_ranges(),
+        wide_practice_fraction=1.0)
+    try:
+      draws = []
+      for _ in range(12):
+        env.reset()
+        self.assertTrue(env._wide_practice)
+        draws.append(env._adr_values['ball_lateral'])
+      self.assertTrue(all(abs(y) <= width for y in draws))
+      self.assertGreater(max(abs(y) for y in draws), adr.one_kick_reach(0.1))
+      self.assertEqual(env._adr_info()['wide_practice'], 1.0)
+    finally:
+      env.close()
+
+  def test_power_kicks_extend_the_action_space_but_not_the_engine(self):
+    """power_kicks adds four actions; a power shot reaches the engine as a
+    shot held for kick_hold.MAX_STEPS steps, a plain shot as one step, and
+    every engine action stays one of the 19 default ones."""
+    from gfootball.env import kick_hold
+
+    class Recording:
+      def __init__(self, wrapped):
+        self.wrapped, self.sent = wrapped, []
+
+      def step(self, actions):
+        self.sent.append(np.asarray(actions).copy())
+        return self.wrapped.step(actions)
+
+      def __getattr__(self, name):
+        return getattr(self.wrapped, name)
+
+    plain = puffer_env.FootballPufferEnv(frame_stack=1, seed=5,
+                                         adr_shared=adr.shared_ranges())
+    self.assertEqual(plain.single_action_space.n, kick_hold.BASE_ACTION_COUNT)
+    plain.close()
+    names = kick_hold.action_names(power_kicks=True)
+    env = puffer_env.FootballPufferEnv(frame_stack=1, seed=5,
+                                       adr_shared=adr.shared_ranges(),
+                                       power_kicks=True)
+    try:
+      self.assertEqual(env.single_action_space.n, len(names))
+      env.reset()
+      env._engine = Recording(env._engine)
+      shot, idle = names.index('shot'), names.index('idle')
+      for step in range(kick_hold.MAX_STEPS + 1):
+        actions = np.full(22, idle, dtype=np.int32)
+        if step == 0:
+          actions[3] = names.index('power_shot')
+          actions[4] = shot
+        env.step(actions)
+      sent = env._engine.sent[:kick_hold.MAX_STEPS + 1]
+      self.assertEqual([int(a[3]) for a in sent],
+                       [shot] * kick_hold.MAX_STEPS + [idle])
+      self.assertEqual([int(a[4]) for a in sent],
+                       [shot] + [idle] * kick_hold.MAX_STEPS)
+      self.assertTrue(all(int(a.max()) < kick_hold.BASE_ACTION_COUNT
+                          for a in sent))
+    finally:
+      env.close()
+
+  def test_sixteen_directions_reach_the_engine_and_the_sticky_buttons(self):
+    """directions=16 puts the 8 in-between directions after the default
+    actions (power kicks after them).  They reach the engine unchanged, the
+    agent's sticky buttons show half of each neighbour, and the right
+    team's are turned like the default ones.  An engine without them
+    refuses the option."""
+    from gfootball.env import football_action_set
+    from gfootball.env import kick_hold
+
+    with self.assertRaisesRegex(ValueError, 'directions must be'):
+      puffer_env.FootballPufferEnv(directions=12)
+    if not football_action_set.DIRECTION16_SUPPORTED:
+      with self.assertRaisesRegex(ValueError, 'ENGINE_DIR'):
+        puffer_env.FootballPufferEnv(directions=16)
+      return
+
+    class Recording:
+      def __init__(self, wrapped):
+        self.wrapped, self.sent = wrapped, []
+
+      def step(self, actions):
+        self.sent.append(np.asarray(actions).copy())
+        return self.wrapped.step(actions)
+
+      def __getattr__(self, name):
+        return getattr(self.wrapped, name)
+
+    names = kick_hold.action_names(power_kicks=True, directions=16)
+    env = puffer_env.FootballPufferEnv(frame_stack=1, seed=5,
+                                       adr_shared=adr.shared_ranges(),
+                                       observation='entities',
+                                       power_kicks=True, directions=16)
+    try:
+      self.assertEqual(env.single_action_space.n, len(names))
+      env.reset()
+      env._engine = Recording(env._engine)
+      actions = np.full(22, names.index('idle'), dtype=np.int32)
+      actions[3] = names.index('top_top_right')
+      actions[4] = names.index('power_shot')
+      actions[14] = names.index('right_top_right')
+      env.step(actions)
+      sent = env._engine.sent[0]
+      self.assertEqual(names[sent[3]], 'top_top_right')
+      self.assertEqual(names[sent[4]], 'shot')
+      self.assertEqual(names[sent[14]], 'right_top_right')
+      sticky_names = entity_observation._STICKY_NAMES
+      held = {sticky_names[i]: float(env._sticky[3, i])
+              for i in np.flatnonzero(env._sticky[3])}
+      self.assertEqual(held, {'top_right': 0.5, 'top': 0.5})
+    finally:
+      env.close()
+    flipped = {
+        str(action): str(observation_rotation.flip_single_action(
+            action, {'action_set': 'directions16'}))
+        for action in football_action_set.action_set_dict['directions16']}
+    self.assertEqual(flipped['right_top_right'], 'left_bottom_left')
+    self.assertEqual(flipped['top_top_right'], 'bottom_bottom_left')
+    self.assertEqual(flipped['top_top_left'], 'bottom_bottom_right')
+    self.assertEqual(flipped['left_top_left'], 'right_bottom_right')
+    self.assertTrue(all(flipped[flipped[name]] == name for name in flipped))
+
   def test_adr_values_build_the_scene_they_describe(self):
     """With adr.VALUES the scene comes from explicit settings.
 

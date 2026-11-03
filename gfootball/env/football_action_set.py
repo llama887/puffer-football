@@ -159,6 +159,30 @@ action_set_dict = {
     "full": full_action_set,
 }
 
+# Eight more directions, each halfway between two of the default ones (22.5
+# degrees off them), so a held direction (and the kick aimed along it) can
+# point 16 ways instead of 8.  Only engines built with them have them
+# (game_env.cpp cases right_top_right ... right_bottom_right); with one, the
+# "directions16" action set is the default 19 actions followed by these.
+DIRECTION16_NAMES = (
+    "right_top_right", "top_top_right", "top_top_left", "left_top_left",
+    "left_bottom_left", "bottom_bottom_left", "bottom_bottom_right",
+    "right_bottom_right")
+DIRECTION16_SUPPORTED = all(
+    hasattr(e_BackendAction, name) for name in DIRECTION16_NAMES)
+if DIRECTION16_SUPPORTED:
+  action_right_top_right, action_top_top_right, action_top_top_left, \
+      action_left_top_left, action_left_bottom_left, \
+      action_bottom_bottom_left, action_bottom_bottom_right, \
+      action_right_bottom_right = [
+          CoreAction(getattr(e_BackendAction, name), name, sticky=True,
+                     directional=True) for name in DIRECTION16_NAMES]
+  action_set_dict["directions16"] = action_set_v1 + [
+      action_right_top_right, action_top_top_right, action_top_top_left,
+      action_left_top_left, action_left_bottom_left,
+      action_bottom_bottom_left, action_bottom_bottom_right,
+      action_right_bottom_right]
+
 reverse_action_mapping = {
     action_long_pass: action_release_long_pass,
     action_high_pass: action_release_high_pass,

@@ -51,8 +51,10 @@ import numpy as np
 import gfootball.env as football_env
 from gfootball import adr
 from gfootball.env import defence
+from gfootball.env import kick_hold
 from gfootball.env import entity_observation
 from gfootball.env import wrappers
+from gfootball.env.puffer_policy import snapshot_action_layout
 from gfootball.examples.train_puffer import ACTION_NAMES
 
 # Training resets the recurrent state every rollout window (32 steps), so
@@ -114,6 +116,10 @@ def main():
   parser.add_argument('--adr-log', default=None)
   parser.add_argument('--episodes', type=int, default=64)
   parser.add_argument('--seed', type=int, default=0)
+  parser.add_argument('--kick-hold', type=int, default=1,
+                      help='one attacking kick press counts as this many held '
+                           'steps, as in training with --kick-hold-steps '
+                           '(gfootball/env/kick_hold.py)')
   parser.add_argument('--video-dir', default=None)
   parser.add_argument('--output', required=True)
   args = parser.parse_args()
@@ -121,8 +127,12 @@ def main():
   pinned = args.scene.split(':')[2:] if ':pin:' in args.scene else None
   video = args.video_dir is not None
   bot = bot_difficulty(args.defence)
+  # A 16-direction attack needs the engine's 16-direction action set
+  # (ENGINE_DIR in sbatch/attack_vs_defence.sbatch).
+  directions, _ = snapshot_action_layout(args.checkpoint)
   options = {
-      'action_set': 'default', 'game_engine_random_seed': args.seed,
+      'action_set': 'default' if directions == 8 else 'directions16',
+      'game_engine_random_seed': args.seed,
       'physics_steps_per_frame': 10, 'real_time': False}
   if bot is not None:
     options[adr.BOT_DIFFICULTY] = bot
@@ -165,6 +175,8 @@ def main():
       sticky.fill(0)
       held = scene.held_directions
       attacking_side.start_episode()
+      hold = kick_hold.KickHold(11, args.kick_hold, power_kicks=True,
+                                directions=directions)
       if defending_side is not None:
         defending_side.start_episode()
       attacking_left = scene.attacking_left
@@ -182,8 +194,12 @@ def main():
         frames = wrappers.Simple115StateWrapper.convert_observation(views, True)
         actions = np.zeros(22, np.int64)
         actions[attack] = attacking_side.act(rows[attack], frames[attack])
+        held_attack = actions[attack]
+        hold.apply(held_attack)
+        actions[attack] = held_attack
         if defending_side is not None:
-          actions[defend] = defending_side.act(rows[defend], frames[defend])
+          actions[defend] = kick_hold.to_base(
+              defending_side.act(rows[defend], frames[defend]), directions)
         # A loose-ball ADR scene opens with held directions pressed, as in
         # training.
         if steps == 0 and held.any():

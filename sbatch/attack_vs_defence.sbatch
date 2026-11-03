@@ -25,7 +25,9 @@ OUT=${OUT:?set OUT to a results directory}
 module purge
 export PATH="$ENV_PREFIX/bin:$PATH"
 export LD_LIBRARY_PATH="$TOOLCHAIN_PREFIX/lib:$ENV_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export PYTHONPATH="$REPO:$REPO/third_party:$REPO/third_party/gfootball_engine"
+# ENGINE_DIR: the directory of an engine built with 16 directions, for
+# checkpoints trained with DIRECTIONS=16; its library has to come first too.
+export PYTHONPATH="${ENGINE_DIR:+$ENGINE_DIR:$ENGINE_DIR/gfootball_engine:}$REPO:$REPO/third_party:$REPO/third_party/gfootball_engine"
 export GFOOTBALL_DATA_DIR="$REPO/third_party/gfootball_engine/data"
 export GFOOTBALL_FONT="$REPO/third_party/fonts/AlegreyaSansSC-ExtraBold.ttf"
 export SDL_VIDEODRIVER=offscreen EGL_PLATFORM=surfaceless
@@ -42,4 +44,4 @@ cd "$REPO"
 "$ENV_PREFIX/bin/python" -u scripts/attack_vs_defence.py \
   --checkpoint "$CHECKPOINT" --defence "$DEFENCE" --scene "$SCENE" \
   ${ADR_LOG:+--adr-log "$ADR_LOG"} --episodes "${EPISODES:-128}" \
-  --seed "${SEED:-4242}" "${VIDEO_ARGS[@]}" --output "$OUT/$LABEL.json"
+  --seed "${SEED:-4242}" --kick-hold "${KICK_HOLD:-1}" "${VIDEO_ARGS[@]}" --output "$OUT/$LABEL.json"

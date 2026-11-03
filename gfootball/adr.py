@@ -71,6 +71,57 @@ BOT_DIFFICULTY = 'bot_difficulty'
 # episode.  Unset, the attacking side alternates.  The bot engine, where
 # agents control only the left team, fixes it to 'left'.
 ATTACKING_TEAM = 'attacking_team'
+# Optional config value: how the scenario turns ball_lateral into the ball's
+# y.  'absolute' (the default): y is ball_lateral.  'reach': ball_lateral is
+# the y at REACH_REFERENCE_DISTANCE from the goal line, scaled with the width
+# one kick can still score from at the ball's distance (ball_y), so a range
+# edge is the same difficulty near the goal and far from it.
+LATERAL_SCALING = 'lateral_scaling'
+LATERAL_SCALINGS = ('absolute', 'reach')
+# The goal posts' |y|.
+POST_Y = 0.044
+# With the magnet off a kick goes along the pressed direction: straight, or
+# diagonal at about 37 degrees (long passes add a forward offset), which
+# moves the ball tan(37 deg) / (83.6 / 54.4) = 0.49 in y per unit of x.  So
+# from `distance` before the goal line one kick scores from |y| up to about
+# POST_Y + ONE_KICK_SLOPE * distance (2026-10-14 lateral analysis).
+ONE_KICK_SLOPE = 0.49
+# ball_distance's start value: under 'reach' scaling ball_lateral is the y
+# at this distance.
+REACH_REFERENCE_DISTANCE = 0.10
+
+
+# Wide practice (FootballPufferEnv wide_practice_fraction): ball_lateral
+# drawn uniformly over +- this many one-kick reaches at the reference
+# distance, so about 40% of those scenes are beyond one kick (with 'reach'
+# scaling, at every distance).
+WIDE_PRACTICE_REACHES = 1.6
+
+
+def one_kick_reach(distance):
+  """The widest |y| one straight or diagonal kick scores from, at `distance`
+  from the attacked goal line."""
+  return POST_Y + ONE_KICK_SLOPE * float(distance)
+
+
+def ball_y(lateral, distance, scaling='absolute'):
+  """The ball's y for a scene's ball_lateral and ball_distance.
+
+  'reach' scales ball_lateral by one_kick_reach(distance) /
+  one_kick_reach(REACH_REFERENCE_DISTANCE): a ball at the one-kick limit near
+  the goal sits at the one-kick limit far from it too.  Clamped to
+  ball_lateral's limits, which keep the ball off the touchlines.
+  """
+  if scaling not in LATERAL_SCALINGS:
+    raise ValueError('{} must be one of {}, got {!r}'.format(
+        LATERAL_SCALING, LATERAL_SCALINGS, scaling))
+  y = float(lateral)
+  if scaling == 'reach':
+    y *= one_kick_reach(distance) / one_kick_reach(REACH_REFERENCE_DISTANCE)
+  limit = PARAMETERS[PARAMETER_INDEX['ball_lateral']].maximum
+  return max(-limit, min(limit, y))
+
+
 # The bot's difficulties, easiest first (GRF's stock easy / medium / hard
 # scenarios use 0.05 / 0.6 / 0.95).  BotLadder moves up one at a time.
 BOT_LADDER = (0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95)

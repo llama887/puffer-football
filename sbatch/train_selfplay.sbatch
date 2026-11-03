@@ -105,7 +105,32 @@ PLAYER_POTENTIAL_FADE_SPEED=${PLAYER_POTENTIAL_FADE_SPEED:-0}
 # ADR_PATIENCE above 0, after that many tallies without a significant gain);
 # 'absolute' moves it when
 # it crosses ADR_LOW_THRESHOLD / ADR_HIGH_THRESHOLD.
-ADR_ARGS=(--adr-probe-fraction "${ADR_PROBE_FRACTION:-0.2}"
+# LATERAL_SCALING=reach: a training scene's ball_lateral is its y at 0.1 from
+# the goal line, scaled with the width one kick scores from at the ball's
+# distance (gfootball/adr.py ball_y), so the lateral edge means the same
+# difficulty near the goal and far from it.  'absolute' (the default): y is
+# ball_lateral.
+# KICK_HOLD_STEPS=k: one kick press counts as k held steps (kick power; 1 =
+# the engine's single-step press, ~0.15 of full power; 5 = ~0.63;
+# gfootball/env/kick_hold.py).  WIDE_PRACTICE_FRACTION=f: that share of
+# training episodes draws ball_lateral over +-1.6 one-kick reaches, so balls a
+# single kick cannot score from are practised.
+# POWER_KICKS=1 adds four power-kick actions (full-power kicks) next to the
+# default quick ones, 23 actions instead of 19.
+POWER_KICK_ARGS=(--no-power-kicks)
+if [[ ${POWER_KICKS:-0} == 1 ]]; then
+  POWER_KICK_ARGS=(--power-kicks)
+fi
+# DIRECTIONS=16 adds a direction between every two of the default eight
+# (22.5 degrees apart, 8 more actions).  The engine has to be built with
+# them: ENGINE_DIR names the directory holding that gfootball_engine, put
+# ahead of the repo's on PYTHONPATH.
+ADR_ARGS=("${POWER_KICK_ARGS[@]}"
+          --directions "${DIRECTIONS:-8}"
+          --kick-hold-steps "${KICK_HOLD_STEPS:-1}"
+          --wide-practice-fraction "${WIDE_PRACTICE_FRACTION:-0}"
+          --lateral-scaling "${LATERAL_SCALING:-absolute}"
+          --adr-probe-fraction "${ADR_PROBE_FRACTION:-0.2}"
           --adr-buffer-size "${ADR_BUFFER_SIZE:-64}"
           --adr-low-threshold "${ADR_LOW_THRESHOLD:-0.3}"
           --adr-high-threshold "${ADR_HIGH_THRESHOLD:-0.6}"
@@ -229,7 +254,7 @@ if [ ! -x "$ENV_PREFIX/bin/python" ]; then
 fi
 export PATH="$ENV_PREFIX/bin:$PATH"
 export LD_LIBRARY_PATH="$TOOLCHAIN_PREFIX/lib:$ENV_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export PYTHONPATH="$REPO:$REPO/third_party"
+export PYTHONPATH="${ENGINE_DIR:+$ENGINE_DIR:}$REPO:$REPO/third_party"
 export GFOOTBALL_DATA_DIR="$REPO/third_party/gfootball_engine/data"
 # Every engine reset re-reads animations, meshes and bitmaps from the data
 # dir.  From /scratch that is ~280 ms per reset with multi-second stragglers

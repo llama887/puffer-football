@@ -30,6 +30,7 @@ from gfootball.env.defence import BOT as BOT_DEFENCE
 from gfootball.env.defence import IDLE as IDLE_DEFENCE
 from gfootball.env.defence import POOL as POOL_DEFENCE
 from gfootball.env.defence import RANDOM as RANDOM_DEFENCE
+from gfootball.env import kick_hold
 from gfootball.env.puffer_env import (
     FETCH_REWARDS, make_vector_env, opponent_file, shared_touch_scale)
 from gfootball.env import football_action_set
@@ -124,7 +125,7 @@ def policy_diagnostics(logits):
 
 
 def _evaluation_metrics(rows, action_counts, decisions, active_logits_rows,
-                        recurrent_horizon):
+                        recurrent_horizon, action_names=ACTION_NAMES):
   diagnostics = policy_diagnostics(torch.cat(active_logits_rows))
   action_counts = action_counts.cpu()
   decisions = max(1, int(decisions))
@@ -145,13 +146,13 @@ def _evaluation_metrics(rows, action_counts, decisions, active_logits_rows,
       **{
           'action_{}_fraction'.format(name):
           action_counts[index].item() / decisions
-          for index, name in enumerate(ACTION_NAMES)
+          for index, name in enumerate(action_names)
       },
   }
 
 
 def evaluate_episodes(policy, vecenv, episodes, seed, device,
-                      recurrent_horizon):
+                      recurrent_horizon, directions=8):
   """Play `episodes` held-out episodes on a pool whose matches run at their
   own pace, and summarize them (_evaluation_metrics).
 
@@ -164,7 +165,8 @@ def evaluate_episodes(policy, vecenv, episodes, seed, device,
   seed + i, which its episode infos report as env_seed), the policy plays
   through a PolicyPlayer (memory window `recurrent_horizon` per match,
   sampling noise per match and step), and everything reported is taken from
-  a fixed number of each match's first episodes.
+  a fixed number of each match's first episodes.  Actions are counted as
+  the engine's (kick_hold.engine_action_names of `directions`).
   """
   if getattr(vecenv, 'envs_per_worker', 1) != 1:
     raise ValueError('async evaluation needs one match per worker, so that '
@@ -180,7 +182,8 @@ def evaluate_episodes(policy, vecenv, episodes, seed, device,
   taken = [[] for _ in range(matches)]
   episode_actions = [[] for _ in range(matches)]
   episode_logits = [[] for _ in range(matches)]
-  current_actions = np.zeros((matches, len(ACTION_NAMES)), dtype=np.int64)
+  action_names = kick_hold.engine_action_names(directions)
+  current_actions = np.zeros((matches, len(action_names)), dtype=np.int64)
   current_logits = [[] for _ in range(matches)]
   was_training = policy.training
   policy.eval()
@@ -211,8 +214,11 @@ def evaluate_episodes(policy, vecenv, episodes, seed, device,
         if len(taken[match]) >= quota:
           continue
         rows = active_rows[position]
+        # Power kicks count as their base kick.
         current_actions[match] += np.bincount(
-            match_actions[position][rows], minlength=len(ACTION_NAMES))
+            kick_hold.to_base(match_actions[position][rows].copy(),
+                              directions),
+            minlength=len(action_names))
         current_logits[match].append(match_logits[position][rows])
       vecenv.send(actions.cpu().numpy())
   finally:
@@ -221,13 +227,14 @@ def evaluate_episodes(policy, vecenv, episodes, seed, device,
   action_counts = torch.as_tensor(sum(
       (counts for match in range(matches)
        for counts in episode_actions[match][:quota]),
-      np.zeros(len(ACTION_NAMES), dtype=np.int64)))
+      np.zeros(len(action_names), dtype=np.int64)))
   active_logits_rows = [
       step for match in range(matches)
       for episode in episode_logits[match][:quota] for step in episode]
   decisions = max(1, int(action_counts.sum()))
   return _evaluation_metrics(rows, action_counts, decisions,
-                             active_logits_rows, recurrent_horizon)
+                             active_logits_rows, recurrent_horizon,
+                             action_names)
 
 
 class GraphedActor:
@@ -797,7 +804,11 @@ class PpoUpdate:
       self._warmup_steps = 1
     # Gradients are allocated inside the graph's pool during capture.
     self.optimizer.zero_grad(set_to_none=True)
-    self._update_graph = None
+    # The previous graph stays alive until the new one is captured.  It is
+    # the pool's only user: dropping it first leaves the pool registered
+    # with no users, and PyTorch 2.5 asserts (use_count > 0) when the next
+    # capture joins it, which killed every run at its first recapture.
+    previous = self._update_graph
     graph = torch.cuda.CUDAGraph()
     steps = self.optimizer_steps
     # thread_local: the GPU filler thread keeps launching its own kernels.
@@ -806,6 +817,7 @@ class PpoUpdate:
       self._step(policy, self._update_rows, static)
     self.optimizer_steps = steps
     self._update_graph = graph
+    del previous
     self.captures += 1
 
 
@@ -822,6 +834,10 @@ class FootballPuffeRL(pufferl.PuffeRL):
                log_interval_seconds=0.25, overlap_collection=False,
                graph_actor=False, graph_update=False, carry_memory=False):
     super().__init__(config, vecenv, policy, logger=logger)
+    # What the policy chooses among (power kicks and 16 directions add to
+    # the 19 default actions), for the per-action logs.
+    directions, power_kicks = kick_hold.layout(vecenv.single_action_space.n)
+    self.action_names = kick_hold.action_names(power_kicks, directions)
     if not getattr(vecenv, 'is_async', False):
       raise ValueError('FootballPuffeRL collects asynchronously; build the '
                        'vecenv with async_batch_workers')
@@ -1011,10 +1027,10 @@ class FootballPuffeRL(pufferl.PuffeRL):
 
       action_counts = torch.bincount(
           self.actions[active].long().flatten(),
-          minlength=len(ACTION_NAMES)).float()
+          minlength=len(self.action_names)).float()
       action_fractions = (
           action_counts / action_counts.sum().clamp_min(1)).tolist()
-      for index, name in enumerate(ACTION_NAMES):
+      for index, name in enumerate(self.action_names):
         losses['action_{}_fraction'.format(name)] = action_fractions[index]
       losses['max_action_fraction'] = max(action_fractions)
       losses['shot_fraction'] = action_fractions[SHOT_ACTION]
@@ -1123,27 +1139,33 @@ class Evaluator:
     return evaluate_episodes(
         policy, pool, self._args.evaluation_episodes,
         self._args.seed + 1000000 + int(round(1000 * difficulty)),
-        self._args.device, recurrent_horizon=self._memory_window)
+        self._args.device, recurrent_horizon=self._memory_window,
+        directions=self._args.directions)
 
   def score_ranges(self, policy, ranges, defence, episodes):
     """_evaluation_metrics of at least `episodes` episodes drawn from
     `ranges` (one [low, high] row per ADR setting, e.g. the ranges training
     has reached) against `defence`.  One seed whatever the defence, so two
-    defences are scored on the same scenes."""
-    pool, pool_ranges = self._pool(defence)
+    defences are scored on the same scenes.  The ball is placed as in
+    training (--lateral-scaling), unlike the fixed test difficulties."""
+    pool, pool_ranges = self._pool(defence, self._args.lateral_scaling)
     for parameter, (low, high) in zip(adr.PARAMETERS, ranges):
       pool_ranges.set_range(parameter.name, low, high)
     return evaluate_episodes(
         policy, pool, episodes, self._args.seed + 2000000, self._args.device,
-        recurrent_horizon=self._memory_window)
+        recurrent_horizon=self._memory_window,
+        directions=self._args.directions)
 
-  def _pool(self, defence):
-    """The pool playing `defence` and its ADR ranges, built on first use."""
+  def _pool(self, defence, lateral_scaling='absolute'):
+    """The pool playing `defence` (placing the ball by `lateral_scaling`,
+    adr.ball_y) and its ADR ranges, built on first use.  Test difficulties
+    always place it 'absolute', so their scores compare across runs."""
     args = self._args
-    if defence not in self._pools:
+    key = (defence, lateral_scaling)
+    if key not in self._pools:
       shared = adr.shared_ranges()
       workers = args.evaluation_workers
-      self._pools[defence] = (self._make_pool(
+      self._pools[key] = (self._make_pool(
           num_envs=workers, num_workers=workers, batch_size=workers,
           # Its own batch size, not --async-batch-workers (training's).
           reserved_cpus=0, async_batch_workers=max(1, workers // 3),
@@ -1152,9 +1174,13 @@ class Evaluator:
           frozen_defence_path=defence,
           frozen_defence_horizon=self._defence_window,
           adr_shared=shared, adr_probe_fraction=0.0,
-          attacking_team='left', bot_difficulty=self._bot_difficulty),
+          attacking_team='left', bot_difficulty=self._bot_difficulty,
+          lateral_scaling=lateral_scaling,
+          # Part of how the policy's actions act, so evaluation keeps it.
+          kick_hold_steps=args.kick_hold_steps,
+          power_kicks=args.power_kicks, directions=args.directions),
           adr.AutomaticDomainRandomization(shared=shared))
-    return self._pools[defence]
+    return self._pools[key]
 
   def versus(self, policy, defence, name):
     """Goal rate against `defence` at every test difficulty, logged as
@@ -1457,6 +1483,38 @@ def build_parser():
                            'ball ~1), so kicking costs no potential while a '
                            'settled loose ball still pulls players to it; '
                            'still strictly potential-based; 0 disables')
+  parser.add_argument('--kick-hold-steps', type=int, default=1,
+                      help='one kick press counts as this many held steps '
+                           '(kick power; 1 = as the engine has it, 5 = '
+                           'about full power; gfootball/env/kick_hold.py). '
+                           'Evaluation pools use it too')
+  parser.add_argument('--power-kicks', action=argparse.BooleanOptionalAction,
+                      default=False,
+                      help='add four power-kick actions (each holds its kick '
+                           'for full power) next to the default quick kicks; '
+                           '23 actions instead of 19 (gfootball/env/'
+                           'kick_hold.py).  Evaluation pools use them too')
+  parser.add_argument('--directions', type=int, choices=kick_hold.DIRECTIONS,
+                      default=8,
+                      help='movement (and kick-aiming) directions: 8, or 16 '
+                           'with one between every two default ones, 8 more '
+                           'actions (gfootball/env/football_action_set.py); '
+                           '16 needs an engine built with them first on the '
+                           'path.  Evaluation pools use them too')
+  parser.add_argument('--wide-practice-fraction', type=float, default=0.0,
+                      help='share of training (non-probe) episodes whose '
+                           'ball_lateral is drawn over +- 1.6 one-kick '
+                           'reaches (adr.WIDE_PRACTICE_REACHES), so beyond-'
+                           'reach balls are practised')
+  parser.add_argument('--lateral-scaling', default='absolute',
+                      choices=adr.LATERAL_SCALINGS,
+                      help="how training scenes place the ball for an ADR "
+                           "ball_lateral: 'absolute' (y = ball_lateral) or "
+                           "'reach' (scaled with the width one kick scores "
+                           'from at the ball\'s distance, adr.ball_y), so a '
+                           'lateral edge is the same difficulty near the goal '
+                           'and far from it.  Test difficulties always use '
+                           "'absolute'")
   parser.add_argument('--adr-probe-fraction', type=float, default=0.2,
                       help='share of episodes that probe one setting edge '
                            'against the probe defence')
@@ -1802,6 +1860,11 @@ def main():
       fetch_reward=args.fetch_reward,
       touch_scale=touch_scale,
       bot_difficulty=bot_shared,
+      lateral_scaling=args.lateral_scaling,
+      kick_hold_steps=args.kick_hold_steps,
+      power_kicks=args.power_kicks,
+      directions=args.directions,
+      wide_practice_fraction=args.wide_practice_fraction,
       frozen_defence_horizon=defence_memory_window(args))
   # The launcher exports OMP_NUM_THREADS=1 so the env workers do not each
   # spawn a thread per core and thrash.  PyTorch reads that at import, which
@@ -1836,6 +1899,11 @@ def main():
       'adr_min_improvement': args.adr_min_improvement,
       'adr_patience': args.adr_patience,
       'adr_probe_defence': args.adr_probe_defence,
+      'lateral_scaling': args.lateral_scaling,
+      'kick_hold_steps': args.kick_hold_steps,
+      'power_kicks': args.power_kicks,
+      'directions': args.directions,
+      'wide_practice_fraction': args.wide_practice_fraction,
       'adr_probe_refresh_interval': args.adr_probe_refresh_interval,
       'adr_probe_refresh_margin': args.adr_probe_refresh_margin,
       'opponent_snapshot_interval': args.opponent_snapshot_interval,

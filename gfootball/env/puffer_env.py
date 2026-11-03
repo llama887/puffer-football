@@ -13,6 +13,7 @@ import pufferlib.vector
 import gfootball.env as football_env
 from gfootball import adr
 from gfootball.env import defence
+from gfootball.env import kick_hold
 from gfootball.env import entity_observation
 from gfootball.env import football_action_set
 from gfootball.env import wrappers
@@ -301,7 +302,10 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                adr_probe_defence=defence.RANDOM, bot_difficulty=None,
                attacking_team=None, opponent_dir=None,
                adr_opponents=None, adr_opponent_recency=3.0,
-               fetch_reward=None, touch_scale=None):
+               fetch_reward=None, touch_scale=None,
+               lateral_scaling='absolute', kick_hold_steps=1,
+               wide_practice_fraction=0.0, power_kicks=False,
+               directions=8):
     if touch_scale is not None and observation != 'entities':
       raise ValueError('the touch reward needs entity observations')
     self._touch_scale = touch_scale
@@ -334,6 +338,35 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     if observation == 'entities' and frame_stack != 1:
       raise ValueError('entity observations need frame_stack=1')
     self._observation = observation
+    if lateral_scaling not in adr.LATERAL_SCALINGS:
+      raise ValueError('lateral_scaling must be one of {}'.format(
+          adr.LATERAL_SCALINGS))
+    # How the scenario places the ball for a ball_lateral (adr.ball_y).
+    self._lateral_scaling = lateral_scaling
+    # One kick press counts as kick_hold_steps held steps (kick power,
+    # gfootball/env/kick_hold.py), for the rows the caller acts for.
+    # power_kicks adds kick_hold.POWER_ACTION_NAMES after the engine's
+    # actions: a power kick holds its kick for full power, the default kicks
+    # stay quick single presses.  directions 16 adds the 8 in-between
+    # directions (football_action_set.DIRECTION16_NAMES) to the engine's
+    # actions, which needs an engine built with them.
+    if directions not in kick_hold.DIRECTIONS:
+      raise ValueError('directions must be one of {}'.format(
+          kick_hold.DIRECTIONS))
+    if directions == 16 and not football_action_set.DIRECTION16_SUPPORTED:
+      raise ValueError('directions=16 needs an engine built with the 16 '
+                       'directions first on the path (ENGINE_DIR)')
+    self._directions = directions
+    self._power_kicks = bool(power_kicks)
+    self._kick_hold = kick_hold.KickHold(22, kick_hold_steps, power_kicks,
+                                         directions)
+    # Training (non-probe) episodes with ball_lateral drawn over
+    # +- adr.WIDE_PRACTICE_REACHES one-kick reaches, so the policy practises
+    # balls a single kick cannot score from.
+    if not 0 <= wide_practice_fraction <= 1:
+      raise ValueError('wide_practice_fraction must be in [0, 1]')
+    self._wide_practice_fraction = float(wide_practice_fraction)
+    self._wide_practice = False
     # Directions to press on the first step of an episode with held players.
     self._warmup_actions = None
     if not 0 <= adr_probe_fraction <= 1:
@@ -363,7 +396,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       self.single_observation_space = gymnasium.spaces.Box(
           low=-1, high=1, shape=(115 * frame_stack,), dtype=np.float32)
     self.single_action_space = gymnasium.spaces.Discrete(
-        len(football_action_set.action_set_dict['default']))
+        len(kick_hold.action_names(self._power_kicks, self._directions)))
     super().__init__(buf)
 
     self._env_name = env_name
@@ -385,7 +418,10 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     # defence plays ADR probe episodes.  Either way the defending rows are
     # hidden from the caller, so they are never trained.
     def side(spec):
-      return defence.Defence(spec, self.single_action_space.n, self._seed,
+      # Random and idle defences draw from the 19 default actions; a
+      # snapshot brings its own head, and to_base maps any power kick it
+      # plays.
+      return defence.Defence(spec, kick_hold.BASE_ACTION_COUNT, self._seed,
                              memory_window=frozen_defence_horizon,
                              sort_players=sort_players)
     if attacking_team not in (None, 'left', 'right'):
@@ -494,7 +530,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     the left team only, the left team attacking every episode and the right
     team left to the engine's AI."""
     options = {
-        'action_set': 'default',
+        'action_set': 'default' if self._directions == 8 else 'directions16',
         'fast_mode': True,
         'game_engine_random_seed': self._seed,
         # simple115v2 does not encode sticky actions, and producing them
@@ -502,6 +538,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
         'needs_sticky_actions': False,
         'real_time': False,
     }
+    if self._lateral_scaling != 'absolute':
+      options[adr.LATERAL_SCALING] = self._lateral_scaling
     if bot:
       options[adr.ATTACKING_TEAM] = 'left'
     elif self._attacking_team is not None:
@@ -539,6 +577,16 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       self._adr_values = self._adr.sample(self._episode_rng)
     if self._fetch_reward:
       self._adr_values = fetch_drill_values(self._episode_rng)
+    self._wide_practice = False
+    # Drawn only when enabled, so runs without it keep their sequence.
+    if (self._adr_probe is None and self._wide_practice_fraction > 0 and
+        self._episode_rng.random() < self._wide_practice_fraction):
+      width = adr.WIDE_PRACTICE_REACHES * adr.one_kick_reach(
+          adr.REACH_REFERENCE_DISTANCE)
+      self._adr_values['ball_lateral'] = float(
+          self._episode_rng.uniform(-width, width))
+      self._wide_practice = True
+    self._kick_hold.reset()
     probe = self._adr_probe is not None
     self._bot_episode = self._probe_bot if probe else self._frozen_bot
     self._engine = self._bot_engine() if self._bot_episode else self._env
@@ -681,7 +729,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     edge it tested (-1 if none) and every setting it was played with."""
     index, edge = self._adr_probe if self._adr_probe else (-1, -1)
     info = {'adr_probe': float(self._adr_probe is not None),
-            'adr_parameter': float(index), 'adr_edge': float(edge)}
+            'adr_parameter': float(index), 'adr_edge': float(edge),
+            'wide_practice': float(self._wide_practice)}
     for name, value in self._adr_values.items():
       info['adr_' + name] = float(value)
     return info
@@ -774,8 +823,10 @@ class FootballPufferEnv(pufferlib.PufferEnv):
               casting='unsafe')
     actions = self._step_actions
     actions[~episode_active_mask] = 0
+    self._kick_hold.apply(actions, controlled=episode_active_mask)
     if self._episode_defence is not None:
       actions[self._defending_rows()] = self._defence_actions
+      kick_hold.to_base(actions, self._directions)
     warmup = self._warmup_actions is not None
     if warmup:
       pressed = self._warmup_actions > 0
