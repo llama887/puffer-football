@@ -564,6 +564,10 @@ def test_adr_edges_move_on_significant_change_by_default():
   assert defaults.adr_patience == 0  # off: no shrinking for stagnation
   absolute = build_parser().parse_args(['--adr-rule', 'absolute'])
   assert absolute.adr_rule == 'absolute'
+  assert defaults.adr_start_full == ()
+  assert build_parser().parse_args(
+      ['--adr-start-full', 'ball_lateral,blockers']).adr_start_full == (
+          'ball_lateral', 'blockers')
 
 
 def test_bot_check_interval_is_checked_up_front():

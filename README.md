@@ -476,6 +476,13 @@ window such a defence trained by another run used (0: whole episodes).
 whole run.  Evaluation pools always have the left team attack, as the bot's
 engine must, so every defence is scored on the same scenes.
 
+`ADR_START_FULL=ball_lateral` starts the named settings at their full valid
+range (ball_lateral ±0.36) instead of their start range, so the policy meets
+balls across the whole width from the first episode.  Such an edge can only
+move inward, no further than its start range; under the relative rule that
+takes a significant decline from its first tally.  Test difficulties keep
+the usual start ranges, so scores compare with other runs.
+
 `TOUCH_REWARD` (off by default) pays an agent for gaining the ball from a
 loose ball or the other team, at most once per agent per episode, annealed
 linearly to 0 at `TOUCH_REWARD_ANNEAL_END` (0.8) of the run.  It is not

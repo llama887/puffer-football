@@ -52,6 +52,30 @@ def test_ball_lateral_starts_wider_than_the_posts():
   assert 0.25 < outside < 0.75, outside
 
 
+def test_named_settings_can_start_at_their_limits():
+  """shared_ranges(full=...) starts those settings at their valid limits and
+  the rest at their start ranges; such an edge cannot move outward, and a
+  first tally there only becomes its reference (relative rule)."""
+  shared = adr.shared_ranges(full=('ball_lateral',))
+  randomizer = _fresh(shared=shared, rule='relative', buffer_size=4)
+  for (low, high), parameter in zip(randomizer.ranges(), adr.PARAMETERS):
+    if parameter.name == 'ball_lateral':
+      assert (low, high) == (parameter.minimum, parameter.maximum)
+    else:
+      assert (low, high) == parameter.start_range
+  lateral = adr.PARAMETER_INDEX['ball_lateral']
+  for success in (1, 1, 1, 1, 0, 0, 0, 0):
+    randomizer.record(lateral, adr.UPPER, success)
+  # A significant decline from the reference moves it in one step.
+  assert randomizer.ranges()[lateral][1] == 0.36 - 0.02
+  for name in ('opponent', 'no_such_setting'):
+    try:
+      adr.shared_ranges(full=(name,))
+    except ValueError:
+      continue
+    raise AssertionError(name + ' must be refused')
+
+
 def test_reach_scaling_keeps_a_lateral_value_at_the_same_one_kick_share():
   """'absolute' places the ball at y = ball_lateral; 'reach' gives that y at
   the reference distance and widens it in step with one_kick_reach further

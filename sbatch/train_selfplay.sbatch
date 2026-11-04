@@ -105,6 +105,8 @@ PLAYER_POTENTIAL_FADE_SPEED=${PLAYER_POTENTIAL_FADE_SPEED:-0}
 # ADR_PATIENCE above 0, after that many tallies without a significant gain);
 # 'absolute' moves it when
 # it crosses ADR_LOW_THRESHOLD / ADR_HIGH_THRESHOLD.
+# ADR_START_FULL=ball_lateral (comma-separated) starts those settings at
+# their full valid range instead of their start range.
 # LATERAL_SCALING=reach: a training scene's ball_lateral is its y at 0.1 from
 # the goal line, scaled with the width one kick scores from at the ball's
 # distance (gfootball/adr.py ball_y), so the lateral edge means the same
@@ -138,6 +140,7 @@ ADR_ARGS=("${POWER_KICK_ARGS[@]}"
           --adr-significance "${ADR_SIGNIFICANCE:-0.05}"
           --adr-min-improvement "${ADR_MIN_IMPROVEMENT:-0.15}"
           --adr-patience "${ADR_PATIENCE:-0}"
+          --adr-start-full "${ADR_START_FULL:-}"
           --adr-probe-defence "${ADR_PROBE_DEFENCE:-bot}"
           --adr-probe-refresh-interval "${ADR_PROBE_REFRESH_INTERVAL:-1000}"
           --adr-probe-refresh-margin "${ADR_PROBE_REFRESH_MARGIN:-0.1}"

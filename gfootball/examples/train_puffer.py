@@ -1602,6 +1602,13 @@ def build_parser():
                       help='relative rule: smallest significant gain in '
                            "probe success over the edge's reference that "
                            'grows the edge')
+  parser.add_argument('--adr-start-full', default=(),
+                      type=lambda text: tuple(n for n in text.split(',') if n),
+                      help='comma-separated ADR settings that start at their '
+                           'full valid range instead of their start range '
+                           '(e.g. ball_lateral); they can only move inward, '
+                           'and under the relative rule only on a '
+                           'significant decline')
   parser.add_argument('--adr-patience', type=int, default=0,
                       help='relative rule: tallies in a row without a '
                            'significant gain before the edge shrinks; 0 '
@@ -1814,7 +1821,7 @@ def main():
                if args.adr_probe_defence == BOT_DEFENCE else None)
   # ADR ranges live in shared memory: env workers sample from them, the
   # trainer moves them from probe results.
-  adr_shared = adr.shared_ranges()
+  adr_shared = adr.shared_ranges(full=args.adr_start_full)
   # The pool of the learner's own snapshots that defends pool probes.
   opponent_pool = (OpponentPool(args)
                    if args.adr_probe_defence == POOL_DEFENCE else None)
@@ -1898,6 +1905,7 @@ def main():
       'adr_significance': args.adr_significance,
       'adr_min_improvement': args.adr_min_improvement,
       'adr_patience': args.adr_patience,
+      'adr_start_full': list(args.adr_start_full),
       'adr_probe_defence': args.adr_probe_defence,
       'lateral_scaling': args.lateral_scaling,
       'kick_hold_steps': args.kick_hold_steps,

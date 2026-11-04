@@ -195,13 +195,23 @@ def shared_opponent_count():
   return multiprocessing.RawValue('i', 1)
 
 
-def shared_ranges():
+def shared_ranges(full=()):
   """A shared-memory array holding every range, initialised to the start
-  ranges."""
+  ranges, except the settings named in `full`, which start at their valid
+  limits (the opponent's limit moves, so it cannot be one).
+
+  A setting started at its limits can only move inward, and no further than
+  its start range; under the relative rule that takes a significant decline
+  from its first tally, so in practice it stays at its limits.
+  """
+  for name in full:
+    if name not in PARAMETER_INDEX or name == OPPONENT:
+      raise ValueError('cannot start {!r} at its limits'.format(name))
   array = multiprocessing.RawArray('d', 2 * len(PARAMETERS))
   view = np.frombuffer(array, dtype=np.float64).reshape(len(PARAMETERS), 2)
   for i, parameter in enumerate(PARAMETERS):
-    view[i] = parameter.start_range
+    view[i] = ((parameter.minimum, parameter.maximum)
+               if parameter.name in full else parameter.start_range)
   return array
 
 
