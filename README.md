@@ -476,6 +476,10 @@ window such a defence trained by another run used (0: whole episodes).
 whole run.  Evaluation pools always have the left team attack, as the bot's
 engine must, so every defence is scored on the same scenes.
 
+The launcher's PPO defaults predate the 2026-10-18 Optuna study.  Every run
+since 2026-10-21 used the study's best trial (17); its settings and each later
+experiment's changes are in `sbatch/configs/` (see its README).
+
 `TOUCH_REWARD` (off by default) pays an agent for gaining the ball from a
 loose ball or the other team, at most once per agent per episode, annealed
 linearly to 0 at `TOUCH_REWARD_ANNEAL_END` (0.8) of the run.  It is not
