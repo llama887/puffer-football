@@ -1577,8 +1577,12 @@ def build_parser():
   parser.add_argument('--bot-minimum-idle-rate', type=float, default=0.15,
                       help='checks with fewer goals than this against idle '
                            'defenders are too noisy to judge and skipped')
-  parser.add_argument('--adr-buffer-size', type=int, default=64,
-                      help='probe results per edge before it may move')
+  parser.add_argument('--adr-buffer-size', type=int, default=256,
+                      help='probe results per edge before it may move; 256 '
+                           'measures a ~0.4 success rate to +-0.03 (64: '
+                           '+-0.06, about the gap between an edge and the '
+                           'rest of training, so edges mostly random-walked '
+                           'in the 2026-11-04 runs)')
   parser.add_argument('--adr-low-threshold', type=float, default=0.3,
                       help='probe success at or below this shrinks the edge')
   parser.add_argument('--adr-high-threshold', type=float, default=0.6,

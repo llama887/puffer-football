@@ -321,7 +321,7 @@ def test_probe_results_move_the_shared_ranges():
   from gfootball.examples.train_puffer import record_adr_probes
   defaults = build_parser().parse_args([])
   assert defaults.adr_probe_fraction == 0.2
-  assert defaults.adr_buffer_size == 64
+  assert defaults.adr_buffer_size == 256
   assert (defaults.adr_low_threshold, defaults.adr_high_threshold) == (0.3, 0.6)
   randomizer = adr.AutomaticDomainRandomization(buffer_size=2)
   index = adr.PARAMETER_INDEX['fetch_distance']

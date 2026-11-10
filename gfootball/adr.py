@@ -225,7 +225,7 @@ class AutomaticDomainRandomization:
 
   RULES = ('absolute', 'relative')
 
-  def __init__(self, shared=None, buffer_size=64, low_threshold=0.3,
+  def __init__(self, shared=None, buffer_size=256, low_threshold=0.3,
                high_threshold=0.6, rule='absolute', significance=0.05,
                min_improvement=0.15, patience=0, opponents=None,
                recency=3.0):
@@ -329,16 +329,27 @@ class AutomaticDomainRandomization:
   def sample_probe(self, rng):
     """Values for a probe episode, and which setting and edge it tests.
 
-    One setting, chosen uniformly, is pinned to its lower or upper edge
-    (also chosen uniformly); the rest are sampled as for training.  The
-    opponent setting takes part only once the pool holds more than one
-    snapshot.
+    One edge, chosen uniformly among the edges that can still move (_movable),
+    is pinned; the rest are sampled as for training.  The lower edges that
+    start at their limit (fetch_distance, attackers_ahead, formation,
+    held_share) can never act on a tally, and took a quarter of all probes
+    when every edge was probed (2026-11-04 runs).  The opponent setting
+    takes part only once the pool holds more than one snapshot.
     """
-    candidates = [i for i, parameter in enumerate(PARAMETERS)
-                  if parameter.name != OPPONENT or self._maximum(i) > 0]
-    index = candidates[int(rng.integers(len(candidates)))]
-    edge = int(rng.integers(2))
+    edges = [(i, edge) for i in range(len(PARAMETERS))
+             for edge in (LOWER, UPPER) if self._movable(i, edge)]
+    index, edge = edges[int(rng.integers(len(edges)))]
     return self.sample_pinned(rng, index, edge), index, edge
+
+  def _movable(self, index, edge):
+    """Whether an edge has room to move: outward short of the setting's
+    limit, or inward while it is outside the start range (_move's bounds)."""
+    parameter = PARAMETERS[index]
+    start_low, start_high = parameter.start_range
+    low, high = self._ranges[index]
+    if edge == LOWER:
+      return low > parameter.minimum or low < min(start_low, high)
+    return high < self._maximum(index) or high > max(start_high, low)
 
   def sample_pinned(self, rng, index, edge):
     """Values with setting `index` at `edge` (LOWER or UPPER) of its range

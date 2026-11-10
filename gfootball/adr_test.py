@@ -116,8 +116,8 @@ def test_training_samples_are_uniform_over_every_current_range():
 
 def test_probe_pins_one_setting_to_one_edge():
   """A probe fixes one randomly chosen setting at its lower or upper edge
-  and samples the rest as usual; settings and edges are chosen evenly
-  (every setting but the opponent, which needs a snapshot pool)."""
+  and samples the rest as usual; edges are chosen evenly (every edge that
+  can move: here all but the opponent's, which needs a snapshot pool)."""
   randomizer = _fresh()
   for name in adr.PARAMETER_INDEX:
     randomizer.set_range(name, *_middle_half(name))
@@ -134,6 +134,26 @@ def test_probe_pins_one_setting_to_one_edge():
   probed = np.delete(chosen, adr.PARAMETER_INDEX[adr.OPPONENT], axis=0)
   expected = 3200 / probed.size
   assert np.all(np.abs(probed - expected) < 0.35 * expected)
+
+
+def test_probes_skip_edges_that_cannot_move():
+  """An edge at both its limit and its start range can never act on a
+  tally, so it is not probed: from the start scene, the lower edges of the
+  settings that start at their minimum.  An edge at its limit but outside
+  its start range can still move inward, so it is probed."""
+  dead = {(adr.PARAMETER_INDEX[name], adr.LOWER) for name in (
+      'fetch_distance', 'attackers_ahead', 'formation', 'held_share')}
+  rng = np.random.default_rng(6)
+  probed = {tuple(_fresh().sample_probe(rng)[1:]) for _ in range(3000)}
+  assert not probed & dead
+  opponent = adr.PARAMETER_INDEX[adr.OPPONENT]
+  assert probed == {(i, edge) for i in range(len(adr.PARAMETERS))
+                    for edge in (adr.LOWER, adr.UPPER)} - dead - {
+                        (opponent, adr.LOWER), (opponent, adr.UPPER)}
+  wide = _fresh(shared=adr.shared_ranges(full=('ball_lateral',)))
+  lateral = adr.PARAMETER_INDEX['ball_lateral']
+  probed = {tuple(wide.sample_probe(rng)[1:]) for _ in range(3000)}
+  assert {(lateral, adr.LOWER), (lateral, adr.UPPER)} <= probed
 
 
 def test_edges_grow_on_success_and_shrink_on_failure():

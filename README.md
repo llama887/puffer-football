@@ -402,8 +402,12 @@ checks on training's ranges place it as training does.  The default,
 
 `ADR_PROBE_FRACTION` (0.2) of episodes are probes: one setting is pinned at
 one edge of its range, and the attack plays against the probe defence, whose
-rows are hidden from training.  Every `ADR_BUFFER_SIZE` (64) probes at an
-edge make a tally, and `ADR_RULE` decides whether the edge moves one step:
+rows are hidden from training.  Only edges that can still move are probed
+(the lower edges that start at their limit never can).  Every
+`ADR_BUFFER_SIZE` (256) probes at an edge make a tally, and `ADR_RULE`
+decides whether the edge moves one step.  At 64 a tally measured a success
+rate to about ±0.06, no more than the gap between an edge and the rest of
+training, and the edges mostly random-walked (2026-11-04 runs):
 
 - `relative` (the default): each tally is compared with the edge's
   reference tally (one-sided two-proportion z-test at `ADR_SIGNIFICANCE`,
