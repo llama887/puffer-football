@@ -1544,6 +1544,10 @@ def build_parser():
                            'the other team, at most once per agent per '
                            'episode; annealed linearly to 0 by '
                            '--touch-reward-anneal-end; 0 is off')
+  parser.add_argument('--dead-ball-touches', type=int, default=0,
+                      help='with --touch-reward: up to this many more touch '
+                           'payments per agent per episode, each for gaining '
+                           'a dead ball (loose and still for 1 s); 0 is off')
   parser.add_argument('--touch-reward-anneal-end', type=float, default=0.8,
                       help='share of --total-timesteps at which the touch '
                            'reward reaches 0')
@@ -1870,6 +1874,7 @@ def main():
       adr_opponent_recency=args.opponent_recency,
       fetch_reward=args.fetch_reward,
       touch_scale=touch_scale,
+      dead_ball_touches=args.dead_ball_touches,
       bot_difficulty=bot_shared,
       lateral_scaling=args.lateral_scaling,
       kick_hold_steps=args.kick_hold_steps,
@@ -1923,6 +1928,7 @@ def main():
       'fetch_reward': args.fetch_reward,
       'touch_reward': args.touch_reward,
       'touch_reward_anneal_end': args.touch_reward_anneal_end,
+      'dead_ball_touches': args.dead_ball_touches,
       'bot_check_interval': args.bot_check_interval,
       'bot_check_episodes': args.bot_check_episodes,
       'bot_saturation_bite': args.bot_saturation_bite,

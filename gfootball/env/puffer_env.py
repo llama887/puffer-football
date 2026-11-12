@@ -201,6 +201,14 @@ def centralized_score_rewards(score_reward, active_mask, out=None):
   return rewards
 
 
+# A loose ball moving slower than this (pitch units per step) for
+# DEAD_BALL_STEPS steps in a row (1 s) is dead: nobody has gone for it.  In
+# the 2026-11-04 runs the ball sat loose and still for 65-87% of the
+# episodes that timed out, which were 61-87% of all simulated steps.
+DEAD_BALL_SPEED = 0.002
+DEAD_BALL_STEPS = 10
+
+
 def shared_touch_scale():
   """The current touch reward, in shared memory: the trainer anneals it,
   every env worker reads it when it pays a touch."""
@@ -278,7 +286,11 @@ class FootballPufferEnv(pufferlib.PufferEnv):
   cannot farm the reward.  Learners on either team are paid; hidden rows are
   not.  It is not potential-based: it changes what is optimal while it
   lasts, which is why the trainer anneals it to 0 (--touch-reward).  It
-  never counts as a goal.
+  never counts as a goal.  `dead_ball_touches` pays an agent up to that many
+  more times per episode, each for gaining a dead ball (loose and still for
+  DEAD_BALL_STEPS steps), at the same scale: once every agent has had its
+  first touch, nothing else pays for fetching a ball everyone has left.  A
+  kicked ball moves, so kicking it away and regaining it cannot farm this.
 
   `fetch_reward` (FETCH_REWARDS, entity observations only) turns every
   episode into the fetch drill: a still ball (fetch_drill_values), the left
@@ -305,15 +317,25 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                fetch_reward=None, touch_scale=None,
                lateral_scaling='absolute', kick_hold_steps=1,
                wide_practice_fraction=0.0, power_kicks=False,
-               directions=8):
+               directions=8, dead_ball_touches=0):
     if touch_scale is not None and observation != 'entities':
       raise ValueError('the touch reward needs entity observations')
+    if dead_ball_touches < 0:
+      raise ValueError('dead_ball_touches must be non-negative')
+    if dead_ball_touches and touch_scale is None:
+      raise ValueError('dead_ball_touches pays at the touch reward scale, '
+                       'so it needs touch_scale')
     self._touch_scale = touch_scale
+    self._dead_ball_touches = int(dead_ball_touches)
     # Per team (0: rows 0-10, 1: rows 11-21): whether it held the ball last
-    # step; per row: whether it has been paid this episode.
+    # step; per row: whether it has been paid this episode, and how many
+    # dead-ball payments it has had; steps the ball has been dead so far.
     self._team_owned = np.zeros(2, dtype=bool)
     self._touch_paid = np.zeros(22, dtype=bool)
+    self._dead_paid = np.zeros(22, dtype=np.int64)
+    self._dead_steps = 0
     self._touches = 0
+    self._dead_touches = 0
     if fetch_reward is not None:
       if fetch_reward not in FETCH_REWARDS:
         raise ValueError('fetch_reward must be one of {}'.format(FETCH_REWARDS))
@@ -623,11 +645,18 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._fetch_held_toward = 0
     self._fetch_pressed_direction = 0
     if self._touch_scale is not None:
-      self._team_owned.fill(False)
-      self._touch_paid.fill(False)
-      self._touches = 0
+      self._reset_touches()
       self._read_touches()
     return observations
+
+  def _reset_touches(self):
+    """Forget every touch paid and the ball's dead time (a new episode)."""
+    self._team_owned.fill(False)
+    self._touch_paid.fill(False)
+    self._dead_paid.fill(0)
+    self._dead_steps = 0
+    self._touches = 0
+    self._dead_touches = 0
 
   def _read_touches(self):
     """The rows that just gained the ball for their team (none or one), as
@@ -647,14 +676,30 @@ class FootballPufferEnv(pufferlib.PufferEnv):
   def _touch_rewards(self, active_mask):
     """This step's touch pay for all 22 rows: the current scale to any
     visible row that just gained the ball and has not been paid this
-    episode."""
+    episode, or (dead_ball_touches) gained a dead ball and has payments
+    left."""
     rewards = np.zeros(self.num_agents, dtype=np.float32)
     scale = float(self._touch_scale.value)
-    for row in self._read_touches():
-      if active_mask[row] and not self._touch_paid[row] and scale > 0:
+    # Whether the ball was dead before this step's gain.
+    dead = self._dead_steps >= DEAD_BALL_STEPS
+    gained = self._read_touches()
+    if self._dead_ball_touches:
+      view = self._raw_views[0]
+      still = (int(view['ball_owned_team']) == -1 and float(np.hypot(
+          *np.asarray(view['ball_direction'])[:2])) < DEAD_BALL_SPEED)
+      self._dead_steps = self._dead_steps + 1 if still else 0
+    for row in gained:
+      if not active_mask[row] or scale <= 0:
+        continue
+      if not self._touch_paid[row]:
         self._touch_paid[row] = True
-        self._touches += 1
-        rewards[row] = scale
+      elif dead and self._dead_paid[row] < self._dead_ball_touches:
+        self._dead_paid[row] += 1
+        self._dead_touches += 1
+      else:
+        continue
+      self._touches += 1
+      rewards[row] = scale
     return rewards
 
   def _fetch_offsets(self):
@@ -917,6 +962,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       })
       if self._touch_scale is not None:
         infos[0]['touches'] = float(self._touches)
+        if self._dead_ball_touches:
+          infos[0]['dead_ball_touches'] = float(self._dead_touches)
       if self._fetch_reward:
         infos[0].update({
             'success': float(touched),

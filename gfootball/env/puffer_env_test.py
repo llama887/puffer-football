@@ -929,6 +929,50 @@ class PufferEnvTest(absltest.TestCase):
     finally:
       env.close()
 
+  def test_dead_ball_touches_pay_for_fetching_a_ball_everyone_left(self):
+    """With dead_ball_touches 2 an agent is paid its first touch as usual,
+    and up to 2 more, each for gaining a ball that sat loose and still for
+    DEAD_BALL_STEPS steps; regaining a kicked (moving) ball, or one dead for
+    less, pays nothing.  The episode info counts the dead-ball payments."""
+    with self.assertRaisesRegex(ValueError, 'touch_scale'):
+      puffer_env.FootballPufferEnv(observation='entities',
+                                   dead_ball_touches=1)
+    shared = adr.shared_ranges()
+    touch_scale = puffer_env.shared_touch_scale()
+    touch_scale.value = 0.5
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=3, observation='entities', adr_shared=shared,
+        frozen_defence_path='idle', attacking_team='left',
+        touch_scale=touch_scale, dead_ball_touches=2)
+
+    def views(owner, speed=0.0):
+      """Every row's view: `owner` the left player holding the ball (None:
+      loose), the ball moving at `speed`; row r controls player r % 11."""
+      return [{'ball_owned_team': -1 if owner is None else
+                                  (0 if row < 11 else 1),
+               'ball_owned_player': -1 if owner is None else owner,
+               'active': row % 11,
+               'ball_direction': [speed, 0.0, 0.0]} for row in range(22)]
+
+    def pay(owner, speed=0.0):
+      env._raw_views = views(owner, speed)
+      return float(env._touch_rewards(np.ones(22, dtype=bool))[3])
+
+    try:
+      env.reset()
+      env._reset_touches()
+      dead = puffer_env.DEAD_BALL_STEPS
+      paid = [pay(None) for _ in range(dead)] + [pay(3)]  # first touch
+      paid += [pay(None, 0.02) for _ in range(3)] + [pay(3)]  # kicked: no
+      for _ in range(3):  # dead balls: paid twice, then the cap
+        paid += [pay(None) for _ in range(dead)] + [pay(3)]
+      paid += [pay(None) for _ in range(dead // 2)] + [pay(3)]  # too short
+      self.assertEqual([p for p in paid if p], [0.5, 0.5, 0.5])
+      self.assertEqual(env._dead_touches, 2)
+      self.assertEqual(env._touches, 3)
+    finally:
+      env.close()
+
   def test_adr_probe_defence_snapshot_plays_probes_and_reloads_when_replaced(
       self):
     """With adr_probe_defence set to a snapshot, probe episodes are defended

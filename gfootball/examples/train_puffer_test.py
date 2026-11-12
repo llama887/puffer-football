@@ -529,6 +529,9 @@ def test_touch_reward_anneals_linearly_to_zero():
   defaults = build_parser().parse_args([])
   assert defaults.touch_reward == 0.0
   assert defaults.touch_reward_anneal_end == 0.8
+  assert defaults.dead_ball_touches == 0
+  assert build_parser().parse_args(
+      ['--dead-ball-touches', '3']).dead_ball_touches == 3
   schedule = train_puffer.touch_reward_scale
   assert schedule(0, 1000, 1.0, 0.8) == 1.0
   assert schedule(400, 1000, 1.0, 0.8) == 0.5

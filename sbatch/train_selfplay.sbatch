@@ -153,8 +153,11 @@ ADR_ARGS=("${POWER_KICK_ARGS[@]}"
           --bot-minimum-idle-rate "${BOT_MINIMUM_IDLE_RATE:-0.15}")
 # TOUCH_REWARD pays an agent for gaining the ball, at most once per episode,
 # annealed linearly to 0 at TOUCH_REWARD_ANNEAL_END of the run; 0 is off.
+# DEAD_BALL_TOUCHES=k (with TOUCH_REWARD) pays up to k more touches per agent
+# per episode, each for gaining a dead ball (loose and still for 1 s).
 TOUCH_ARGS=(--touch-reward "${TOUCH_REWARD:-0}"
-            --touch-reward-anneal-end "${TOUCH_REWARD_ANNEAL_END:-0.8}")
+            --touch-reward-anneal-end "${TOUCH_REWARD_ANNEAL_END:-0.8}"
+            --dead-ball-touches "${DEAD_BALL_TOUCHES:-0}")
 # FETCH_REWARD plays the fetch drill instead of ADR scenes (FETCH_REWARDS in
 # gfootball/env/puffer_env.py); empty trains normally.
 FETCH_ARGS=()

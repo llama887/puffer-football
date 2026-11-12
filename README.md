@@ -496,6 +496,14 @@ still ball where no reward and team potential did not; per-agent potential
 rose and collapsed repeatedly.  The ADR line adds `touch/scale` and
 `touch/per_episode`.
 
+`DEAD_BALL_TOUCHES=k` (with `TOUCH_REWARD`) lets each agent be paid up to
+`k` more times per episode, each for gaining a dead ball: loose and still
+for 1 s (10 steps).  The first touch pays for any gain, but after it nothing
+paid for fetching a ball everyone had left, and in the 2026-11-04 runs the
+ball sat loose and still for 65-87% of the episodes that timed out (61-87%
+of all simulated steps).  A kicked ball moves, so kicking it away and
+regaining it cannot farm the payment.  It fades with the touch reward.
+
 `ADR_PROBE_DEFENCE=pool` makes the probe opponent an ADR setting instead.
 The learner's starting weights are snapshot 0 of a pool in
 `<run>/checkpoints/opponents/`, and every `OPPONENT_SNAPSHOT_INTERVAL` (1000)
