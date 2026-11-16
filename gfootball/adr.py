@@ -25,7 +25,9 @@ one step:
             there, not when it crosses a fixed success rate, and gives
             ground when the policy slips.
 Ranges therefore grow where the policy copes and shrink where it does not,
-each setting on its own.
+each setting on its own.  A setting named in `mirror` (ball_lateral: the
+pitch is the same on both sides) keeps one tally for its two edges and moves
+them together, so it decides on half the probes per edge.
 
 The `opponent` setting is a range of indices into a pool of saved snapshots
 of the learner (the probe defence 'pool', see FootballPufferEnv), oldest 0.
@@ -228,7 +230,7 @@ class AutomaticDomainRandomization:
   def __init__(self, shared=None, buffer_size=256, low_threshold=0.3,
                high_threshold=0.6, rule='absolute', significance=0.05,
                min_improvement=0.15, patience=0, opponents=None,
-               recency=3.0):
+               recency=3.0, mirror=()):
     if not 0 <= low_threshold < high_threshold <= 1:
       raise ValueError('need 0 <= low_threshold < high_threshold <= 1')
     if buffer_size < 1:
@@ -243,6 +245,15 @@ class AutomaticDomainRandomization:
       raise ValueError('patience must be non-negative (0: off)')
     if recency <= 0:
       raise ValueError('recency must be positive')
+    for name in mirror:
+      parameter = PARAMETERS[PARAMETER_INDEX.get(name, -1)]
+      if (parameter.name != name or parameter.minimum != -parameter.maximum
+          or parameter.start != 0):
+        raise ValueError('cannot mirror {!r}: its limits and start range '
+                         'must be symmetric about 0'.format(name))
+    # Settings whose two edges share one tally (kept under UPPER) and move
+    # together.
+    self._mirrored = frozenset(PARAMETER_INDEX[name] for name in mirror)
     self._shared = shared if shared is not None else shared_ranges()
     self._ranges = np.frombuffer(self._shared, dtype=np.float64).reshape(
         len(PARAMETERS), 2)
@@ -376,8 +387,12 @@ class AutomaticDomainRandomization:
     relative rule an edge that moves takes its next tally as its new
     reference, an edge blocked at a limit or the start range takes this
     tally, and any decision restarts the count of tallies without a gain.  Returns True when this
-    result triggered a move.
+    result triggered a move.  A mirrored setting's probes at either edge go
+    into one tally, and a decision moves both edges.
     """
+    mirrored = index in self._mirrored
+    if mirrored:
+      edge = UPPER
     buffer = self._buffers[index][edge]
     buffer.append(float(success))
     if len(buffer) < self._buffer_size:
@@ -385,6 +400,8 @@ class AutomaticDomainRandomization:
     successes, count = sum(buffer), len(buffer)
     buffer.clear()
     self._last_rates[index][edge] = successes / count
+    if mirrored:
+      self._last_rates[index][LOWER] = successes / count
     if self._rule == 'absolute':
       outward = self._absolute_decision(successes / count)
     else:
@@ -392,6 +409,8 @@ class AutomaticDomainRandomization:
     if outward is None:
       return False
     moved = self._move(index, edge, outward)
+    if mirrored:
+      self._move(index, LOWER, outward)
     if self._rule == 'relative':
       self._stale[index][edge] = 0
       self._reference[index][edge] = (None if moved else

@@ -156,6 +156,31 @@ def test_probes_skip_edges_that_cannot_move():
   assert {(lateral, adr.LOWER), (lateral, adr.UPPER)} <= probed
 
 
+def test_a_mirrored_setting_shares_one_tally_and_moves_both_edges():
+  """mirror=('ball_lateral',): probes at either lateral edge fill one tally,
+  and its decision moves both edges a step, so the range stays symmetric.
+  Only a setting symmetric about 0 can be mirrored."""
+  randomizer = _fresh(buffer_size=4, low_threshold=0.3, high_threshold=0.6,
+                      mirror=('ball_lateral',))
+  lateral = adr.PARAMETER_INDEX['ball_lateral']
+  moves = [randomizer.record(lateral, edge, 1)
+           for edge in (adr.LOWER, adr.UPPER, adr.LOWER, adr.UPPER)]
+  assert moves == [False, False, False, True]
+  np.testing.assert_allclose(randomizer.ranges()[lateral], (-0.10, 0.10))
+  for edge in (adr.UPPER, adr.UPPER, adr.LOWER, adr.LOWER):
+    randomizer.record(lateral, edge, 0)
+  np.testing.assert_allclose(randomizer.ranges()[lateral], (-0.08, 0.08))
+  metrics = randomizer.metrics()
+  assert metrics['adr/ball_lateral/low_rate'] == 0.0
+  assert metrics['adr/ball_lateral/high_rate'] == 0.0
+  for name in ('ball_distance', 'no_such_setting'):
+    try:
+      _fresh(mirror=(name,))
+    except ValueError:
+      continue
+    raise AssertionError(name + ' must be refused')
+
+
 def test_edges_grow_on_success_and_shrink_on_failure():
   """After `buffer_size` probe results at an edge: an average at or above the
   high threshold moves that edge outward one step, at or below the low

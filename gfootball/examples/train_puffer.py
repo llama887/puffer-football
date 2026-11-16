@@ -1617,6 +1617,11 @@ def build_parser():
                            '(e.g. ball_lateral); they can only move inward, '
                            'and under the relative rule only on a '
                            'significant decline')
+  parser.add_argument('--adr-mirror', default=(),
+                      type=lambda text: tuple(n for n in text.split(',') if n),
+                      help='comma-separated ADR settings symmetric about 0 '
+                           '(ball_lateral) whose two edges share one probe '
+                           'tally and move together')
   parser.add_argument('--adr-patience', type=int, default=0,
                       help='relative rule: tallies in a row without a '
                            'significant gain before the edge shrinks; 0 '
@@ -1915,6 +1920,7 @@ def main():
       'adr_min_improvement': args.adr_min_improvement,
       'adr_patience': args.adr_patience,
       'adr_start_full': list(args.adr_start_full),
+      'adr_mirror': list(args.adr_mirror),
       'adr_probe_defence': args.adr_probe_defence,
       'lateral_scaling': args.lateral_scaling,
       'kick_hold_steps': args.kick_hold_steps,
@@ -1967,7 +1973,7 @@ def main():
       rule=args.adr_rule, significance=args.adr_significance,
       min_improvement=args.adr_min_improvement, patience=args.adr_patience,
       opponents=opponent_pool and opponent_pool.count,
-      recency=args.opponent_recency)
+      recency=args.opponent_recency, mirror=args.adr_mirror)
   filler = None
   if args.gpu_filler and args.device == 'cuda':
     from gfootball.examples.gpu_filler import GpuFiller

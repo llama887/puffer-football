@@ -487,6 +487,10 @@ move inward, no further than its start range; under the relative rule that
 takes a significant decline from its first tally.  Test difficulties keep
 the usual start ranges, so scores compare with other runs.
 
+`ADR_MIRROR=ball_lateral` gives that setting's two edges one shared probe
+tally and moves them together: the pitch is the same on both sides, so the
+lateral range decides on half the probes per edge and stays symmetric.
+
 `TOUCH_REWARD` (off by default) pays an agent for gaining the ball from a
 loose ball or the other team, at most once per agent per episode, annealed
 linearly to 0 at `TOUCH_REWARD_ANNEAL_END` (0.8) of the run.  It is not

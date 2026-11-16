@@ -571,6 +571,9 @@ def test_adr_edges_move_on_significant_change_by_default():
   assert build_parser().parse_args(
       ['--adr-start-full', 'ball_lateral,blockers']).adr_start_full == (
           'ball_lateral', 'blockers')
+  assert defaults.adr_mirror == ()
+  assert build_parser().parse_args(
+      ['--adr-mirror', 'ball_lateral']).adr_mirror == ('ball_lateral',)
 
 
 def test_bot_check_interval_is_checked_up_front():
