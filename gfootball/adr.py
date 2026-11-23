@@ -141,6 +141,11 @@ def ball_y(lateral, distance, scaling='absolute'):
 # scenarios use 0.05 / 0.6 / 0.95).  BotLadder moves up one at a time.
 BOT_LADDER = (0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95)
 
+# A probe episode (AutomaticDomainRandomization.probe): its values, the
+# setting and edge it pins and that edge's generation when it was sampled.
+Probe = collections.namedtuple(
+    'Probe', ('values', 'index', 'edge', 'generation'))
+
 # What the scenario built for an episode (read_scene).
 Scene = collections.namedtuple(
     'Scene', ('attacking_left', 'held_directions', 'loose_ball', 'race'),
@@ -204,6 +209,18 @@ def _uniform_values(ranges, rng):
           for parameter, (low, high) in zip(PARAMETERS, ranges)}
 
 
+def shared_generations():
+  """Every range edge's generation, in shared memory: how many times the
+  trainer's randomizer has moved it (or dropped its probe results,
+  clear_probe_results).  A worker reads it when it samples a probe, the
+  probe carries it through its episode info, and record drops a result
+  whose edge has moved since: its scene tested the old edge.  Without it
+  two workers probing ball_lateral's upper edge at 0.18 could each finish
+  after the other's tally had moved the edge to 0.20, and the later result
+  went into the 0.20 tally (Astra B6)."""
+  return multiprocessing.RawArray('q', 2 * len(PARAMETERS))
+
+
 def shared_opponent_count():
   """How many opponent snapshots the pool holds, in shared memory: the
   trainer raises it after saving each one, every randomizer reads it as the
@@ -244,7 +261,7 @@ class AutomaticDomainRandomization:
   def __init__(self, shared=None, buffer_size=64, low_threshold=0.3,
                high_threshold=0.6, rule='absolute', significance=0.05,
                min_improvement=0.15, patience=0, opponents=None,
-               recency=3.0):
+               recency=3.0, generations=None):
     if not 0 <= low_threshold < high_threshold <= 1:
       raise ValueError('need 0 <= low_threshold < high_threshold <= 1')
     if buffer_size < 1:
@@ -262,6 +279,14 @@ class AutomaticDomainRandomization:
     self._shared = shared if shared is not None else shared_ranges()
     self._ranges = np.frombuffer(self._shared, dtype=np.float64).reshape(
         len(PARAMETERS), 2)
+    # Every edge's generation (shared_generations), shared with the trainer
+    # or private; only shared ones are reported with probes (probe).
+    self._shared_generations = generations
+    self._shares_generations = generations is not None
+    self._generations = (
+        np.frombuffer(generations, dtype=np.int64).reshape(len(PARAMETERS), 2)
+        if generations is not None else
+        np.zeros((len(PARAMETERS), 2), dtype=np.int64))
     self._buffer_size = int(buffer_size)
     self._low_threshold = float(low_threshold)
     self._high_threshold = float(high_threshold)
@@ -285,6 +310,9 @@ class AutomaticDomainRandomization:
     # because their race was infeasible (record).
     self._recorded = 0
     self._infeasible = [[0, 0] for _ in PARAMETERS]
+    # Probe results dropped because their edge moved after they were
+    # sampled (record's generation).
+    self._outdated = 0
 
   @property
   def shared(self):
@@ -347,18 +375,46 @@ class AutomaticDomainRandomization:
     return float(low + position)
 
   def sample_probe(self, rng):
-    """Values for a probe episode, and which setting and edge it tests.
+    """Values for a probe episode, and which setting and edge it tests
+    (probe without its generation)."""
+    values, index, edge, _ = self.probe(rng)
+    return values, index, edge
+
+  def probe(self, rng, index=None, edge=None):
+    """A probe episode (Probe): its values, the setting and edge it tests
+    and that edge's generation.
 
     One setting, chosen uniformly, is pinned to its lower or upper edge
-    (also chosen uniformly); the rest are sampled as for training.  The
-    opponent setting takes part only once the pool holds more than one
-    snapshot.
+    (also chosen uniformly; or the given `index` and `edge`); the rest are
+    sampled as for training.  The opponent setting takes part only once the
+    pool holds more than one snapshot.  The generation is read before the
+    ranges, so an edge the trainer moves in between makes the probe stale
+    (record drops it) rather than mislabelled; it is -1 unless the
+    generations are shared with the trainer (shared_generations).
     """
-    candidates = [i for i, parameter in enumerate(PARAMETERS)
-                  if parameter.name != OPPONENT or self._maximum(i) > 0]
-    index = candidates[int(rng.integers(len(candidates)))]
-    edge = int(rng.integers(2))
-    return self.sample_pinned(rng, index, edge), index, edge
+    if index is None:
+      candidates = [i for i, parameter in enumerate(PARAMETERS)
+                    if parameter.name != OPPONENT or self._maximum(i) > 0]
+      index = candidates[int(rng.integers(len(candidates)))]
+      edge = int(rng.integers(2))
+    generation = (int(self._generations[index][edge])
+                  if self._shares_generations else -1)
+    return Probe(self.sample_pinned(rng, index, edge), index, edge,
+                 generation)
+
+  def generation(self, index, edge):
+    """How many times an edge has moved (or had its results dropped)."""
+    return int(self._generations[index][edge])
+
+  @property
+  def generations(self):
+    """The shared generations array (shared_generations), or None."""
+    return self._shared_generations
+
+  @property
+  def recorded(self):
+    """How many probe results have gone into tallies (record)."""
+    return self._recorded
 
   def sample_pinned(self, rng, index, edge):
     """Values with setting `index` at `edge` (LOWER or UPPER) of its range
@@ -375,13 +431,17 @@ class AutomaticDomainRandomization:
     values[PARAMETERS[index].name] = float(ranges[index][edge])
     return values
 
-  def record(self, index, edge, success, feasible=True):
+  def record(self, index, edge, success, feasible=True, generation=None):
     """Add one probe result at a setting's edge; move the edge when due.
 
-    A probe whose race for the ball was infeasible (`feasible` False, see
-    RACE) tested an easier scene than its pinned values describe: it is
-    counted per edge (metrics `adr/probes_infeasible`) and otherwise
-    dropped.
+    A result whose `generation` (the edge's when the probe was sampled,
+    probe) is not the edge's current one tested an edge that has moved
+    since: it is counted (metrics `adr/probes_dropped_stale`) and dropped.
+    None or -1 (a probe sampled without shared generations) is never
+    stale.  A probe whose race for the ball was infeasible (`feasible`
+    False, see RACE) tested an easier scene than its pinned values
+    describe: it is counted per edge (metrics `adr/probes_infeasible`) and
+    otherwise dropped.
 
     When the edge's tally is full, the decision rule (see the module
     docstring) says outward, inward or stay.  An edge moves outward no
@@ -392,6 +452,10 @@ class AutomaticDomainRandomization:
     tally, and any decision restarts the count of tallies without a gain.  Returns True when this
     result triggered a move.
     """
+    if (generation is not None and int(generation) >= 0 and
+        int(generation) != int(self._generations[index][edge])):
+      self._outdated += 1
+      return False
     if not feasible:
       self._infeasible[index][edge] += 1
       return False
@@ -458,7 +522,9 @@ class AutomaticDomainRandomization:
     return None
 
   def _move(self, index, edge, outward):
-    """Move one edge a step; returns whether it actually moved."""
+    """Move one edge a step; returns whether it actually moved.  A move
+    starts the edge's next generation (after the range is written, so a
+    worker that reads the new generation also reads the new range)."""
     parameter = PARAMETERS[index]
     start_low, start_high = parameter.start_range
     low, high = self._ranges[index]
@@ -472,6 +538,8 @@ class AutomaticDomainRandomization:
              else min(high, max(low, start_low), low + parameter.step))
     moved = (low, high) != tuple(self._ranges[index])
     self._ranges[index] = (low, high)
+    if moved:
+      self._generations[index][edge] += 1
     return moved
 
   def clear_probe_results(self):
@@ -480,8 +548,11 @@ class AutomaticDomainRandomization:
 
     For when the probe defence changes (BotLadder): results against the old
     one say nothing about the new one, so each edge starts a fresh tally and
-    its next full tally is only a reference.
+    its next full tally is only a reference.  Every edge also starts a new
+    generation, so probes still running against the old defence are
+    dropped when they finish rather than seeding the fresh tallies.
     """
+    self._generations += 1
     for edges in self._buffers:
       for buffer in edges:
         buffer.clear()
@@ -500,11 +571,13 @@ class AutomaticDomainRandomization:
     the last full tally's success rate (`adr/<setting>/<edge>_rate`; NaN
     before the first) and the relative rule's count of tallies in a row
     without a significant gain (`.../<edge>_stale`).  Also the probe results
-    counted into tallies so far (`adr/probes_recorded`) and those dropped
-    as infeasible, in all (`adr/probes_infeasible`) and per edge
-    (`.../<edge>_infeasible`)."""
+    counted into tallies so far (`adr/probes_recorded`), those dropped
+    because their edge had moved since they were sampled
+    (`adr/probes_dropped_stale`) and those dropped as infeasible, in all
+    (`adr/probes_infeasible`) and per edge (`.../<edge>_infeasible`)."""
     metrics = {'adr/entropy': self.entropy(),
                'adr/probes_recorded': float(self._recorded),
+               'adr/probes_dropped_stale': float(self._outdated),
                'adr/probes_infeasible': float(sum(map(sum, self._infeasible)))}
     if self._opponents is not None:
       metrics['adr/opponent_snapshots'] = float(self._opponents.value)

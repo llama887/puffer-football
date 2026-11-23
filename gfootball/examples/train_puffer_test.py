@@ -1851,6 +1851,28 @@ def test_probes_with_an_infeasible_race_stay_out_of_the_tallies():
   assert randomizer.ranges()[index][1] > adr.PARAMETERS[index].start
 
 
+def test_probe_results_from_an_older_generation_are_dropped():
+  """Probe infos carry their edge's generation (adr_generation): once the
+  edge has moved, results sampled before the move are dropped and counted
+  (adr/probes_dropped_stale); -1 (no shared generations) always counts."""
+  from gfootball import adr
+  from gfootball.examples.train_puffer import record_adr_probes
+  randomizer = adr.AutomaticDomainRandomization(
+      buffer_size=2, generations=adr.shared_generations())
+  index = adr.PARAMETER_INDEX['blockers']
+  probe = {'adr_probe': 1.0, 'adr_parameter': float(index),
+           'adr_edge': float(adr.UPPER), 'success': 1.0,
+           'adr_generation': 0.0}
+  assert record_adr_probes(randomizer, [probe, probe]) == 2
+  assert randomizer.generation(index, adr.UPPER) == 1
+  assert randomizer.metrics()['adr/probes_dropped_stale'] == 0
+  assert record_adr_probes(randomizer, [probe]) == 0
+  assert randomizer.metrics()['adr/probes_dropped_stale'] == 1
+  assert record_adr_probes(randomizer, [
+      dict(probe, adr_generation=1.0), dict(probe, adr_generation=-1.0)]) == 2
+  assert randomizer.generation(index, adr.UPPER) == 2
+
+
 if __name__ == '__main__':
   # At the end of the module so every test above is defined when it runs.
   for name, test in sorted(dict(globals()).items()):

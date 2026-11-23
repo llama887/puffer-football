@@ -1224,20 +1224,24 @@ class Evaluator:
 def record_adr_probes(randomizer, infos):
   """Feed every finished ADR probe episode in `infos` to the randomizer.
 
-  A probe's info names the setting and edge it pinned, whether the attack
-  scored against the probe defence and whether its race for the ball was
-  feasible (race_feasible; the randomizer counts infeasible probes apart
-  from its tallies); other episodes are skipped.  Returns how many probes
-  went into the tallies.
+  A probe's info names the setting and edge it pinned, that edge's
+  generation when the probe was sampled (adr_generation; a result from an
+  edge that has moved since is dropped), whether the attack scored against
+  the probe defence and whether its race for the ball was feasible
+  (race_feasible; infeasible probes are counted apart from the tallies);
+  other episodes are skipped.  Returns how many probes went into the
+  tallies.
   """
-  recorded = 0
+  before = randomizer.recorded
   for info in infos:
     if info.get('adr_probe'):
-      feasible = bool(info.get('race_feasible', 1.0))
+      generation = info.get('adr_generation')
       randomizer.record(int(info['adr_parameter']), int(info['adr_edge']),
-                        info['success'], feasible=feasible)
-      recorded += int(feasible)
-  return recorded
+                        info['success'],
+                        feasible=bool(info.get('race_feasible', 1.0)),
+                        generation=(None if generation is None
+                                    else int(generation)))
+  return randomizer.recorded - before
 
 
 class BotCheck:
@@ -1928,6 +1932,9 @@ def main():
   # ADR ranges live in shared memory: env workers sample from them, the
   # trainer moves them from probe results.
   adr_shared = adr.shared_ranges(full=args.adr_start_full)
+  # Each edge's generation: probes carry it, so a result from an edge that
+  # has moved since it was sampled is dropped (record_adr_probes).
+  adr_generations = adr.shared_generations()
   # The pool of the learner's own snapshots that defends pool probes.
   opponent_pool = (OpponentPool(args)
                    if args.adr_probe_defence == POOL_DEFENCE else None)
@@ -1978,6 +1985,7 @@ def main():
       potential_gamma=args.gamma,
       adr_shared=adr_shared,
       adr_probe_fraction=args.adr_probe_fraction,
+      adr_generations=adr_generations,
       adr_probe_defence=adr_probe_defence,
       opponent_dir=opponent_pool and opponent_pool.directory,
       adr_opponents=opponent_pool and opponent_pool.count,
@@ -2096,7 +2104,7 @@ def main():
       rule=args.adr_rule, significance=args.adr_significance,
       min_improvement=args.adr_min_improvement, patience=args.adr_patience,
       opponents=opponent_pool and opponent_pool.count,
-      recency=args.opponent_recency)
+      recency=args.opponent_recency, generations=adr_generations)
   if resume is not None:
     resume_trainer(trainer, resume)
   filler = None

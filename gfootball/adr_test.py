@@ -610,6 +610,54 @@ def test_infeasible_probes_are_counted_apart_from_the_tallies():
   assert randomizer.metrics()['adr/probes_recorded'] == 2
 
 
+def test_results_from_an_edge_that_has_moved_since_are_dropped():
+  """Astra B6, two workers: both sample ball_lateral's upper edge at 0.18.
+  Worker A's results fill a tally that moves the edge to 0.20; worker B's
+  0.18 episode finishes afterwards.  Each probe carries its edge's
+  generation from sampling time, so B's result is dropped (and counted)
+  instead of opening the 0.20 tally, which only probes sampled at 0.20
+  fill."""
+  shared = adr.shared_ranges()
+  generations = adr.shared_generations()
+  assert len(generations) == 2 * len(adr.PARAMETERS)
+  trainer = _fresh(shared=shared, generations=generations, buffer_size=4)
+  worker_a = _fresh(shared=shared, generations=generations)
+  worker_b = _fresh(shared=shared, generations=generations)
+  index = adr.PARAMETER_INDEX['ball_lateral']
+  trainer.set_range('ball_lateral', -0.18, 0.18)
+  rng = np.random.default_rng(0)
+  late = worker_b.probe(rng, index, adr.UPPER)
+  assert late.values['ball_lateral'] == 0.18 and late.generation == 0
+  moved = False
+  for _ in range(4):
+    probe = worker_a.probe(rng, index, adr.UPPER)
+    assert probe.generation == 0
+    moved = trainer.record(probe.index, probe.edge, 1,
+                           generation=probe.generation)
+  assert moved
+  np.testing.assert_allclose(trainer.ranges()[index], [-0.18, 0.20])
+  assert worker_b.generation(index, adr.UPPER) == 1
+  assert worker_b.generation(index, adr.LOWER) == 0
+  assert not trainer.record(late.index, late.edge, 0,
+                            generation=late.generation)
+  assert trainer.metrics()['adr/probes_dropped_stale'] == 1
+  fresh = worker_b.probe(rng, index, adr.UPPER)
+  assert fresh.generation == 1
+  np.testing.assert_allclose(fresh.values['ball_lateral'], 0.20)
+  # Had the late result counted, the third of these would fill the tally.
+  for _ in range(3):
+    assert not trainer.record(index, adr.UPPER, 1,
+                              generation=fresh.generation)
+  assert trainer.record(index, adr.UPPER, 1, generation=fresh.generation)
+  np.testing.assert_allclose(trainer.ranges()[index], [-0.18, 0.22])
+  # A probe sampled without shared generations is never stale; dropping
+  # every tally (a new probe defence) starts a new generation everywhere.
+  assert _fresh().probe(rng).generation == -1
+  trainer.clear_probe_results()
+  assert worker_a.generation(index, adr.UPPER) == 3
+  assert worker_a.generation(index, adr.LOWER) == 1
+
+
 if __name__ == '__main__':
   for test_name, test in sorted(globals().items()):
     if test_name.startswith('test_'):

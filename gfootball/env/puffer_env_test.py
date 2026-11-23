@@ -840,6 +840,30 @@ class PufferEnvTest(absltest.TestCase):
       finally:
         env.close()
 
+  def test_probes_carry_their_edges_generation(self):
+    """With the trainer's shared generations a probe reports its edge's
+    generation when it was sampled (the trainer drops results from an edge
+    that has moved since); without them, and outside probes, -1."""
+    shared = adr.shared_ranges()
+    generations = adr.shared_generations()
+    np.frombuffer(generations, dtype=np.int64)[:] = np.arange(
+        2 * len(adr.PARAMETERS)) + 5
+    for fraction, shared_generations in ((1.0, generations), (1.0, None),
+                                         (0.0, generations)):
+      env = puffer_env.FootballPufferEnv(
+          frame_stack=1, seed=11, adr_shared=shared,
+          adr_probe_fraction=fraction, adr_generations=shared_generations)
+      try:
+        env.reset()
+        info = env._adr_info()
+        if fraction and shared_generations is not None:
+          index, edge = int(info['adr_parameter']), int(info['adr_edge'])
+          self.assertEqual(info['adr_generation'], 5 + 2 * index + edge)
+        else:
+          self.assertEqual(info['adr_generation'], -1.0)
+      finally:
+        env.close()
+
   def test_adr_bot_probes_attack_from_the_left_against_the_built_in_ai(self):
     """With adr_probe_defence 'bot' a probe is played in a second engine
     whose right team has no agents, so the engine's own AI defends at the

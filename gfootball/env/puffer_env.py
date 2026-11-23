@@ -332,7 +332,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                frozen_defence_horizon=32, ball_potential_scale=0.0,
                potential_gamma=0.99, player_potential_scale=0.0,
                observation='simple115', player_potential_fade_speed=0.0,
-               adr_shared=None, adr_probe_fraction=0.0,
+               adr_shared=None, adr_probe_fraction=0.0, adr_generations=None,
                adr_probe_defence=defence.RANDOM, bot_difficulty=None,
                attacking_team=None, opponent_dir=None,
                adr_opponents=None, adr_opponent_recency=3.0,
@@ -423,12 +423,18 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._warmup_actions = None
     if not 0 <= adr_probe_fraction <= 1:
       raise ValueError('adr_probe_fraction must be in [0, 1]')
+    # adr_generations (adr.shared_generations): the trainer's edge
+    # generations, carried by every probe so a result from an edge that has
+    # moved since is dropped.
     self._adr = adr.AutomaticDomainRandomization(
         shared=adr_shared, opponents=adr_opponents,
-        recency=adr_opponent_recency)
+        recency=adr_opponent_recency, generations=adr_generations)
     self._adr_probe_fraction = float(adr_probe_fraction)
     self._adr_values = None
     self._adr_probe = None
+    # The probed edge's generation when it was sampled (-1: no probe, or no
+    # shared generations).
+    self._adr_generation = -1
     for name, scale in (('ball_potential_scale', ball_potential_scale),
                         ('player_potential_scale', player_potential_scale),
                         ('player_potential_fade_speed',
@@ -622,10 +628,12 @@ class FootballPufferEnv(pufferlib.PufferEnv):
 
   def _reset_match(self):
     self._adr_probe = None
+    self._adr_generation = -1
     if self._episode_rng.random() < self._adr_probe_fraction:
-      self._adr_values, index, edge = self._adr.sample_probe(
-          self._episode_rng)
-      self._adr_probe = (index, edge)
+      probe = self._adr.probe(self._episode_rng)
+      self._adr_values = probe.values
+      self._adr_probe = (probe.index, probe.edge)
+      self._adr_generation = probe.generation
     else:
       self._adr_values = self._adr.sample(self._episode_rng)
     if self._fetch_reward:
@@ -784,13 +792,15 @@ class FootballPufferEnv(pufferlib.PufferEnv):
 
   def _adr_info(self):
     """Episode-end ADR fields: whether it was a probe, which setting and
-    edge it tested (-1 if none), every setting it was played with
+    edge it tested (-1 if none) and that edge's generation when it was
+    sampled (-1 if none or not shared), every setting it was played with
     and its race for the ball as requested and as built (adr.RACE:
     race_feasible, race_<attacker|defender>_distance and
     race_requested_<attacker|defender>, race_keeper_distance)."""
     index, edge = self._adr_probe if self._adr_probe else (-1, -1)
     info = {'adr_probe': float(self._adr_probe is not None),
             'adr_parameter': float(index), 'adr_edge': float(edge),
+            'adr_generation': float(self._adr_generation),
             'wide_practice': float(self._wide_practice)}
     for name, value in self._adr_values.items():
       info['adr_' + name] = float(value)
