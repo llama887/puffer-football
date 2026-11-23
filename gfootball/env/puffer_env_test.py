@@ -1299,6 +1299,49 @@ class PufferEnvTest(absltest.TestCase):
         self.assertGreater(cfg.ScenarioConfig().ball_position[0], 0)
         self.assertFalse(cfg._values['reverse_team_processing'])
 
+  def test_attacking_side_is_read_from_the_scenario_with_the_ball_on_halfway(
+      self):
+    """ball_distance 1.0 puts the ball at x = 0 for either attacking side,
+    so its sign cannot say who attacks (it read 'right' for both, handing a
+    left attack's rows to the defence).  read_scene takes the side the
+    scenario chose, fixed or alternating, and so does the env."""
+    halfway = dict(START, ball_distance=1.0)
+    for team, left in (('left', True), ('right', False)):
+      cfg = _scene_config(values=halfway)
+      cfg._values[adr.ATTACKING_TEAM] = team
+      for _ in range(3):
+        cfg.NewScenario()
+        self.assertEqual(abs(cfg.ScenarioConfig().ball_position[0]), 0.0)
+        self.assertEqual(adr.read_scene(cfg).attacking_left, left)
+    sides = set()
+    for seed in range(3):
+      cfg = _scene_config(seed=seed, values=halfway)
+      for _ in range(17):
+        cfg.NewScenario()
+        scene = adr.read_scene(cfg)
+        self.assertEqual(scene.attacking_left,
+                         not cfg._values['reverse_team_processing'])
+        sides.add(scene.attacking_left)
+    self.assertEqual(sides, {True, False})
+
+    shared = adr.shared_ranges()
+    adr.AutomaticDomainRandomization(shared=shared).set_range(
+        'ball_distance', 1.0, 1.0)
+    for team, left in (('left', True), ('right', False)):
+      env = puffer_env.FootballPufferEnv(
+          frame_stack=1, seed=2, observation='entities', adr_shared=shared,
+          attacking_team=team, frozen_defence_path='idle')
+      try:
+        env.reset()
+        self.assertEqual(env._attacking_left, left)
+        # The idle defence plays the defending rows, hidden from the caller.
+        defending = slice(11, 22) if left else slice(0, 11)
+        attacking = slice(0, 11) if left else slice(11, 22)
+        self.assertFalse(env._active_mask[defending].any())
+        self.assertTrue(env._active_mask[attacking].all())
+      finally:
+        env.close()
+
   def test_second_blocker_mirrors_the_first_and_the_third_fills_the_middle(self):
     """Two blockers must leave the shot line open; only the third closes it."""
     cfg = _scene_config(values=dict(START, ball_distance=0.55, blockers=2.0))

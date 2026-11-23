@@ -320,6 +320,9 @@ def build_scenario(builder):
     raise ValueError('{} must be left or right, got {!r}'.format(
         adr.ATTACKING_TEAM, attacking_team))
   builder._config['reverse_team_processing'] = not attack_right
+  # Which side attacks, for adr.read_scene: at ball_distance 1.0 the ball
+  # sits at x = 0 whichever side attacks, so its x cannot tell.
+  values[adr.ATTACKING_LEFT] = attack_right
   direction = 1.0 if attack_right else -1.0
   distance = float(settings['ball_distance'])
   ball_x = direction * (1.0 - distance)

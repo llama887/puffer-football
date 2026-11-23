@@ -56,7 +56,8 @@ import numpy as np
 LOWER, UPPER = 0, 1
 # The gfootball scenario that builds a scene from a set of ADR values.  It
 # reads them from the config value VALUES and writes what it built for the
-# episode into HELD_DIRECTIONS and LOOSE_BALL (see read_scene).
+# episode into ATTACKING_LEFT, HELD_DIRECTIONS and LOOSE_BALL (see
+# read_scene).
 SCENARIO = '11_vs_11_adr'
 VALUES = 'adr_values'
 HELD_DIRECTIONS = 'held_directions'
@@ -71,6 +72,10 @@ BOT_DIFFICULTY = 'bot_difficulty'
 # episode.  Unset, the attacking side alternates.  The bot engine, where
 # agents control only the left team, fixes it to 'left'.
 ATTACKING_TEAM = 'attacking_team'
+# Written by the scenario: whether the left team attacks this episode
+# (read_scene).  The ball's x cannot say: at ball_distance 1.0 it is 0 for
+# either side.
+ATTACKING_LEFT = 'attacking_left'
 # Optional config value: how the scenario turns ball_lateral into the ball's
 # y.  'absolute' (the default): y is ball_lateral.  'reach': ball_lateral is
 # the y at REACH_REFERENCE_DISTANCE from the goal line, scaled with the width
@@ -573,8 +578,12 @@ def read_scene(config):
   side attacks, the direction each agent holds on the first step (0: none)
   and whether the opening is a race for a still ball."""
   values = config._values
+  attacking_left = values.get(ATTACKING_LEFT)
+  if attacking_left is None:
+    # A scenario that does not say: the ball starts in the attacked half.
+    attacking_left = config.ScenarioConfig().ball_position[0] > 0
   return Scene(
-      attacking_left=config.ScenarioConfig().ball_position[0] > 0,
+      attacking_left=bool(attacking_left),
       held_directions=np.asarray(values.get(HELD_DIRECTIONS, [0] * 22),
                                  dtype=np.int64),
       loose_ball=bool(values.get(LOOSE_BALL, False)))
