@@ -380,21 +380,24 @@ class AutomaticDomainRandomization:
     values, index, edge, _ = self.probe(rng)
     return values, index, edge
 
-  def probe(self, rng, index=None, edge=None):
+  def probe(self, rng, index=None, edge=None, exclude=()):
     """A probe episode (Probe): its values, the setting and edge it tests
     and that edge's generation.
 
     One setting, chosen uniformly, is pinned to its lower or upper edge
     (also chosen uniformly; or the given `index` and `edge`); the rest are
     sampled as for training.  The opponent setting takes part only once the
-    pool holds more than one snapshot.  The generation is read before the
+    pool holds more than one snapshot.  Settings named in `exclude` are
+    never pinned (ADR_PROBE_OPPONENT=newest leaves the opponent out: its
+    probes all play the newest snapshot).  The generation is read before the
     ranges, so an edge the trainer moves in between makes the probe stale
     (record drops it) rather than mislabelled; it is -1 unless the
     generations are shared with the trainer (shared_generations).
     """
     if index is None:
       candidates = [i for i, parameter in enumerate(PARAMETERS)
-                    if parameter.name != OPPONENT or self._maximum(i) > 0]
+                    if (parameter.name != OPPONENT or self._maximum(i) > 0)
+                    and parameter.name not in exclude]
       index = candidates[int(rng.integers(len(candidates)))]
       edge = int(rng.integers(2))
     generation = (int(self._generations[index][edge])

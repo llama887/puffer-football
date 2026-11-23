@@ -240,6 +240,9 @@ def fetch_drill_values(rng):
   return values
 
 
+# Which pool snapshot defends a probe (FootballPufferEnv adr_probe_opponent).
+PROBE_OPPONENTS = ('range', 'newest')
+
 # How many pool snapshots a worker keeps loaded; recency keeps probes on the
 # newest few, so older ones are reloaded only now and then.
 _POOL_CACHE_SIZE = 8
@@ -341,7 +344,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                lateral_scaling='absolute', kick_hold_steps=1,
                wide_practice_fraction=0.0, power_kicks=False,
                directions=8, factored_actions=False,
-               keeper_waits=False):
+               keeper_waits=False,
+               adr_probe_opponent='range'):
     if touch_scale is not None and observation != 'entities':
       raise ValueError('the touch reward needs entity observations')
     self._touch_scale = touch_scale
@@ -508,6 +512,16 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     # Pool probes: one Defence per loaded snapshot, by index (insertion
     # order, so the oldest-loaded goes first when the cache is full).
     self._probe_pool = adr_probe_defence == defence.POOL
+    # adr_probe_opponent (ADR_PROBE_OPPONENT): which pool snapshot defends
+    # a probe, 'range' the one its ADR opponent value names (drawn from
+    # the opponent range like the other settings) or 'newest' always the
+    # newest saved (adr_opponents - 1); then the opponent setting is never
+    # probed itself.
+    if adr_probe_opponent not in PROBE_OPPONENTS:
+      raise ValueError('adr_probe_opponent must be one of {}'.format(
+          PROBE_OPPONENTS))
+    self._probe_newest = adr_probe_opponent == 'newest'
+    self._adr_opponents = adr_opponents
     if self._probe_pool and (opponent_dir is None or adr_opponents is None):
       raise ValueError("the 'pool' probe defence needs opponent_dir and "
                        'adr_opponents')
@@ -650,10 +664,15 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._adr_probe = None
     self._adr_generation = -1
     if self._episode_rng.random() < self._adr_probe_fraction:
-      probe = self._adr.probe(self._episode_rng)
+      probe = self._adr.probe(self._episode_rng,
+                             exclude=((adr.OPPONENT,) if self._probe_newest
+                                      else ()))
       self._adr_values = probe.values
       self._adr_probe = (probe.index, probe.edge)
       self._adr_generation = probe.generation
+      if self._probe_newest and self._probe_pool:
+        self._adr_values[adr.OPPONENT] = float(
+            max(0, self._adr_opponents.value - 1))
     else:
       self._adr_values = self._adr.sample(self._episode_rng)
     if self._fetch_reward:
@@ -879,6 +898,9 @@ class FootballPufferEnv(pufferlib.PufferEnv):
             'wide_practice': float(self._wide_practice)}
     for name, value in self._adr_values.items():
       info['adr_' + name] = float(value)
+    if self._probe_newest and self._adr_probe and self._probe_pool:
+      # The pool snapshot that defended this probe (the newest saved).
+      info['probe_opponent'] = float(self._adr_values[adr.OPPONENT])
     if self._race:
       info['race_feasible'] = float(self._race['feasible'])
       for name in ('attacker', 'defender'):

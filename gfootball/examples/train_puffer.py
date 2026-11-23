@@ -33,7 +33,8 @@ from gfootball.env.defence import POOL as POOL_DEFENCE
 from gfootball.env.defence import RANDOM as RANDOM_DEFENCE
 from gfootball.env import kick_hold
 from gfootball.env.puffer_env import (
-    FETCH_REWARDS, make_vector_env, opponent_file, shared_touch_scale)
+    FETCH_REWARDS, PROBE_OPPONENTS, make_vector_env, opponent_file,
+    shared_touch_scale)
 from gfootball.env import football_action_set
 # Re-exported: scripts and tests import the policy from this module.
 from gfootball.env.puffer_policy import (  # noqa: F401
@@ -902,6 +903,8 @@ class FootballPuffeRL(pufferl.PuffeRL):
     self.log_interval_seconds = float(log_interval_seconds)
     self.fetch_drill_stats = FetchDrillStats()
     self.outcome_stats = OutcomeStats()
+    # The pool snapshots that defended probes (ADR_PROBE_OPPONENT=newest).
+    self._probe_opponents = []
     self._touches = []
 
   def _record_batch(self, infos, steps):
@@ -914,6 +917,8 @@ class FootballPuffeRL(pufferl.PuffeRL):
     for info in infos:
       if 'touches' in info:
         self._touches.append(float(info['touches']))
+      if 'probe_opponent' in info:
+        self._probe_opponents.append(float(info['probe_opponent']))
     for i in infos:
       for k, v in pufferlib.unroll_nested_dict(i):
         if isinstance(v, np.ndarray):
@@ -928,6 +933,17 @@ class FootballPuffeRL(pufferl.PuffeRL):
     before any); starts over."""
     touches, self._touches = self._touches, []
     return float(np.mean(touches)) if touches else float('nan')
+
+  def take_probe_opponents(self):
+    """The pool snapshots that defended probes since the last call
+    (probe_opponent, ADR_PROBE_OPPONENT=newest): how many probes, the mean
+    and lowest snapshot index; {} without any.  Starts over."""
+    opponents, self._probe_opponents = self._probe_opponents, []
+    if not opponents:
+      return {}
+    return {'probe/opponent_probes': float(len(opponents)),
+            'probe/opponent_mean': float(np.mean(opponents)),
+            'probe/opponent_min': float(np.min(opponents))}
 
   def evaluate(self):
     profile = self.profile
@@ -1852,6 +1868,13 @@ def build_parser():
                            'until an outfield player of either side first '
                            'has the ball (needs entity observations); '
                            'evaluation keeps the keeper free')
+  parser.add_argument('--adr-probe-opponent', default='range',
+                      choices=PROBE_OPPONENTS,
+                      help='with --adr-probe-defence pool: which snapshot '
+                           'defends a probe, "range" (the default) the one '
+                           'its ADR opponent value names, "newest" always '
+                           'the newest saved (the opponent setting is then '
+                           'never probed)')
   parser.add_argument('--update-epochs', type=int, default=4,
                       help='optimizer steps per rollout; each step trains on '
                            'the whole rollout (the minibatch is the rollout)')
@@ -2081,6 +2104,10 @@ def main():
                        '--adr-probe-refresh-interval 0)')
     # Written by start_adr_probe_defence once the policy exists.
     adr_probe_defence = os.path.join(args.data_dir, 'adr_probe_defence.pt')
+  if (args.adr_probe_opponent != 'range' and
+      args.adr_probe_defence != POOL_DEFENCE):
+    raise ValueError('--adr-probe-opponent {} needs --adr-probe-defence '
+                     'pool'.format(args.adr_probe_opponent))
   resume = (load_resume_state(args.resume_state) if args.resume_state
             else None)
   if (resume is not None and opponent_pool is not None and
@@ -2121,6 +2148,7 @@ def main():
       adr_opponents=opponent_pool and opponent_pool.count,
       adr_opponent_recency=args.opponent_recency,
       keeper_waits=args.keeper_waits,
+      adr_probe_opponent=args.adr_probe_opponent,
       fetch_reward=args.fetch_reward,
       touch_scale=touch_scale,
       touch_attack_only=args.touch_reward_team == 'attack',
@@ -2164,6 +2192,7 @@ def main():
       'adr_significance': args.adr_significance,
       'adr_min_improvement': args.adr_min_improvement,
       'adr_patience': args.adr_patience,
+      'adr_probe_opponent': args.adr_probe_opponent,
       'adr_start_full': list(args.adr_start_full),
       'adr_probe_defence': args.adr_probe_defence,
       'lateral_scaling': args.lateral_scaling,
@@ -2277,6 +2306,7 @@ def main():
           metrics['touch/scale'] = touch_scale.value
           metrics['touch/per_episode'] = trainer.take_touches_per_episode()
         metrics.update(trainer.outcome_stats.summary())
+        metrics.update(trainer.take_probe_opponents())
         play = trainer.epoch % play_interval == 0
         if play:
           metrics.update(evaluator.baseline(trainer.uncompiled_policy))

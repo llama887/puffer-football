@@ -658,6 +658,24 @@ def test_results_from_an_edge_that_has_moved_since_are_dropped():
   assert worker_a.generation(index, adr.LOWER) == 1
 
 
+def test_probes_can_leave_settings_out():
+  """probe(exclude=...) never pins the named settings (ADR_PROBE_OPPONENT=
+  newest leaves the opponent out); without it the opponent is probed once
+  the pool holds two snapshots, with the same draws as before."""
+  count = adr.shared_opponent_count()
+  count.value = 3
+  randomizer = _fresh(opponents=count)
+  opponent = adr.PARAMETER_INDEX[adr.OPPONENT]
+  rng = np.random.default_rng(3)
+  assert opponent in {randomizer.probe(rng).index for _ in range(500)}
+  assert opponent not in {
+      randomizer.probe(rng, exclude=(adr.OPPONENT,)).index
+      for _ in range(500)}
+  first, again = (np.random.default_rng(9), np.random.default_rng(9))
+  assert (randomizer.probe(first)[1:3] ==
+          randomizer.sample_probe(again)[1:])
+
+
 if __name__ == '__main__':
   for test_name, test in sorted(globals().items()):
     if test_name.startswith('test_'):

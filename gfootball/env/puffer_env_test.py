@@ -984,6 +984,61 @@ class PufferEnvTest(absltest.TestCase):
     finally:
       env.close()
 
+  def test_newest_opponent_probes_play_the_newest_pool_snapshot(self):
+    """adr_probe_opponent 'newest' (ADR_PROBE_OPPONENT=newest): every pool
+    probe is defended by the newest saved snapshot whatever the opponent
+    range says, reports it as probe_opponent (and adr_opponent), and never
+    pins the opponent setting itself; a new snapshot takes over from the
+    next probe.  'range' (the default) plays the range's snapshot."""
+    import os
+    spaces = SimpleNamespace(
+        single_observation_space=gymnasium.spaces.Box(
+            low=-1, high=1, shape=(115,), dtype=np.float32),
+        single_action_space=gymnasium.spaces.Discrete(19))
+
+    def save_always(action, path):
+      policy = FootballPolicy(spaces, hidden_size=16)
+      with torch.no_grad():
+        policy.actor.weight.zero_()
+        policy.actor.bias.fill_(-50.0)
+        policy.actor.bias[action] = 50.0
+      save_policy_snapshot(policy, path)
+
+    pool = self.create_tempdir('opponents').full_path
+    for index, action in enumerate((5, 9, 7, 3)):
+      save_always(action, os.path.join(pool, puffer_env.opponent_file(index)))
+    shared = adr.shared_ranges()
+    count = adr.shared_opponent_count()
+    count.value = 3
+    ranges = adr.AutomaticDomainRandomization(shared=shared, opponents=count)
+    ranges.set_range(adr.OPPONENT, 0, 0)
+    with self.assertRaisesRegex(ValueError, 'adr_probe_opponent'):
+      puffer_env.FootballPufferEnv(adr_probe_opponent='oldest')
+    for mode, action, index in (('range', 5, None), ('newest', 7, 2.0)):
+      env = puffer_env.FootballPufferEnv(
+          frame_stack=1, seed=11, adr_shared=shared, adr_probe_fraction=1.0,
+          adr_probe_defence='pool', opponent_dir=pool, adr_opponents=count,
+          adr_probe_opponent=mode)
+      try:
+        for _ in range(6):
+          env.reset()
+          np.testing.assert_array_equal(env._defence_actions,
+                                        np.full(11, action))
+          info = env._adr_info()
+          self.assertEqual(info.get('probe_opponent'), index)
+          if index is not None:
+            self.assertEqual(info['adr_opponent'], index)
+            self.assertNotEqual(info['adr_parameter'],
+                                adr.PARAMETER_INDEX[adr.OPPONENT])
+        if mode == 'newest':
+          count.value = 4
+          env.reset()
+          np.testing.assert_array_equal(env._defence_actions, np.full(11, 3))
+          self.assertEqual(env._adr_info()['probe_opponent'], 3.0)
+          count.value = 3
+      finally:
+        env.close()
+
   def _run_at_the_ball(self, env, steps=400):
     """Every attacker runs at the ball until the episode ends; returns the
     rewards per step, the potentials first seen and the final infos."""

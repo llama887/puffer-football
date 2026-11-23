@@ -125,6 +125,9 @@ PLAYER_POTENTIAL_FADE_SPEED=${PLAYER_POTENTIAL_FADE_SPEED:-0}
 # ADR_PATIENCE above 0, after that many tallies without a significant gain);
 # 'absolute' moves it when
 # it crosses ADR_LOW_THRESHOLD / ADR_HIGH_THRESHOLD.
+# ADR_PROBE_OPPONENT=newest (with ADR_PROBE_DEFENCE=pool): every probe is
+# defended by the newest pool snapshot instead of one drawn from the ADR
+# opponent range, which is then never probed; 'range' (the default) draws it.
 # ADR_START_FULL=ball_lateral (comma-separated) starts those settings at
 # their full valid range instead of their start range.
 # LATERAL_SCALING=reach: a training scene's ball_lateral is its y at 0.1 from
@@ -174,6 +177,7 @@ ADR_ARGS=("${POWER_KICK_ARGS[@]}" "${FACTORED_ARGS[@]}"
           --adr-patience "${ADR_PATIENCE:-0}"
           --adr-start-full "${ADR_START_FULL:-}"
           --adr-probe-defence "${ADR_PROBE_DEFENCE:-bot}"
+          --adr-probe-opponent "${ADR_PROBE_OPPONENT:-range}"
           --adr-probe-refresh-interval "${ADR_PROBE_REFRESH_INTERVAL:-1000}"
           --adr-probe-refresh-margin "${ADR_PROBE_REFRESH_MARGIN:-0.1}"
           --opponent-snapshot-interval "${OPPONENT_SNAPSHOT_INTERVAL:-1000}"
