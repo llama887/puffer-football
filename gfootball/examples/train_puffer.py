@@ -11,6 +11,7 @@ learner actually played.
 import argparse
 import contextlib
 from collections import defaultdict
+import filecmp
 import json
 import math
 import os
@@ -1399,6 +1400,9 @@ class OpponentPool:
     self.directory = os.path.join(args.data_dir, 'opponents')
     self.count = adr.shared_opponent_count()
     self._interval = args.opponent_snapshot_interval
+    # How many snapshots a resume copied (copy_from): start refuses a pool
+    # holding fewer.
+    self._resumed = 0
 
   def _path(self, index):
     return os.path.join(self.directory, opponent_file(index))
@@ -1406,11 +1410,16 @@ class OpponentPool:
   def start(self, policy):
     """Save snapshot 0 (`policy`'s starting weights), or carry on with the
     snapshots a restarted run already saved.  Must run before the first env
-    reset, like start_adr_probe_defence."""
+    reset, like start_adr_probe_defence.  After copy_from, a pool holding
+    fewer snapshots than the resume copied is an error: the opponent range
+    would be clamped to it and the next save renumbered."""
     os.makedirs(self.directory, exist_ok=True)
     saved = 0
     while os.path.exists(self._path(saved)):
       saved += 1
+    if saved < self._resumed:
+      raise RuntimeError('{} holds {} snapshots in a row; the resume needs '
+                         '{}'.format(self.directory, saved, self._resumed))
     if saved == 0:
       save_policy_snapshot(policy, self._path(0))
       saved = 1
@@ -1418,16 +1427,40 @@ class OpponentPool:
 
   def copy_from(self, directory, epoch):
     """Take the snapshots another run's pool in `directory` had saved
-    before `epoch`, to resume that run there (the one at `epoch` itself is
-    saved again by save_if_due from the resumed weights).  A pool that
-    already holds snapshots (a requeued resume) is left as it is.  Must run
-    before start."""
-    if os.path.exists(self._path(0)):
-      return
+    before `epoch` (resume_pool_size of them), to resume that run there
+    (the one at `epoch` itself is saved again by save_if_due from the
+    resumed weights).  Must run before start; returns how many it copied.
+
+    Every one of them is checked, not only the first: a requeued resume
+    keeps those already here and identical, and replaces any missing or
+    different one (an earlier attempt killed mid-copy).  Each copy is
+    written under a temporary name and renamed, so a file under a
+    snapshot's name is always whole.  Snapshots past that prefix are the
+    resumed run's own and are left alone.  An earlier pool lacking any of
+    them is an error (FileNotFoundError), before anything is copied.
+    """
+    expected = resume_pool_size(epoch, self._interval)
+    sources = [os.path.join(directory, opponent_file(index))
+               for index in range(expected)]
+    missing = [index for index, source in enumerate(sources)
+               if not os.path.isfile(source)]
+    if missing:
+      raise FileNotFoundError(
+          '{} lacks opponent snapshots {}: a resume at epoch {} needs '
+          '0-{}'.format(directory, missing, epoch, expected - 1))
     os.makedirs(self.directory, exist_ok=True)
-    for index in range(resume_pool_size(epoch, self._interval)):
-      shutil.copyfile(os.path.join(directory, opponent_file(index)),
-                      self._path(index))
+    copied = 0
+    for index, source in enumerate(sources):
+      target = self._path(index)
+      if os.path.isfile(target) and filecmp.cmp(source, target,
+                                                shallow=False):
+        continue
+      partial = '{}.tmp{}'.format(target, os.getpid())
+      shutil.copyfile(source, partial)
+      os.replace(partial, target)
+      copied += 1
+    self._resumed = expected
+    return copied
 
   def save_if_due(self, epoch, policy):
     """Add `policy` as the newest snapshot every --opponent-snapshot-interval
@@ -2073,7 +2106,10 @@ def main():
   start_adr_probe_defence(args, policy, adr_probe_defence)
   if opponent_pool is not None:
     if resume is not None:
-      opponent_pool.copy_from(resume['opponents'], resume['epoch'])
+      copied = opponent_pool.copy_from(resume['opponents'], resume['epoch'])
+      print('OPPONENTS resumed {} snapshots from {} ({} copied now)'.format(
+          resume_pool_size(resume['epoch'], args.opponent_snapshot_interval),
+          resume['opponents'], copied), flush=True)
     opponent_pool.start(policy)
   if resume is not None:
     # Into the shared ranges before the trainer resets the env workers, so

@@ -592,9 +592,14 @@ def test_resume_state_restores_counts_ranges_and_the_pool():
         puffer_env.opponent_file(i) for i in range(3)]
     pool.start(FootballPolicy(_env(), hidden_size=16))
     assert pool.count.value == 3
-    # A requeued resume keeps the snapshots it has.
-    pool.copy_from(state['opponents'], 45)
-    assert len(os.listdir(pool.directory)) == 3
+    # A requeued resume keeps the snapshots it has, its own included.
+    with open(os.path.join(pool.directory, puffer_env.opponent_file(3)),
+              'w') as f:
+      f.write('saved by the resumed run')
+    assert pool.copy_from(state['opponents'], state['epoch']) == 0
+    assert len(os.listdir(pool.directory)) == 4
+    with open(os.path.join(pool.directory, puffer_env.opponent_file(3))) as f:
+      assert f.read() == 'saved by the resumed run'
 
     randomizer = adr.AutomaticDomainRandomization(opponents=pool.count)
     randomizer.load_metrics(state['adr'])
@@ -1871,6 +1876,65 @@ def test_probe_results_from_an_older_generation_are_dropped():
   assert record_adr_probes(randomizer, [
       dict(probe, adr_generation=1.0), dict(probe, adr_generation=-1.0)]) == 2
   assert randomizer.generation(index, adr.UPPER) == 2
+
+
+def test_resume_pool_copy_completes_a_partial_pool_or_fails():
+  """Astra B8: a resume killed after copying snapshots 0-1 and half of 2
+  used to skip the whole copy on retry (snapshot 0 existed), so the
+  resumed run trained against 3 snapshots, not 5, and saved its next one
+  as number 3.  copy_from now checks the whole prefix, copies only what
+  is missing or different, atomically, and refuses an earlier pool that
+  lacks part of it; start refuses a pool shorter than the resume."""
+  import os
+  import tempfile
+  from gfootball.env import puffer_env
+  from gfootball.examples import train_puffer
+  name = puffer_env.opponent_file
+  with tempfile.TemporaryDirectory() as earlier, \
+      tempfile.TemporaryDirectory() as directory:
+    for index in range(6):
+      with open(os.path.join(earlier, name(index)), 'w') as f:
+        f.write('snapshot {} '.format(index) * 100)
+    args = build_parser().parse_args([
+        '--adr-probe-defence', 'pool', '--data-dir', directory,
+        '--opponent-snapshot-interval', '10'])
+    pool = train_puffer.OpponentPool(args)
+    os.makedirs(pool.directory)
+    for index in range(2):
+      with open(os.path.join(earlier, name(index))) as source, open(
+          os.path.join(pool.directory, name(index)), 'w') as target:
+        target.write(source.read())
+    with open(os.path.join(pool.directory, name(2)), 'w') as f:
+      f.write('snapshot 2 ' * 50)
+    assert pool.copy_from(earlier, 50) == 3
+    assert sorted(os.listdir(pool.directory)) == [name(i) for i in range(5)]
+    for index in range(5):
+      with open(os.path.join(earlier, name(index))) as source, open(
+          os.path.join(pool.directory, name(index))) as copy:
+        assert source.read() == copy.read()
+    pool.start(FootballPolicy(_env(), hidden_size=16))
+    assert pool.count.value == 5
+    assert pool.copy_from(earlier, 50) == 0
+
+    os.remove(os.path.join(earlier, name(4)))
+    restarted = train_puffer.OpponentPool(args)
+    try:
+      restarted.copy_from(earlier, 50)
+    except FileNotFoundError as error:
+      assert '[4]' in str(error)
+    else:
+      raise AssertionError('a short earlier pool was accepted')
+
+    os.remove(os.path.join(pool.directory, name(2)))
+    short = train_puffer.OpponentPool(args)
+    short.copy_from(earlier, 40)
+    os.remove(os.path.join(pool.directory, name(1)))
+    try:
+      short.start(FootballPolicy(_env(), hidden_size=16))
+    except RuntimeError as error:
+      assert 'needs 4' in str(error)
+    else:
+      raise AssertionError('a pool shorter than the resume was accepted')
 
 
 if __name__ == '__main__':
