@@ -17,6 +17,10 @@ import pufferlib.pytorch
 from gfootball.env import entity_observation as entity
 from gfootball.env import kick_hold
 
+# The direction-score order added above 16 directions (FootballPolicy): one
+# period per 22.5-degree sector between two of the 16 named directions.
+SECTOR_ORDER = kick_hold.NAMED_DIRECTIONS
+
 
 class RunningNormalizer(torch.nn.Module):
   """Per-feature running standardization of observations.
@@ -205,11 +209,29 @@ class FootballPolicy(torch.nn.Module):
   cell (forward_eval); training runs whole windows through cuDNN as packed
   episode pieces (forward).  Both use the same weights and give the same
   numbers.
+
+  The actor head follows the env's kick_hold.ActionLayout (read from its
+  action count).  A flat layout gets one score per action (`actor`).  A
+  factored one, whose actions are (direction, button) pairs, gets a
+  direction score (`actor_direction`) and a button score (`actor_button`),
+  and a pair's logit is their sum: the joint softmax over action_count
+  actions is then exactly two independent choices, so sampling, log-probs
+  and the KL terms work on it unchanged.  With `direction_harmonics` M > 0
+  the scores of the directions themselves (keep and release are scored on
+  their own) are a Fourier series of order M over the direction angles,
+  so neighbouring directions share weights; 0 scores each direction
+  freely.  With more than 16 directions the series also has the order-16
+  term (SECTOR_ORDER), whose period is the 22.5 degrees between two of the
+  16 named directions: it scores where a direction sits between them the
+  same way all round, so the policy can aim a kick between two of them
+  without the low orders having to peak sharply.  Either way the logits
+  come out as one row of action_count.
   """
 
   is_continuous = False
 
-  def __init__(self, env, hidden_size=256, network='mlp'):
+  def __init__(self, env, hidden_size=256, network='mlp',
+               direction_harmonics=0):
     super().__init__()
     observation_size = int(np.prod(env.single_observation_space.shape))
     self.hidden_size = hidden_size
@@ -239,8 +261,46 @@ class FootballPolicy(torch.nn.Module):
         torch.nn.init.constant_(parameter, 0)
       else:
         torch.nn.init.orthogonal_(parameter, 1.0)
-    self.actor = pufferlib.pytorch.layer_init(
-        torch.nn.Linear(hidden_size, env.single_action_space.n), std=0.01)
+    self.action_count = int(env.single_action_space.n)
+    layout = kick_hold.layout(self.action_count)
+    self.factored = layout.factored
+    direction_harmonics = int(direction_harmonics)
+    if direction_harmonics and not self.factored:
+      raise ValueError('direction harmonics need factored actions')
+    if not 0 <= 2 * direction_harmonics < layout.directions:
+      raise ValueError('direction harmonics must be in [0, {})'.format(
+          layout.directions // 2))
+    if self.factored:
+      # Saved with the weights, so a snapshot rebuilds its own head.
+      self.register_buffer('factored_action_count',
+                           torch.tensor(self.action_count))
+      self.register_buffer('direction_harmonics',
+                           torch.tensor(direction_harmonics))
+      angles = torch.as_tensor(kick_hold.direction_angles(layout.directions),
+                               dtype=torch.float32)
+      orders = list(range(1, direction_harmonics + 1))
+      if (direction_harmonics and
+          layout.directions > kick_hold.NAMED_DIRECTIONS and
+          SECTOR_ORDER not in orders):
+        orders.append(SECTOR_ORDER)
+      # (directions, 2 * orders + 1): 1, cos(m a), sin(m a) for each order.
+      basis = [torch.ones_like(angles)] + [
+          function(order * angles)
+          for order in orders
+          for function in (torch.cos, torch.sin)]
+      self.register_buffer('direction_basis', torch.stack(basis, -1),
+                           persistent=False)
+      # keep and release, then one score per direction or per coefficient.
+      direction_scores = 2 + (len(basis) if direction_harmonics
+                              else layout.directions)
+      self.actor_direction = pufferlib.pytorch.layer_init(
+          torch.nn.Linear(hidden_size, direction_scores), std=0.01)
+      self.actor_button = pufferlib.pytorch.layer_init(
+          torch.nn.Linear(hidden_size, len(kick_hold.button_choice_names(
+              layout.power_kicks))), std=0.01)
+    else:
+      self.actor = pufferlib.pytorch.layer_init(
+          torch.nn.Linear(hidden_size, self.action_count), std=0.01)
     self.critic = pufferlib.pytorch.layer_init(
         torch.nn.Linear(hidden_size, 1), std=1.0)
 
@@ -259,6 +319,20 @@ class FootballPolicy(torch.nn.Module):
       return hidden, cell
     keep = (~done.bool()).to(hidden.dtype).unsqueeze(-1)
     return hidden * keep, cell * keep
+
+  def _actor(self, hidden):
+    """Logits over every action (action_count): the flat head's, or for a
+    factored head the direction score plus the button score of every pair,
+    in kick_hold's pair order (direction * buttons + button)."""
+    if not self.factored:
+      return self.actor(hidden)
+    direction = self.actor_direction(hidden)
+    if self.direction_basis.shape[1] > 1:
+      direction = torch.cat(
+          (direction[..., :2], direction[..., 2:] @ self.direction_basis.T),
+          dim=-1)
+    button = self.actor_button(hidden)
+    return (direction.unsqueeze(-1) + button.unsqueeze(-2)).flatten(-2)
 
   def _encode(self, observations):
     """Trunk features of flat (rows, features) observations."""
@@ -285,7 +359,7 @@ class FootballPolicy(torch.nn.Module):
         self.rnn.bias_ih_l0, self.rnn.bias_hh_l0)
     state['lstm_h'] = hidden
     state['lstm_c'] = cell
-    return self.actor(hidden), self.critic(hidden).squeeze(-1)
+    return self._actor(hidden), self.critic(hidden).squeeze(-1)
 
   def forward(self, observations, state=None):
     """Backprop through time over (segments, horizon) training windows.
@@ -344,7 +418,7 @@ class FootballPolicy(torch.nn.Module):
     packed, _ = self.rnn(torch.nn.utils.rnn.PackedSequence(
         padded.index_select(0, order), batch_sizes), memory)
     hidden = packed.data.index_select(0, inverse)
-    return self.actor(hidden), self.critic(hidden).view(segments, horizon)
+    return self._actor(hidden), self.critic(hidden).view(segments, horizon)
 
 
 # Checkpoints before the packed cuDNN forward held the recurrence as an
@@ -391,12 +465,20 @@ def save_policy_snapshot(policy, path):
   os.replace(partial, path)
 
 
+def action_count_from_state_dict(state_dict):
+  """How many actions a checkpoint's head chooses among: a factored head
+  saves it, a flat head has one actor row per action."""
+  if 'factored_action_count' in state_dict:
+    return int(state_dict['factored_action_count'])
+  return int(state_dict['actor.weight'].shape[0])
+
+
 def snapshot_action_layout(path):
-  """(directions, power_kicks) of a snapshot's action head
-  (kick_hold.layout).  A 16-direction snapshot plays the engine's
-  'directions16' action set, so it needs an engine built with them."""
+  """The kick_hold.ActionLayout of a snapshot's action head.  A
+  16-direction snapshot plays the engine's 'directions16' action set, so it
+  needs an engine built with them."""
   state_dict = torch.load(path, map_location='cpu', weights_only=True)
-  return kick_hold.layout(int(state_dict['actor.weight'].shape[0]))
+  return kick_hold.layout(action_count_from_state_dict(state_dict))
 
 
 def load_frozen_policy(path, env):
@@ -405,16 +487,20 @@ def load_frozen_policy(path, env):
   # Built for the observation the snapshot was trained on, which can differ
   # from `env`'s (a simple115 opponent in an entity-observation match).
   # Its action head too: 19 default actions, more with power kicks or 16
-  # directions (kick_hold.layout).
-  actions = (int(state_dict['actor.weight'].shape[0])
-             if 'actor.weight' in state_dict else env.single_action_space.n)
+  # directions, or factored pairs with their direction harmonics
+  # (kick_hold.layout).
+  actions = (action_count_from_state_dict(state_dict)
+             if 'actor.weight' in state_dict or
+             'factored_action_count' in state_dict
+             else env.single_action_space.n)
   spaces = SimpleNamespace(
       single_observation_space=SimpleNamespace(
           shape=tuple(state_dict['normalizer.mean'].shape)),
       single_action_space=SimpleNamespace(n=actions))
   policy = FootballPolicy(
       spaces, hidden_size=hidden_size_from_state_dict(state_dict),
-      network=network_from_state_dict(state_dict))
+      network=network_from_state_dict(state_dict),
+      direction_harmonics=int(state_dict.get('direction_harmonics', 0)))
   policy.load_state_dict(upgrade_state_dict(state_dict))
   policy.eval()
   for parameter in policy.parameters():

@@ -190,6 +190,26 @@ def test_defence_noise_is_independent_of_an_evaluated_policy_with_its_seed():
     assert not any(same), same
 
 
+def test_a_defence_reports_the_action_layout_it_plays():
+  """Random and idle defences play the 19 default actions; a snapshot plays
+  its own head's layout, so the env can split a factored snapshot's
+  actions into a direction and a button."""
+  from gfootball.env import kick_hold
+  assert defence.Defence(defence.RANDOM, ACTIONS, seed=0).layout == (
+      kick_hold.ActionLayout(8, False))
+  factored = kick_hold.ActionLayout(8, False, factored=True)
+  spaces = _spaces(115)
+  spaces.single_action_space = gymnasium.spaces.Discrete(factored.size)
+  with tempfile.TemporaryDirectory() as directory:
+    path = os.path.join(directory, 'factored.pt')
+    save_policy_snapshot(FootballPolicy(spaces, hidden_size=16), path)
+    side = defence.Defence(path, ACTIONS, seed=0)
+    side.start_episode()
+    actions = side.act(np.zeros((11, 115), np.float32), _frames())
+    assert side.layout == factored
+    assert np.all((actions >= 0) & (actions < factored.size))
+
+
 if __name__ == '__main__':
   for test_name, test in sorted(globals().items()):
     if test_name.startswith('test_'):

@@ -17,6 +17,11 @@ step the ball moves faster than a dribble (0.02 per step), where it was struck
 from and where its line of travel crosses the goal line (its aim).  The
 policies often strike the ball without the engine ever giving them
 possession, so kicks are found from the ball's speed, not from ownership.
+
+A factored checkpoint (kick_hold.ActionLayout.factored) presses a direction
+and a button in one step: carrier entries then end with the direction it
+pressed that step ('' for none), after the button, and a kick's held
+direction includes one pressed in the kick's own step.
 """
 KICK_SPEED = 0.02
 AT_BALL = 0.03
@@ -36,6 +41,7 @@ from gfootball.env import kick_hold
 from gfootball.env import entity_observation
 from gfootball.env import football_action_set
 from gfootball.env import wrappers
+from gfootball.env.puffer_env import press_engine_directions
 from gfootball.env.puffer_policy import snapshot_action_layout
 from gfootball.examples.train_puffer import ACTION_NAMES
 
@@ -151,7 +157,7 @@ def main():
   # A 16-direction checkpoint plays the engine's 16-direction action set
   # (an engine built with them first on the path).
   directions = (8 if args.scripted else
-                snapshot_action_layout(args.checkpoint)[0])
+                snapshot_action_layout(args.checkpoint).directions)
   names = kick_hold.engine_action_names(directions)
   options = {'action_set': 'default' if directions == 8 else 'directions16',
              'game_engine_random_seed': args.seed,
@@ -175,6 +181,7 @@ def main():
   attack = (DribbleThenShoot() if args.scripted else
             defence.Defence(args.checkpoint, len(ACTION_NAMES), args.seed,
                             memory_window=HORIZON))
+  attack_factored = not args.scripted and attack.layout.factored
   sticky = np.zeros((22, entity_observation.STICKY_ACTIONS), np.float32)
   episodes = []
   try:
@@ -215,13 +222,14 @@ def main():
         team = int(first['ball_owned_team'])
         player = int(first['ball_owned_player'])
         actions = np.zeros(22, np.int64)
+        # Directions a factored attack presses ahead of its buttons.
+        turns = np.zeros(22, np.int64)
         if args.scripted:
           actions[:11] = attack.act(first)
         else:
-          actions[:11] = attack.act(rows[:11], frames[:11])
-        if not args.scripted:
-          attack_actions = actions[:11]
-          hold.apply(attack_actions)
+          turns[:11], attack_actions = attack.layout.split(
+              attack.act(rows[:11], frames[:11]))
+          turns[:11][hold.apply(attack_actions)] = 0
           actions[:11] = attack_actions
         if args.kick_to_shot:
           team_now = np.asarray(first['left_team'], float)
@@ -232,6 +240,7 @@ def main():
             actions[at_ball] = A['shot']
         if step == 0 and held.any():
           actions[held > 0] = held[held > 0]
+          turns[held > 0] = 0
         path.append([round(float(ball[0]), 4), round(float(ball[1]), 4),
                      round(float(ball[2]), 3)])
         owners.append(1 if team == 0 else (-1 if team == 1 else 0))
@@ -247,8 +256,13 @@ def main():
           at = player if team == 0 else near
           carrier.append([step, round(float(attackers[at][0]), 4),
                           round(float(attackers[at][1]), 4),
-                          names[actions[at]]])
+                          names[actions[at]]] +
+                         ([names[turns[at]] if turns[at] else '']
+                          if attack_factored else []))
         for i in range(11):
+          if turns[i]:
+            last_dir[i] = ('none' if names[turns[i]] == 'release_direction'
+                           else names[turns[i]])
           name = names[actions[i]]
           if (name in DIRECTIONS or
               name in football_action_set.DIRECTION16_NAMES):
@@ -278,7 +292,9 @@ def main():
                             'held': held_dir, 'kicker': i})
               del pressed[i]
         previous_speed = speed
+        entity_observation.press_buttons(sticky, turns)
         entity_observation.press_buttons(sticky, actions)
+        press_engine_directions(env, turns[:11 if bot else 22])
         raw, step_reward, done, _ = env.step(
             actions[:11 if bot else 22].astype(np.int32))
         reward += float(np.asarray(step_reward).reshape(-1)[0])

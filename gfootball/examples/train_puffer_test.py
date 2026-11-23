@@ -349,7 +349,7 @@ def test_evaluation_scores_on_fixed_adr_difficulty_scenes():
   seen = []
 
   def fake_evaluate(policy, pool, episodes, seed, device, recurrent_horizon,
-                    directions=8):
+                    directions=8, factored_actions=False, power_kicks=False):
     ranges = adr.AutomaticDomainRandomization(
         shared=pool.kwargs['adr_shared']).ranges()
     seen.append((pool.kwargs, seed, episodes))
@@ -537,6 +537,83 @@ def test_touch_reward_anneals_linearly_to_zero():
   assert schedule(0, 1000, 0.0, 0.8) == 0.0
 
 
+def test_touch_reward_floor_and_team():
+  """--touch-reward-floor is where the anneal settles instead of 0, and
+  --touch-reward-team attack pays the attacking team only; by default the
+  floor is 0 and both teams are paid."""
+  from gfootball.examples import train_puffer
+  defaults = build_parser().parse_args([])
+  assert defaults.touch_reward_floor == 0.0
+  assert defaults.touch_reward_team == 'both'
+  schedule = train_puffer.touch_reward_scale
+  assert schedule(0, 1000, 1.0, 0.8, 0.2) == 1.0
+  assert math.isclose(schedule(400, 1000, 1.0, 0.8, 0.2), 0.6)
+  assert math.isclose(schedule(800, 1000, 1.0, 0.8, 0.2), 0.2)
+  assert math.isclose(schedule(1000, 1000, 1.0, 0.8, 0.2), 0.2)
+  args = build_parser().parse_args(['--touch-reward-team', 'attack'])
+  assert args.touch_reward_team == 'attack'
+
+
+def test_resume_state_restores_counts_ranges_and_the_pool():
+  """A --resume-state file names a checkpoint, its epoch and agent steps,
+  the earlier pool and an ADR log line.  The pool takes the snapshots saved
+  before that epoch (the one at it is saved again on the first due epoch),
+  the ADR line restores every range, and the trainer carries on from the
+  epoch, step and update counts."""
+  import json
+  import os
+  import tempfile
+  from gfootball import adr
+  from gfootball.env import puffer_env
+  from gfootball.examples import train_puffer
+  with tempfile.TemporaryDirectory() as earlier, \
+      tempfile.TemporaryDirectory() as directory:
+    for index in range(5):
+      with open(os.path.join(earlier, puffer_env.opponent_file(index)),
+                'w') as f:
+        f.write(str(index))
+    path = os.path.join(directory, 'resume.json')
+    with open(path, 'w') as f:
+      json.dump({'checkpoint': 'model_000030.pt', 'epoch': 30,
+                 'global_step': 123456, 'optimizer_steps': 60,
+                 'opponents': earlier,
+                 'adr': {'adr/ball_lateral/low': -0.2,
+                         'adr/ball_lateral/high': 0.24,
+                         'adr/opponent/low': 0.0,
+                         'adr/opponent/high': 2.0}}, f)
+    state = train_puffer.load_resume_state(path)
+
+    args = build_parser().parse_args([
+        '--adr-probe-defence', 'pool', '--data-dir', directory,
+        '--opponent-snapshot-interval', '10'])
+    pool = train_puffer.OpponentPool(args)
+    pool.copy_from(state['opponents'], state['epoch'])
+    assert sorted(os.listdir(pool.directory)) == [
+        puffer_env.opponent_file(i) for i in range(3)]
+    pool.start(FootballPolicy(_env(), hidden_size=16))
+    assert pool.count.value == 3
+    # A requeued resume keeps the snapshots it has.
+    pool.copy_from(state['opponents'], 45)
+    assert len(os.listdir(pool.directory)) == 3
+
+    randomizer = adr.AutomaticDomainRandomization(opponents=pool.count)
+    randomizer.load_metrics(state['adr'])
+    ranges = randomizer.ranges()
+    lateral = ranges[adr.PARAMETER_INDEX['ball_lateral']]
+    assert tuple(lateral) == (-0.2, 0.24)
+    assert tuple(ranges[adr.PARAMETER_INDEX['opponent']]) == (0.0, 2.0)
+    assert tuple(ranges[adr.PARAMETER_INDEX['blockers']]) == (
+        adr.PARAMETERS[adr.PARAMETER_INDEX['blockers']].start_range)
+
+    trainer = SimpleNamespace(epoch=0, global_step=0, last_log_step=0,
+                              ppo=SimpleNamespace(updates=0,
+                                                  optimizer_steps=0))
+    train_puffer.resume_trainer(trainer, state)
+    assert (trainer.epoch, trainer.global_step, trainer.last_log_step) == (
+        30, 123456, 123456)
+    assert (trainer.ppo.updates, trainer.ppo.optimizer_steps) == (30, 60)
+
+
 def test_bot_probes_and_the_bot_check_are_the_default():
   """The built-in bot defends the ADR probes by default; the bot check runs
   every 1000 epochs on 128 episodes, raising the bot after two checks in a
@@ -564,6 +641,10 @@ def test_adr_edges_move_on_significant_change_by_default():
   assert defaults.adr_patience == 0  # off: no shrinking for stagnation
   absolute = build_parser().parse_args(['--adr-rule', 'absolute'])
   assert absolute.adr_rule == 'absolute'
+  assert defaults.adr_start_full == ()
+  assert build_parser().parse_args(
+      ['--adr-start-full', 'ball_lateral,blockers']).adr_start_full == (
+          'ball_lateral', 'blockers')
 
 
 def test_bot_check_interval_is_checked_up_front():
@@ -637,7 +718,7 @@ def test_evaluation_pools_attack_from_the_left_and_read_the_bot_difficulty():
   seen = []
 
   def fake_evaluate(policy, pool, episodes, seed, device, recurrent_horizon,
-                    directions=8):
+                    directions=8, factored_actions=False, power_kicks=False):
     played = adr.AutomaticDomainRandomization(
         shared=pool.kwargs['adr_shared']).ranges()
     seen.append((pool.kwargs['frozen_defence_path'], played, seed, episodes))
@@ -1554,6 +1635,201 @@ def test_evaluation_can_carry_memory_through_whole_episodes():
   for name, value in windowed.items():
     if name != 'recurrent_horizon':
       assert math.isclose(carried[name], value, rel_tol=1e-6), name
+
+
+def _factored_env(directions=16, power_kicks=False):
+  from gfootball.env import kick_hold
+  layout = kick_hold.ActionLayout(directions, power_kicks, factored=True)
+  env = _env()
+  env.single_action_space = gymnasium.spaces.Discrete(layout.size)
+  return env, layout
+
+
+def test_factored_policy_scores_direction_and_button_separately():
+  """A factored head's joint logits are a direction score plus a button
+  score, so the joint softmax is the product of two independent choices;
+  with direction harmonics the angle scores are a low-order Fourier series
+  over the direction angles (keep and release scored on their own)."""
+  from gfootball.env import kick_hold
+  env, layout = _factored_env()
+  directions = len(kick_hold.direction_choice_names(16))
+  buttons = len(kick_hold.button_choice_names(False))
+  torch.manual_seed(0)
+  observations = torch.randn(5, 115)
+  for harmonics in (0, 1, 3):
+    policy = FootballPolicy(env, hidden_size=16, direction_harmonics=harmonics)
+    with torch.no_grad():
+      for parameter in policy.parameters():
+        parameter.normal_()
+      logits, _ = policy.forward_eval(observations, {})
+    assert policy.action_count == layout.size
+    assert logits.shape == (5, layout.size)
+    joint = logits.view(5, directions, buttons)
+    # Button differences do not depend on the direction, and vice versa.
+    by_button = joint - joint[:, :, :1]
+    by_direction = joint - joint[:, :1]
+    torch.testing.assert_close(by_button, by_button[:, :1].expand_as(joint),
+                               rtol=0, atol=1e-4)
+    torch.testing.assert_close(
+        by_direction, by_direction[:, :, :1].expand_as(joint),
+        rtol=0, atol=1e-4)
+    angle_scores = joint[:, 2:, 0].double()
+    if harmonics:
+      angles = torch.as_tensor(kick_hold.direction_angles(16))
+      basis = [torch.ones_like(angles)] + [
+          f(m * angles) for m in range(1, harmonics + 1)
+          for f in (torch.cos, torch.sin)]
+      basis = torch.stack(basis, -1)
+      fit = torch.linalg.lstsq(basis, angle_scores.T).solution
+      residual = (basis @ fit - angle_scores.T).abs().max()
+      assert residual < 1e-4, (harmonics, residual)
+  for bad in (lambda: FootballPolicy(_env(), hidden_size=16,
+                                     direction_harmonics=1),
+              lambda: FootballPolicy(env, hidden_size=16,
+                                     direction_harmonics=8)):
+    try:
+      bad()
+    except ValueError:
+      continue
+    raise AssertionError('must be refused')
+
+
+def test_more_than_sixteen_directions_add_the_sector_order():
+  """Above 16 directions the harmonic angle scores also carry the order-16
+  term, so the policy can pick one direction between two of the 16 (each
+  sector alike) while the low orders stay smooth; free scores (harmonics
+  0) and 16 directions are unchanged, and the snapshot loads as itself."""
+  import tempfile
+  from gfootball.env import kick_hold
+  from gfootball.env.puffer_policy import SECTOR_ORDER, load_frozen_policy
+  env, layout = _factored_env(directions=48)
+  directions = len(kick_hold.direction_choice_names(48))
+  buttons = len(kick_hold.button_choice_names(False))
+  angles = torch.as_tensor(kick_hold.direction_angles(48))
+  torch.manual_seed(0)
+  observations = torch.randn(4, 115)
+  for harmonics, orders in ((0, None), (2, (1, 2, SECTOR_ORDER))):
+    policy = FootballPolicy(env, hidden_size=16, direction_harmonics=harmonics)
+    assert policy.actor_direction.out_features == 2 + (
+        48 if orders is None else 1 + 2 * len(orders))
+    with torch.no_grad():
+      for parameter in policy.parameters():
+        parameter.normal_()
+      logits, _ = policy.forward_eval(observations, {})
+    assert logits.shape == (4, layout.size)
+    if orders is None:
+      continue
+    angle_scores = logits.view(4, directions, buttons)[:, 2:, 0].double()
+    basis = torch.stack([torch.ones_like(angles)] + [
+        f(m * angles) for m in orders for f in (torch.cos, torch.sin)], -1)
+    fit = torch.linalg.lstsq(basis, angle_scores.T).solution
+    assert (basis @ fit - angle_scores.T).abs().max() < 1e-4
+    # Without the order-16 term the scores would not fit.
+    low = basis[:, :5]
+    low_fit = torch.linalg.lstsq(low, angle_scores.T).solution
+    assert (low @ low_fit - angle_scores.T).abs().max() > 1e-2
+    with tempfile.TemporaryDirectory() as directory:
+      path = directory + '/fine.pt'
+      save_policy_snapshot(policy, path)
+      loaded = load_frozen_policy(path, _env())
+      with torch.no_grad():
+        expected, _ = policy.eval().forward_eval(observations, {})
+        actual, _ = loaded.forward_eval(observations, {})
+      torch.testing.assert_close(actual, expected)
+  sixteen, _ = _factored_env(directions=16)
+  assert FootballPolicy(sixteen, hidden_size=16, direction_harmonics=2
+                        ).actor_direction.out_features == 2 + 5
+
+
+def test_factored_snapshots_load_with_their_head():
+  """A factored snapshot (harmonics included) loads as itself whatever the
+  match it is loaded for, and reports its layout."""
+  import tempfile
+  from gfootball.env import kick_hold
+  from gfootball.env.puffer_policy import (
+      load_frozen_policy, snapshot_action_layout)
+  env, layout = _factored_env(power_kicks=True)
+  torch.manual_seed(0)
+  policy = FootballPolicy(env, hidden_size=16, direction_harmonics=2)
+  observations = torch.randn(3, 115)
+  with tempfile.TemporaryDirectory() as directory:
+    path = directory + '/factored.pt'
+    save_policy_snapshot(policy, path)
+    assert snapshot_action_layout(path) == layout
+    loaded = load_frozen_policy(path, _env())
+    assert loaded.action_count == layout.size
+    with torch.no_grad():
+      expected, _ = policy.eval().forward_eval(observations, {})
+      actual, _ = loaded.forward_eval(observations, {})
+    torch.testing.assert_close(actual, expected)
+    flat_path = directory + '/flat.pt'
+    save_policy_snapshot(FootballPolicy(_env(), hidden_size=16), flat_path)
+    assert snapshot_action_layout(flat_path) == kick_hold.ActionLayout(
+        8, False)
+
+
+def test_factored_actions_reach_evaluation_and_its_action_counts():
+  """--factored-actions reaches every evaluation pool, and evaluation counts
+  a factored policy's direction and button choices separately."""
+  from gfootball import adr
+  from gfootball.env import kick_hold
+  from gfootball.examples import train_puffer
+  assert build_parser().parse_args([]).factored_actions is False
+  assert build_parser().parse_args([]).direction_harmonics == 0
+  args = build_parser().parse_args(['--factored-actions',
+                                    '--evaluation-difficulties', '0.5'])
+  pools = _RecordingPools()
+  evaluator = Evaluator(args, make_pool=pools)
+  calls = []
+  with patch.object(train_puffer, 'evaluate_episodes',
+                    lambda *a, **k: calls.append(k) or {'success_rate': 0.5}):
+    evaluator.score(None, 0.5, 'idle')
+  assert all(kwargs['factored_actions'] is True for kwargs in pools.built)
+  assert all(kwargs['factored_actions'] is True for kwargs in calls)
+
+  layout = kick_hold.ActionLayout(8, False, factored=True)
+  directions = kick_hold.direction_choice_names(8)
+  buttons = kick_hold.button_choice_names(False)
+  played = [directions.index('top_right') * len(buttons) +
+            buttons.index('shot'),
+            directions.index('keep') * len(buttons) + buttons.index('none')]
+
+  class ScriptedPlayer:
+    def __init__(self, *args, **kwargs):
+      self.step = 0
+
+    def act(self, observations, match_ids, terminals):
+      action = played[self.step % len(played)]
+      self.step += 1
+      return (torch.tensor([action]), torch.zeros(1, layout.size))
+
+  class OneMatch:
+    num_agents = 1
+    driver_env = SimpleNamespace(num_agents=1)
+
+    def async_reset(self, seed):
+      self.seed, self.steps = seed, 0
+
+    def recv(self):
+      infos = []
+      if self.steps == len(played):
+        infos.append({'success': 1.0, 'env_seed': float(self.seed),
+                      'episode_length': self.steps})
+      return (np.ones((1, 4), np.float32), np.zeros(1), np.zeros(1, bool),
+              np.zeros(1, bool), infos, np.zeros(1, int), np.ones(1, bool))
+
+    def send(self, actions):
+      self.steps += 1
+
+  policy = SimpleNamespace(training=False, eval=lambda: None,
+                           train=lambda mode: None)
+  with patch.object(train_puffer, 'PolicyPlayer', ScriptedPlayer):
+    metrics = train_puffer.evaluate_episodes(
+        policy, OneMatch(), 1, 0, 'cpu', 32, factored_actions=True)
+  assert metrics['action_top_right_fraction'] == 0.5
+  assert metrics['action_keep_fraction'] == 0.5
+  assert metrics['shot_fraction'] == 0.5
+  assert metrics['action_none_fraction'] == 0.5
 
 
 if __name__ == '__main__':

@@ -482,6 +482,149 @@ class PufferEnvTest(absltest.TestCase):
     self.assertEqual(flipped['left_top_left'], 'right_bottom_right')
     self.assertTrue(all(flipped[flipped[name]] == name for name in flipped))
 
+  def test_directions_between_the_sixteen_are_held_by_angle(self):
+    """More than 16 directions need factored actions and an engine with
+    direction angles.  A direction between the 16 is held at its angle (the
+    right team's half a turn round) and shows on the sticky buttons as its
+    share of each neighbour; one of the 16 still goes as its own action."""
+    from types import SimpleNamespace
+    from gfootball.env import football_action_set
+    from gfootball.env import kick_hold
+
+    with self.assertRaisesRegex(ValueError, 'factored'):
+      puffer_env.FootballPufferEnv(directions=48)
+    if not football_action_set.DIRECTION_ANGLES_SUPPORTED:
+      with self.assertRaisesRegex(ValueError, 'ENGINE_DIR'):
+        puffer_env.FootballPufferEnv(directions=48, factored_actions=True)
+      return
+
+    class Engine:
+      def __init__(self):
+        self.pressed = []
+
+      def perform_action(self, action, left_team, player):
+        self.pressed.append((int(action), left_team, player))
+
+    core = Engine()
+    engine = SimpleNamespace(unwrapped=SimpleNamespace(
+        _config={'action_set': 'directions16'},
+        _env=SimpleNamespace(_env=core)))
+    layout = kick_hold.ActionLayout(48, False, factored=True)
+    names = kick_hold.direction_choice_names(48)
+    buttons = kick_hold.button_choice_names(False)
+    actions = np.full(22, names.index('keep') * len(buttons))
+    actions[3] = names.index('angle_7.5') * len(buttons) + buttons.index('shot')
+    actions[14] = names.index('angle_7.5') * len(buttons)
+    actions[5] = names.index('top_right') * len(buttons)
+    directions, _ = layout.split(actions)
+    puffer_env.press_engine_directions(engine, directions)
+    angle = int(football_action_set.e_BackendAction.direction_angle)
+    units = football_action_set.DIRECTION_ANGLE_UNITS
+    self.assertEqual(core.pressed, [
+        (angle + units * 7.5 / 360, True, 3),
+        (int(football_action_set.e_BackendAction.top_right), True, 5),
+        (angle + units * 187.5 / 360, False, 3)])
+
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=5, observation='entities', directions=48,
+        factored_actions=True)
+    try:
+      self.assertEqual(env.single_action_space.n, layout.size)
+      env.reset()
+      env.step(actions)
+      sticky_names = entity_observation._STICKY_NAMES
+      held = {sticky_names[i]: round(float(env._sticky[3, i]), 4)
+              for i in np.flatnonzero(env._sticky[3])}
+      self.assertEqual(held, {'right': round(5 / 6, 4),
+                              'top_right': round(1 / 6, 4)})
+    finally:
+      env.close()
+
+  def test_factored_actions_press_a_direction_and_a_button_in_one_step(self):
+    """factored_actions=True: each action is a (direction, button) pair.
+    The direction is pressed on the engine before the step's button, for
+    both teams (the right team's turned like every other action), so the
+    tracked sticky buttons stay the engine's and an aimed kick takes one
+    step.  A power kick's hold keeps the held direction."""
+    from gfootball.env import football_action_set
+    from gfootball.env import kick_hold
+
+    directions = 16 if football_action_set.DIRECTION16_SUPPORTED else 8
+    layout = kick_hold.ActionLayout(directions, True, factored=True)
+    direction_names = kick_hold.direction_choice_names(directions)
+    button_names = kick_hold.button_choice_names(True)
+
+    def pair(direction, button):
+      return (direction_names.index(direction) * len(button_names) +
+              button_names.index(button))
+
+    class Recording:
+      def __init__(self, wrapped):
+        self.wrapped, self.sent = wrapped, []
+
+      def step(self, actions):
+        self.sent.append(np.asarray(actions).copy())
+        return self.wrapped.step(actions)
+
+      def __getattr__(self, name):
+        return getattr(self.wrapped, name)
+
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=5, observation='entities', power_kicks=True,
+        directions=directions, factored_actions=True)
+    rng = np.random.default_rng(0)
+    try:
+      self.assertEqual(env.single_action_space.n, layout.size)
+      env.reset()
+      core = env._env.unwrapped._env
+      policy_names = kick_hold.action_names(True, directions)
+      env._engine = Recording(env._engine)
+      actions = np.full(22, pair('keep', 'none'), dtype=np.int64)
+      actions[3] = pair('top_right', 'shot')
+      actions[14] = pair('bottom_left', 'sprint')
+      actions[5] = pair('top', 'power_shot')
+      env.step(actions)
+      sent = env._engine.sent[-1]
+      self.assertEqual(policy_names[sent[3]], 'shot')
+      self.assertEqual(policy_names[sent[14]], 'sprint')
+      self.assertEqual(policy_names[sent[5]], 'shot')
+      sticky_names = entity_observation._STICKY_NAMES
+      held = [sticky_names[i] for i in np.flatnonzero(env._sticky[3])]
+      self.assertEqual(held, ['top_right'])
+      self.assertTrue(core.sticky_actions_state(True, 3)[
+          sticky_names.index('top_right')])
+      # The power kick holds for kick_hold.MAX_STEPS steps whatever the
+      # agent picks, its direction included.
+      actions[5] = pair('bottom', 'none')
+      env.step(actions)
+      self.assertEqual(policy_names[env._engine.sent[-1][5]], 'shot')
+      held = [sticky_names[i] for i in np.flatnonzero(env._sticky[5])]
+      self.assertEqual(held, ['top'])
+      checked = 0
+      for _ in range(60):
+        env.step(rng.integers(0, layout.size, size=22))
+        for agent in range(22):
+          left_team = agent < 11
+          engine = core.sticky_actions_state(left_team, agent % 11)
+          if not left_team:
+            engine = observation_rotation.rotate_sticky_actions(
+                engine, env._env.unwrapped._config)
+          # The engine reports the in-between directions after the default
+          # ten buttons; the observation shows each as half of its two
+          # neighbours.
+          engine = np.asarray(engine, dtype=np.float32)
+          expected = engine[:entity_observation.STICKY_ACTIONS].copy()
+          for name, bit in zip(football_action_set.DIRECTION16_NAMES,
+                               engine[entity_observation.STICKY_ACTIONS:]):
+            for neighbour in entity_observation._BETWEEN[name]:
+              expected[sticky_names.index(neighbour)] += 0.5 * bit
+          np.testing.assert_array_equal(env._sticky[agent], expected,
+                                        err_msg=str(agent))
+          checked += int(engine.any())
+      self.assertGreater(checked, 100)
+    finally:
+      env.close()
+
   def test_adr_values_build_the_scene_they_describe(self):
     """With adr.VALUES the scene comes from explicit settings.
 
@@ -928,6 +1071,40 @@ class PufferEnvTest(absltest.TestCase):
       self.assertTrue(infos, 'episode must end')
     finally:
       env.close()
+
+  def test_touch_attack_only_never_pays_the_defence(self):
+    """In self-play both teams learn.  With the defence closer to a still
+    ball and only defenders running at it, the defence gains the ball: it is
+    paid by default and not with touch_attack_only, which pays no row."""
+    for attack_only in (False, True):
+      shared = adr.shared_ranges()
+      ranges = adr.AutomaticDomainRandomization(shared=shared)
+      ranges.set_range('fetch_distance', 0.3, 0.3)
+      ranges.set_range('blockers', 0.0, 0.0)
+      ranges.set_range('defender_head_start', -0.25, -0.25)
+      touch_scale = puffer_env.shared_touch_scale()
+      touch_scale.value = 0.5
+      env = puffer_env.FootballPufferEnv(
+          frame_stack=1, seed=3, observation='entities', adr_shared=shared,
+          attacking_team='left', touch_scale=touch_scale,
+          touch_attack_only=attack_only)
+      try:
+        env.reset()
+        paid, defence_owned = np.zeros(22), False
+        for _ in range(300):
+          actions = self._everyone_runs_at_the_ball(env, range(11, 22))
+          _, rewards, _, _, infos = env.step(actions)
+          paid += rewards
+          defence_owned |= env._raw_views[11]['ball_owned_team'] == 0
+          if infos or defence_owned:
+            break
+        self.assertTrue(defence_owned, 'the defence must reach the ball')
+        if attack_only:
+          self.assertFalse(np.any(paid))
+        else:
+          self.assertEqual(float(paid[11:].max()), 0.5)
+      finally:
+        env.close()
 
   def test_adr_probe_defence_snapshot_plays_probes_and_reloads_when_replaced(
       self):

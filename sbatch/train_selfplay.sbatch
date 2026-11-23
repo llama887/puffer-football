@@ -105,6 +105,8 @@ PLAYER_POTENTIAL_FADE_SPEED=${PLAYER_POTENTIAL_FADE_SPEED:-0}
 # ADR_PATIENCE above 0, after that many tallies without a significant gain);
 # 'absolute' moves it when
 # it crosses ADR_LOW_THRESHOLD / ADR_HIGH_THRESHOLD.
+# ADR_START_FULL=ball_lateral (comma-separated) starts those settings at
+# their full valid range instead of their start range.
 # LATERAL_SCALING=reach: a training scene's ball_lateral is its y at 0.1 from
 # the goal line, scaled with the width one kick scores from at the ball's
 # distance (gfootball/adr.py ball_y), so the lateral edge means the same
@@ -124,8 +126,20 @@ fi
 # DIRECTIONS=16 adds a direction between every two of the default eight
 # (22.5 degrees apart, 8 more actions).  The engine has to be built with
 # them: ENGINE_DIR names the directory holding that gfootball_engine, put
-# ahead of the repo's on PYTHONPATH.
-ADR_ARGS=("${POWER_KICK_ARGS[@]}"
+# ahead of the repo's on PYTHONPATH.  DIRECTIONS=32, 48 or 64 (factored
+# actions only) put more between those (11.25, 7.5 or 5.625 degrees apart),
+# so kicks can be aimed between the 16; the engine also needs direction
+# angles (game_direction_angle in game_env.cpp).
+# FACTORED_ACTIONS=1 makes each action a (direction, button) pair pressed in
+# one step, so kicks are aimed in the step they are made; the policy scores
+# directions and buttons separately.  DIRECTION_HARMONICS=M (with it) scores
+# the directions as an order-M Fourier series over their angles.
+FACTORED_ARGS=(--no-factored-actions)
+if [[ ${FACTORED_ACTIONS:-0} == 1 ]]; then
+  FACTORED_ARGS=(--factored-actions
+                 --direction-harmonics "${DIRECTION_HARMONICS:-0}")
+fi
+ADR_ARGS=("${POWER_KICK_ARGS[@]}" "${FACTORED_ARGS[@]}"
           --directions "${DIRECTIONS:-8}"
           --kick-hold-steps "${KICK_HOLD_STEPS:-1}"
           --wide-practice-fraction "${WIDE_PRACTICE_FRACTION:-0}"
@@ -138,6 +152,7 @@ ADR_ARGS=("${POWER_KICK_ARGS[@]}"
           --adr-significance "${ADR_SIGNIFICANCE:-0.05}"
           --adr-min-improvement "${ADR_MIN_IMPROVEMENT:-0.15}"
           --adr-patience "${ADR_PATIENCE:-0}"
+          --adr-start-full "${ADR_START_FULL:-}"
           --adr-probe-defence "${ADR_PROBE_DEFENCE:-bot}"
           --adr-probe-refresh-interval "${ADR_PROBE_REFRESH_INTERVAL:-1000}"
           --adr-probe-refresh-margin "${ADR_PROBE_REFRESH_MARGIN:-0.1}"
@@ -149,9 +164,20 @@ ADR_ARGS=("${POWER_KICK_ARGS[@]}"
           --bot-toothless-checks "${BOT_TOOTHLESS_CHECKS:-2}"
           --bot-minimum-idle-rate "${BOT_MINIMUM_IDLE_RATE:-0.15}")
 # TOUCH_REWARD pays an agent for gaining the ball, at most once per episode,
-# annealed linearly to 0 at TOUCH_REWARD_ANNEAL_END of the run; 0 is off.
+# annealed linearly to TOUCH_REWARD_FLOOR (default 0) at
+# TOUCH_REWARD_ANNEAL_END of the run; 0 is off.  TOUCH_REWARD_TEAM=attack
+# pays the attacking team only (default both).
 TOUCH_ARGS=(--touch-reward "${TOUCH_REWARD:-0}"
-            --touch-reward-anneal-end "${TOUCH_REWARD_ANNEAL_END:-0.8}")
+            --touch-reward-anneal-end "${TOUCH_REWARD_ANNEAL_END:-0.8}"
+            --touch-reward-floor "${TOUCH_REWARD_FLOOR:-0}"
+            --touch-reward-team "${TOUCH_REWARD_TEAM:-both}")
+# RESUME_STATE carries on an earlier run from one of its checkpoints (see
+# load_resume_state in train_puffer.py); a literal {task} in it becomes the
+# array task index, so one array resumes one earlier run per seed.
+RESUME_ARGS=()
+if [[ -n ${RESUME_STATE:-} ]]; then
+  RESUME_ARGS=(--resume-state "${RESUME_STATE//\{task\}/${SLURM_ARRAY_TASK_ID:-0}}")
+fi
 # FETCH_REWARD plays the fetch drill instead of ADR scenes (FETCH_REWARDS in
 # gfootball/env/puffer_env.py); empty trains normally.
 FETCH_ARGS=()
@@ -322,6 +348,7 @@ cd "$RUN_ROOT"
   "${ADR_ARGS[@]}" \
   "${FETCH_ARGS[@]}" \
   "${TOUCH_ARGS[@]}" \
+  "${RESUME_ARGS[@]}" \
   --evaluation-interval "$EVALUATION_INTERVAL" \
   --evaluation-difficulties "$EVALUATION_DIFFICULTIES" \
   --evaluation-episodes "$EVALUATION_EPISODES" \

@@ -16,6 +16,7 @@ from gfootball.env import defence
 from gfootball.env import kick_hold
 from gfootball.env import entity_observation
 from gfootball.env import football_action_set
+from gfootball.env import observation_rotation
 from gfootball.env import wrappers
 
 
@@ -243,6 +244,37 @@ def fetch_drill_values(rng):
 _POOL_CACHE_SIZE = 8
 
 
+def press_engine_directions(engine, directions):
+  """Press each agent's direction (an engine action index; 0 presses
+  nothing) on a gfootball `engine` ahead of its next step(), so a factored
+  action's direction and button act in the same step
+  (kick_hold.ActionLayout.split).
+
+  `directions` has one entry per agent the caller controls, in step()'s
+  order: the left team's 11, then (in a self-play engine) the right team's,
+  which are turned the way FootballEnv turns every action it sends for
+  that team.  step() itself sends only one action per agent, so this is the
+  only way to press two in one step; FootballPufferEnv and the scoring
+  scripts both use it.  An angle code (kick_hold.ANGLE_CODES on, a
+  direction between the 16 named ones) is held at its angle, half a turn
+  round for the right team.
+  """
+  football = engine.unwrapped
+  action_set = football_action_set.get_action_set(football._config)
+  for row in np.flatnonzero(directions):
+    code = int(directions[row])
+    if code >= kick_hold.ANGLE_CODES:
+      action = football_action_set.direction_angle_action(
+          kick_hold.angle_code_turns(code) + (0.5 if row >= 11 else 0.0))
+    else:
+      action = action_set[code]
+      if row >= 11:
+        action = observation_rotation.flip_single_action(action,
+                                                         football._config)
+      action = action._backend_action
+    football._env._env.perform_action(action, bool(row < 11), int(row % 11))
+
+
 def opponent_file(index):
   """The file name of opponent-pool snapshot `index` (0 oldest) in the
   pool directory: the trainer saves them, 'pool' probes load them."""
@@ -275,10 +307,12 @@ class FootballPufferEnv(pufferlib.PufferEnv):
   `touch_scale` (shared_touch_scale, entity observations only) pays an agent
   that many reward when it gains the ball from a loose ball or the other
   team, at most once per agent per episode, so kicking the ball to regain it
-  cannot farm the reward.  Learners on either team are paid; hidden rows are
-  not.  It is not potential-based: it changes what is optimal while it
-  lasts, which is why the trainer anneals it to 0 (--touch-reward).  It
-  never counts as a goal.
+  cannot farm the reward.  Learners on either team are paid, or with
+  `touch_attack_only` the attacking team's only (paying defenders for
+  winning the ball also pays them for the tackles that give away fouls, and
+  a foul ends the episode at no cost); hidden rows never are.  It is not
+  potential-based: it changes what is optimal while it lasts, which is why
+  the trainer anneals it (--touch-reward).  It never counts as a goal.
 
   `fetch_reward` (FETCH_REWARDS, entity observations only) turns every
   episode into the fetch drill: a still ball (fetch_drill_values), the left
@@ -302,13 +336,14 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                adr_probe_defence=defence.RANDOM, bot_difficulty=None,
                attacking_team=None, opponent_dir=None,
                adr_opponents=None, adr_opponent_recency=3.0,
-               fetch_reward=None, touch_scale=None,
+               fetch_reward=None, touch_scale=None, touch_attack_only=False,
                lateral_scaling='absolute', kick_hold_steps=1,
                wide_practice_fraction=0.0, power_kicks=False,
-               directions=8):
+               directions=8, factored_actions=False):
     if touch_scale is not None and observation != 'entities':
       raise ValueError('the touch reward needs entity observations')
     self._touch_scale = touch_scale
+    self._touch_attack_only = bool(touch_attack_only)
     # Per team (0: rows 0-10, 1: rows 11-21): whether it held the ball last
     # step; per row: whether it has been paid this episode.
     self._team_owned = np.zeros(2, dtype=bool)
@@ -349,15 +384,32 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     # actions: a power kick holds its kick for full power, the default kicks
     # stay quick single presses.  directions 16 adds the 8 in-between
     # directions (football_action_set.DIRECTION16_NAMES) to the engine's
-    # actions, which needs an engine built with them.
+    # actions, which needs an engine built with them; more than 16 (factored
+    # only) puts more between those, held by angle, which needs an engine
+    # built with direction angles too.
     if directions not in kick_hold.DIRECTIONS:
       raise ValueError('directions must be one of {}'.format(
           kick_hold.DIRECTIONS))
-    if directions == 16 and not football_action_set.DIRECTION16_SUPPORTED:
-      raise ValueError('directions=16 needs an engine built with the 16 '
-                       'directions first on the path (ENGINE_DIR)')
+    if directions > kick_hold.NAMED_DIRECTIONS and not factored_actions:
+      raise ValueError('more than {} directions need factored '
+                       'actions'.format(kick_hold.NAMED_DIRECTIONS))
+    if (directions >= kick_hold.NAMED_DIRECTIONS and
+        not football_action_set.DIRECTION16_SUPPORTED):
+      raise ValueError('directions={} needs an engine built with the 16 '
+                       'directions first on the path (ENGINE_DIR)'.format(
+                           directions))
+    if (directions > kick_hold.NAMED_DIRECTIONS and
+        not football_action_set.DIRECTION_ANGLES_SUPPORTED):
+      raise ValueError('directions={} needs an engine built with direction '
+                       'angles first on the path (ENGINE_DIR)'.format(
+                           directions))
     self._directions = directions
     self._power_kicks = bool(power_kicks)
+    # factored_actions: each action is a (direction, button) pair pressed in
+    # one step (kick_hold.ActionLayout); the direction goes to the engine
+    # first, then the button as a flat action.
+    self._layout = kick_hold.ActionLayout(directions, self._power_kicks,
+                                          bool(factored_actions))
     self._kick_hold = kick_hold.KickHold(22, kick_hold_steps, power_kicks,
                                          directions)
     # Training (non-probe) episodes with ball_lateral drawn over
@@ -395,8 +447,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     else:
       self.single_observation_space = gymnasium.spaces.Box(
           low=-1, high=1, shape=(115 * frame_stack,), dtype=np.float32)
-    self.single_action_space = gymnasium.spaces.Discrete(
-        len(kick_hold.action_names(self._power_kicks, self._directions)))
+    self.single_action_space = gymnasium.spaces.Discrete(self._layout.size)
     super().__init__(buf)
 
     self._env_name = env_name
@@ -647,10 +698,13 @@ class FootballPufferEnv(pufferlib.PufferEnv):
   def _touch_rewards(self, active_mask):
     """This step's touch pay for all 22 rows: the current scale to any
     visible row that just gained the ball and has not been paid this
-    episode."""
+    episode (with touch_attack_only, attacking rows only)."""
     rewards = np.zeros(self.num_agents, dtype=np.float32)
     scale = float(self._touch_scale.value)
+    attack = slice(0, 11) if self._attacking_left else slice(11, 22)
     for row in self._read_touches():
+      if self._touch_attack_only and not attack.start <= row < attack.stop:
+        continue
       if active_mask[row] and not self._touch_paid[row] and scale > 0:
         self._touch_paid[row] = True
         self._touches += 1
@@ -717,6 +771,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
 
   def _defending_rows(self):
     return slice(11, 22) if self._attacking_left else slice(0, 11)
+
 
   def _set_active_players(self):
     self._active_mask.fill(True)
@@ -821,21 +876,33 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     np.copyto(episode_active_mask, self._active_mask)
     np.copyto(self._step_actions, np.asarray(actions).reshape(self.num_agents),
               casting='unsafe')
-    actions = self._step_actions
+    # Each row's direction to press first (a factored action's; idle
+    # otherwise) and the flat action sent after it.
+    directions, actions = self._layout.split(self._step_actions)
     actions[~episode_active_mask] = 0
-    self._kick_hold.apply(actions, controlled=episode_active_mask)
+    directions[~episode_active_mask] = 0
+    # A held kick keeps the held direction too.
+    held = self._kick_hold.apply(actions, controlled=episode_active_mask)
+    directions[held] = 0
     if self._episode_defence is not None:
-      actions[self._defending_rows()] = self._defence_actions
+      defending = self._defending_rows()
+      directions[defending], actions[defending] = (
+          self._episode_defence.layout.split(self._defence_actions))
       kick_hold.to_base(actions, self._directions)
     warmup = self._warmup_actions is not None
     if warmup:
       pressed = self._warmup_actions > 0
       actions[pressed] = self._warmup_actions[pressed]
+      directions[pressed] = 0
       self._warmup_actions = None
     if self._observation == 'entities':
+      entity_observation.press_buttons(self._sticky, directions)
       entity_observation.press_buttons(self._sticky, actions)
+    if directions.any():
+      press_engine_directions(
+          self._engine, directions[:11] if self._bot_episode else directions)
     if self._fetch_reward:
-      self._record_fetch_behaviour(actions)
+      self._record_fetch_behaviour(np.where(directions > 0, directions, actions))
     # The bot engine takes the left team's 11 actions only.
     observations, _, done, info = self._engine.step(
         actions[:11] if self._bot_episode else actions)

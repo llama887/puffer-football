@@ -272,7 +272,16 @@ BOOST_PYTHON_MODULE(_gameplayfootball) {
     .value("release_switch", Action::game_release_switch)
     .value("release_sprint", Action::game_release_sprint)
     .value("release_dribble", Action::game_release_dribble)
-    .value("builtin_ai", Action::game_builtin_ai);
+    .value("builtin_ai", Action::game_builtin_ai)
+    .value("right_top_right", Action::game_right_top_right)
+    .value("top_top_right", Action::game_top_top_right)
+    .value("top_top_left", Action::game_top_top_left)
+    .value("left_top_left", Action::game_left_top_left)
+    .value("left_bottom_left", Action::game_left_bottom_left)
+    .value("bottom_bottom_left", Action::game_bottom_bottom_left)
+    .value("bottom_bottom_right", Action::game_bottom_bottom_right)
+    .value("right_bottom_right", Action::game_right_bottom_right)
+    .value("direction_angle", Action::game_direction_angle);
 
   enum_<e_Team>("e_Team")
       .value("e_Left", e_Team::e_Left)

@@ -19,6 +19,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <iostream>
 #include <ratio>
@@ -154,6 +155,22 @@ bool GameEnv::sticky_action_state(int action, bool left_team, int player) {
       return controller->GetOriginalDirection() == Vector3(0, -1, 0);
     case game_bottom_left:
       return controller->GetOriginalDirection() == Vector3(-1, -1, 0);
+    case game_right_top_right:
+      return controller->GetOriginalDirection() == Vector3(0.92387953f, 0.38268343f, 0);
+    case game_top_top_right:
+      return controller->GetOriginalDirection() == Vector3(0.38268343f, 0.92387953f, 0);
+    case game_top_top_left:
+      return controller->GetOriginalDirection() == Vector3(-0.38268343f, 0.92387953f, 0);
+    case game_left_top_left:
+      return controller->GetOriginalDirection() == Vector3(-0.92387953f, 0.38268343f, 0);
+    case game_left_bottom_left:
+      return controller->GetOriginalDirection() == Vector3(-0.92387953f, -0.38268343f, 0);
+    case game_bottom_bottom_left:
+      return controller->GetOriginalDirection() == Vector3(-0.38268343f, -0.92387953f, 0);
+    case game_bottom_bottom_right:
+      return controller->GetOriginalDirection() == Vector3(0.38268343f, -0.92387953f, 0);
+    case game_right_bottom_right:
+      return controller->GetOriginalDirection() == Vector3(0.92387953f, -0.38268343f, 0);
     case game_keeper_rush:
       return controller->GetButton(e_ButtonFunction_KeeperRush);
     case game_pressure:
@@ -202,6 +219,30 @@ void GameEnv::action(int action, bool left_team, int player) {
       break;
     case game_bottom_left:
       controller->SetDirection(Vector3(-1, -1, 0));
+      break;
+    case game_right_top_right:
+      controller->SetDirection(Vector3(0.92387953f, 0.38268343f, 0));
+      break;
+    case game_top_top_right:
+      controller->SetDirection(Vector3(0.38268343f, 0.92387953f, 0));
+      break;
+    case game_top_top_left:
+      controller->SetDirection(Vector3(-0.38268343f, 0.92387953f, 0));
+      break;
+    case game_left_top_left:
+      controller->SetDirection(Vector3(-0.92387953f, 0.38268343f, 0));
+      break;
+    case game_left_bottom_left:
+      controller->SetDirection(Vector3(-0.92387953f, -0.38268343f, 0));
+      break;
+    case game_bottom_bottom_left:
+      controller->SetDirection(Vector3(-0.38268343f, -0.92387953f, 0));
+      break;
+    case game_bottom_bottom_right:
+      controller->SetDirection(Vector3(0.38268343f, -0.92387953f, 0));
+      break;
+    case game_right_bottom_right:
+      controller->SetDirection(Vector3(0.92387953f, -0.38268343f, 0));
       break;
 
     case game_long_pass:
@@ -275,6 +316,14 @@ void GameEnv::action(int action, bool left_team, int player) {
       break;
     case game_builtin_ai:
       controller->SetDisabled(true);
+      break;
+    default:
+      if (action >= game_direction_angle &&
+          action < game_direction_angle + game_direction_angle_units) {
+        double angle = 6.283185307179586 * (action - game_direction_angle) /
+                       game_direction_angle_units;
+        controller->SetDirection(Vector3(std::cos(angle), std::sin(angle), 0));
+      }
       break;
   }
   GetTracker()->setDisabled(false);

@@ -35,6 +35,7 @@ what an action does.
 import numpy as np
 
 from gfootball.env import football_action_set
+from gfootball.env import kick_hold
 
 TEAM = 11
 PLAYERS = 2 * TEAM
@@ -105,18 +106,35 @@ _BETWEEN = {
 
 
 def _button_tables():
-  """Per action: which sticky buttons it keeps and what it presses.
+  """Per action, then per angle code (kick_hold.ANGLE_CODES on): which
+  sticky buttons it keeps and what it presses.
 
   A direction replaces the held direction; release_direction drops it;
   sprint/dribble and their releases set or clear their own button; every
   other action leaves the buttons alone.  A 16-direction one holds 0.5 on
   each of the two default directions it lies between, so the row keeps its
-  size and an 8-direction policy reads it as the nearest directions.
+  size and an 8-direction policy reads it as the nearest directions.  An
+  angle code splits the same way by how close it is to each of the two
+  (0.5 each halfway, as for the 16).
   """
-  keep = np.ones((len(_ACTION_NAMES), STICKY_ACTIONS), dtype=np.float32)
-  press = np.zeros((len(_ACTION_NAMES), STICKY_ACTIONS), dtype=np.float32)
+  rows = kick_hold.ANGLE_CODES + kick_hold.ANGLE_GRID
+  assert kick_hold.ANGLE_CODES == len(_ACTION_NAMES)
+  keep = np.ones((rows, STICKY_ACTIONS), dtype=np.float32)
+  press = np.zeros((rows, STICKY_ACTIONS), dtype=np.float32)
   directions = [i for i, name in enumerate(_STICKY_NAMES)
                 if name not in ('sprint', 'dribble')]
+  # The default directions counter-clockwise from right, 45 degrees apart.
+  around = [_STICKY_NAMES.index(name) for name in (
+      'right', 'top_right', 'top', 'top_left', 'left', 'bottom_left',
+      'bottom', 'bottom_right')]
+  for step in range(kick_hold.ANGLE_GRID):
+    code = kick_hold.ANGLE_CODES + step
+    keep[code, directions] = 0
+    eighths = 8 * kick_hold.angle_code_turns(code)
+    lower = int(np.floor(eighths))
+    share = eighths - lower
+    press[code, around[lower % 8]] += 1 - share
+    press[code, around[(lower + 1) % 8]] += share
   for action, name in enumerate(_ACTION_NAMES):
     if name in _STICKY_NAMES:
       button = _STICKY_NAMES.index(name)

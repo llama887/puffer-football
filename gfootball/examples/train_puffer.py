@@ -141,7 +141,8 @@ def _evaluation_metrics(rows, action_counts, decisions, active_logits_rows,
       'mean_ball_advance': sum(
           row.get('mean_ball_advance', 0.0) for row in rows) / len(rows),
       'max_action_fraction': action_counts.max().item() / decisions,
-      'shot_fraction': action_counts[SHOT_ACTION].item() / decisions,
+      'shot_fraction': action_counts[
+          list(action_names).index('shot')].item() / decisions,
       **{name: value.item() for name, value in diagnostics.items()},
       **{
           'action_{}_fraction'.format(name):
@@ -152,7 +153,8 @@ def _evaluation_metrics(rows, action_counts, decisions, active_logits_rows,
 
 
 def evaluate_episodes(policy, vecenv, episodes, seed, device,
-                      recurrent_horizon, directions=8):
+                      recurrent_horizon, directions=8, factored_actions=False,
+                      power_kicks=False):
   """Play `episodes` held-out episodes on a pool whose matches run at their
   own pace, and summarize them (_evaluation_metrics).
 
@@ -166,7 +168,9 @@ def evaluate_episodes(policy, vecenv, episodes, seed, device,
   through a PolicyPlayer (memory window `recurrent_horizon` per match,
   sampling noise per match and step), and everything reported is taken from
   a fixed number of each match's first episodes.  Actions are counted as
-  the engine's (kick_hold.engine_action_names of `directions`).
+  the engine's (kick_hold.engine_action_names of `directions`), or with
+  `factored_actions` per direction choice and per button choice
+  (kick_hold.ActionLayout.counts).
   """
   if getattr(vecenv, 'envs_per_worker', 1) != 1:
     raise ValueError('async evaluation needs one match per worker, so that '
@@ -182,7 +186,9 @@ def evaluate_episodes(policy, vecenv, episodes, seed, device,
   taken = [[] for _ in range(matches)]
   episode_actions = [[] for _ in range(matches)]
   episode_logits = [[] for _ in range(matches)]
-  action_names = kick_hold.engine_action_names(directions)
+  factored = kick_hold.ActionLayout(directions, power_kicks, factored=True)
+  action_names = (factored.log_names if factored_actions else
+                  kick_hold.engine_action_names(directions))
   current_actions = np.zeros((matches, len(action_names)), dtype=np.int64)
   current_logits = [[] for _ in range(matches)]
   was_training = policy.training
@@ -214,11 +220,14 @@ def evaluate_episodes(policy, vecenv, episodes, seed, device,
         if len(taken[match]) >= quota:
           continue
         rows = active_rows[position]
-        # Power kicks count as their base kick.
-        current_actions[match] += np.bincount(
-            kick_hold.to_base(match_actions[position][rows].copy(),
-                              directions),
-            minlength=len(action_names))
+        played = match_actions[position][rows]
+        if factored_actions:
+          current_actions[match] += factored.counts(played)
+        else:
+          # Power kicks count as their base kick.
+          current_actions[match] += np.bincount(
+              kick_hold.to_base(played.copy(), directions),
+              minlength=len(action_names))
         current_logits[match].append(match_logits[position][rows])
       vecenv.send(actions.cpu().numpy())
   finally:
@@ -231,7 +240,8 @@ def evaluate_episodes(policy, vecenv, episodes, seed, device,
   active_logits_rows = [
       step for match in range(matches)
       for episode in episode_logits[match][:quota] for step in episode]
-  decisions = max(1, int(action_counts.sum()))
+  # A factored action is counted twice, once per part.
+  decisions = max(1, int(action_counts.sum()) // (2 if factored_actions else 1))
   return _evaluation_metrics(rows, action_counts, decisions,
                              active_logits_rows, recurrent_horizon,
                              action_names)
@@ -264,7 +274,7 @@ class GraphedActor:
     self.hidden = torch.zeros(rows, hidden, device=device)
     self.cell = torch.zeros(rows, hidden, device=device)
     self.done = torch.zeros(rows, device=device)
-    self.uniform = torch.full((rows, policy.actor.out_features), 0.5,
+    self.uniform = torch.full((rows, policy.action_count), 0.5,
                               device=device)
     # Graphs cannot be captured on the default stream.
     stream = stream or torch.cuda.Stream(device=device)
@@ -835,9 +845,10 @@ class FootballPuffeRL(pufferl.PuffeRL):
                graph_actor=False, graph_update=False, carry_memory=False):
     super().__init__(config, vecenv, policy, logger=logger)
     # What the policy chooses among (power kicks and 16 directions add to
-    # the 19 default actions), for the per-action logs.
-    directions, power_kicks = kick_hold.layout(vecenv.single_action_space.n)
-    self.action_names = kick_hold.action_names(power_kicks, directions)
+    # the 19 default actions; factored actions are direction and button
+    # pairs), for the per-action logs.
+    self.action_layout = kick_hold.layout(vecenv.single_action_space.n)
+    self.action_names = self.action_layout.log_names
     if not getattr(vecenv, 'is_async', False):
       raise ValueError('FootballPuffeRL collects asynchronously; build the '
                        'vecenv with async_batch_workers')
@@ -1025,15 +1036,17 @@ class FootballPuffeRL(pufferl.PuffeRL):
             post_values[sample_mask], returns[index][sample_mask])
       losses['explained_variance'] = losses['pre_update_explained_variance']
 
-      action_counts = torch.bincount(
-          self.actions[active].long().flatten(),
-          minlength=len(self.action_names)).float()
-      action_fractions = (
-          action_counts / action_counts.sum().clamp_min(1)).tolist()
+      # Fractions of the decisions (a factored policy's direction and
+      # button counts each add up to the decisions).
+      action_counts = self.action_layout.counts(
+          self.actions[active].long().cpu().numpy())
+      decisions = max(1, int(active.sum()))
+      action_fractions = (action_counts / decisions).tolist()
       for index, name in enumerate(self.action_names):
         losses['action_{}_fraction'.format(name)] = action_fractions[index]
       losses['max_action_fraction'] = max(action_fractions)
-      losses['shot_fraction'] = action_fractions[SHOT_ACTION]
+      losses['shot_fraction'] = action_fractions[
+          self.action_names.index('shot')]
       losses.update(self.evaluation_metrics)
 
     profile.end()
@@ -1140,7 +1153,9 @@ class Evaluator:
         policy, pool, self._args.evaluation_episodes,
         self._args.seed + 1000000 + int(round(1000 * difficulty)),
         self._args.device, recurrent_horizon=self._memory_window,
-        directions=self._args.directions)
+        directions=self._args.directions,
+        factored_actions=self._args.factored_actions,
+        power_kicks=self._args.power_kicks)
 
   def score_ranges(self, policy, ranges, defence, episodes):
     """_evaluation_metrics of at least `episodes` episodes drawn from
@@ -1154,7 +1169,9 @@ class Evaluator:
     return evaluate_episodes(
         policy, pool, episodes, self._args.seed + 2000000, self._args.device,
         recurrent_horizon=self._memory_window,
-        directions=self._args.directions)
+        directions=self._args.directions,
+        factored_actions=self._args.factored_actions,
+        power_kicks=self._args.power_kicks)
 
   def _pool(self, defence, lateral_scaling='absolute'):
     """The pool playing `defence` (placing the ball by `lateral_scaling`,
@@ -1178,7 +1195,8 @@ class Evaluator:
           lateral_scaling=lateral_scaling,
           # Part of how the policy's actions act, so evaluation keeps it.
           kick_hold_steps=args.kick_hold_steps,
-          power_kicks=args.power_kicks, directions=args.directions),
+          power_kicks=args.power_kicks, directions=args.directions,
+          factored_actions=args.factored_actions),
           adr.AutomaticDomainRandomization(shared=shared))
     return self._pools[key]
 
@@ -1266,14 +1284,47 @@ class BotCheck:
     return metrics
 
 
-def touch_reward_scale(step, total_steps, start, anneal_end):
-  """The touch reward at `step`: `start`, falling linearly to 0 at
-  `anneal_end` of `total_steps` and staying 0.
+def touch_reward_scale(step, total_steps, start, anneal_end, floor=0.0):
+  """The touch reward at `step`: `start`, falling linearly to `floor` at
+  `anneal_end` of `total_steps` and staying there.
 
   It teaches going to the ball, then hands over: the touch reward is not
-  potential-based, so the run's last stretch trains on goals alone.
+  potential-based, so with the default floor of 0 the run's last stretch
+  trains on goals alone.  A floor keeps paying for winning the ball, since
+  possession collapsed once the reward reached 0 (football-unstick-20261115).
   """
-  return float(start) * max(0.0, 1.0 - step / (anneal_end * total_steps))
+  return float(floor) + (float(start) - float(floor)) * max(
+      0.0, 1.0 - step / (anneal_end * total_steps))
+
+
+def load_resume_state(path):
+  """A --resume-state file: where an earlier run stood at one of its saved
+  checkpoints, to carry on from there.
+
+  JSON with 'checkpoint' (that epoch's model_<epoch>.pt), 'epoch',
+  'global_step' (agent steps at that epoch, as logged), 'opponents' (the
+  run's opponents directory, or null without a pool) and 'adr' (that
+  epoch's ADR log line, see AutomaticDomainRandomization.load_metrics).
+  """
+  with open(path) as f:
+    state = json.load(f)
+  missing = {'checkpoint', 'epoch', 'global_step', 'adr'} - set(state)
+  if missing:
+    raise ValueError('{} lacks {}'.format(path, sorted(missing)))
+  return state
+
+
+def resume_trainer(trainer, state):
+  """Put `trainer` where the earlier run stood at state['epoch']: its epoch
+  and agent-step counts (checkpoint names, evaluation and snapshot timing,
+  the touch reward's schedule) and its update count (the uniform-KL
+  anneal's t, one update per epoch).  The optimizer starts fresh: PufferLib
+  keeps its state only for the latest checkpoint."""
+  trainer.epoch = int(state['epoch'])
+  trainer.global_step = int(state['global_step'])
+  trainer.last_log_step = trainer.global_step
+  trainer.ppo.updates = int(state['epoch'])
+  trainer.ppo.optimizer_steps = int(state.get('optimizer_steps', 0))
 
 
 class FetchDrillStats:
@@ -1348,6 +1399,19 @@ class OpponentPool:
       save_policy_snapshot(policy, self._path(0))
       saved = 1
     self.count.value = saved
+
+  def copy_from(self, directory, epoch):
+    """Take the snapshots another run's pool in `directory` had saved
+    before `epoch`, to resume that run there (the one at `epoch` itself is
+    saved again by save_if_due from the resumed weights).  A pool that
+    already holds snapshots (a requeued resume) is left as it is.  Must run
+    before start."""
+    if os.path.exists(self._path(0)):
+      return
+    os.makedirs(self.directory, exist_ok=True)
+    for index in range(-(-int(epoch) // self._interval)):
+      shutil.copyfile(os.path.join(directory, opponent_file(index)),
+                      self._path(index))
 
   def save_if_due(self, epoch, policy):
     """Add `policy` as the newest snapshot every --opponent-snapshot-interval
@@ -1500,7 +1564,25 @@ def build_parser():
                            'with one between every two default ones, 8 more '
                            'actions (gfootball/env/football_action_set.py); '
                            '16 needs an engine built with them first on the '
-                           'path.  Evaluation pools use them too')
+                           'path.  32, 48 or 64 (with --factored-actions) '
+                           'put more between those, for finer kick aim, and '
+                           'need an engine built with direction angles '
+                           '(gfootball/env/kick_hold.py).  Evaluation pools '
+                           'use them too')
+  parser.add_argument('--factored-actions',
+                      action=argparse.BooleanOptionalAction, default=False,
+                      help='each action is a (direction, button) pair '
+                           'pressed in one step, so a kick is aimed in the '
+                           'step it is made (gfootball/env/kick_hold.py); '
+                           'the policy scores directions and buttons '
+                           'separately.  Evaluation pools use it too')
+  parser.add_argument('--direction-harmonics', type=int, default=0,
+                      help='with --factored-actions: score the directions as '
+                           'a Fourier series of this order over their angles, '
+                           'so neighbouring directions share weights '
+                           '(below directions / 2; above 16 directions the '
+                           'order-16 term joins, for aim between the 16); 0 '
+                           'scores each freely')
   parser.add_argument('--wide-practice-fraction', type=float, default=0.0,
                       help='share of training (non-probe) episodes whose '
                            'ball_lateral is drawn over +- 1.6 one-kick '
@@ -1546,7 +1628,19 @@ def build_parser():
                            '--touch-reward-anneal-end; 0 is off')
   parser.add_argument('--touch-reward-anneal-end', type=float, default=0.8,
                       help='share of --total-timesteps at which the touch '
-                           'reward reaches 0')
+                           'reward reaches --touch-reward-floor')
+  parser.add_argument('--touch-reward-floor', type=float, default=0.0,
+                      help='where the touch reward settles after the '
+                           'anneal (at most --touch-reward)')
+  parser.add_argument('--touch-reward-team', default='both',
+                      choices=('both', 'attack'),
+                      help="who the touch reward pays: learners on either "
+                           "team, or the attacking team's only")
+  parser.add_argument('--resume-state', default=None,
+                      help='carry on an earlier run from one of its '
+                           'checkpoints: a JSON file (load_resume_state) '
+                           'with the weights, counts, ADR ranges and '
+                           'opponent snapshots to start from')
   parser.add_argument('--fetch-reward', default=None, choices=FETCH_REWARDS,
                       help='play the fetch drill instead of ADR scenes: a '
                            'still ball, idle defenders, the first attacker '
@@ -1602,6 +1696,13 @@ def build_parser():
                       help='relative rule: smallest significant gain in '
                            "probe success over the edge's reference that "
                            'grows the edge')
+  parser.add_argument('--adr-start-full', default=(),
+                      type=lambda text: tuple(n for n in text.split(',') if n),
+                      help='comma-separated ADR settings that start at their '
+                           'full valid range instead of their start range '
+                           '(e.g. ball_lateral); they can only move inward, '
+                           'and under the relative rule only on a '
+                           'significant decline')
   parser.add_argument('--adr-patience', type=int, default=0,
                       help='relative rule: tallies in a row without a '
                            'significant gain before the edge shrinks; 0 '
@@ -1814,7 +1915,7 @@ def main():
                if args.adr_probe_defence == BOT_DEFENCE else None)
   # ADR ranges live in shared memory: env workers sample from them, the
   # trainer moves them from probe results.
-  adr_shared = adr.shared_ranges()
+  adr_shared = adr.shared_ranges(full=args.adr_start_full)
   # The pool of the learner's own snapshots that defends pool probes.
   opponent_pool = (OpponentPool(args)
                    if args.adr_probe_defence == POOL_DEFENCE else None)
@@ -1833,12 +1934,24 @@ def main():
                        '--adr-probe-refresh-interval 0)')
     # Written by start_adr_probe_defence once the policy exists.
     adr_probe_defence = os.path.join(args.data_dir, 'adr_probe_defence.pt')
+  resume = (load_resume_state(args.resume_state) if args.resume_state
+            else None)
+  if (resume is not None and opponent_pool is not None and
+      not resume.get('opponents')):
+    raise ValueError('resuming with a snapshot pool needs the earlier '
+                     "run's opponents directory in --resume-state")
   touch_scale = None
   if args.touch_reward:
     if not 0 < args.touch_reward_anneal_end <= 1:
       raise ValueError('--touch-reward-anneal-end must lie in (0, 1]')
+    if not 0 <= args.touch_reward_floor <= args.touch_reward:
+      raise ValueError('--touch-reward-floor must lie in [0, --touch-reward]')
     touch_scale = shared_touch_scale()
-    touch_scale.value = args.touch_reward
+    # Where the schedule stands, before the first episode pays a touch.
+    touch_scale.value = touch_reward_scale(
+        resume['global_step'] if resume else 0, args.total_timesteps,
+        args.touch_reward, args.touch_reward_anneal_end,
+        args.touch_reward_floor)
   num_envs = args.num_workers * args.envs_per_worker
   env = make_vector_env(
       num_envs=num_envs, num_workers=args.num_workers, batch_size=num_envs,
@@ -1859,11 +1972,13 @@ def main():
       adr_opponent_recency=args.opponent_recency,
       fetch_reward=args.fetch_reward,
       touch_scale=touch_scale,
+      touch_attack_only=args.touch_reward_team == 'attack',
       bot_difficulty=bot_shared,
       lateral_scaling=args.lateral_scaling,
       kick_hold_steps=args.kick_hold_steps,
       power_kicks=args.power_kicks,
       directions=args.directions,
+      factored_actions=args.factored_actions,
       wide_practice_fraction=args.wide_practice_fraction,
       frozen_defence_horizon=defence_memory_window(args))
   # The launcher exports OMP_NUM_THREADS=1 so the env workers do not each
@@ -1898,11 +2013,14 @@ def main():
       'adr_significance': args.adr_significance,
       'adr_min_improvement': args.adr_min_improvement,
       'adr_patience': args.adr_patience,
+      'adr_start_full': list(args.adr_start_full),
       'adr_probe_defence': args.adr_probe_defence,
       'lateral_scaling': args.lateral_scaling,
       'kick_hold_steps': args.kick_hold_steps,
       'power_kicks': args.power_kicks,
       'directions': args.directions,
+      'factored_actions': args.factored_actions,
+      'direction_harmonics': args.direction_harmonics,
       'wide_practice_fraction': args.wide_practice_fraction,
       'adr_probe_refresh_interval': args.adr_probe_refresh_interval,
       'adr_probe_refresh_margin': args.adr_probe_refresh_margin,
@@ -1911,6 +2029,9 @@ def main():
       'fetch_reward': args.fetch_reward,
       'touch_reward': args.touch_reward,
       'touch_reward_anneal_end': args.touch_reward_anneal_end,
+      'touch_reward_floor': args.touch_reward_floor,
+      'touch_reward_team': args.touch_reward_team,
+      'resume_state': args.resume_state,
       'bot_check_interval': args.bot_check_interval,
       'bot_check_episodes': args.bot_check_episodes,
       'bot_saturation_bite': args.bot_saturation_bite,
@@ -1922,11 +2043,25 @@ def main():
   }, sort_keys=True), flush=True)
 
   policy = FootballPolicy(env, hidden_size=args.hidden_size,
-                          network=args.network).to(args.device)
+                          network=args.network,
+                          direction_harmonics=args.direction_harmonics).to(
+                              args.device)
   # Before the trainer: building it resets the env workers.
+  if resume is not None:
+    policy.load_state_dict(torch.load(resume['checkpoint'],
+                                      map_location=args.device))
   start_adr_probe_defence(args, policy, adr_probe_defence)
   if opponent_pool is not None:
+    if resume is not None:
+      opponent_pool.copy_from(resume['opponents'], resume['epoch'])
     opponent_pool.start(policy)
+  if resume is not None:
+    # Into the shared ranges before the trainer resets the env workers, so
+    # no episode samples the start ranges (the opponent edge needs the
+    # pool's count, set by start).
+    adr.AutomaticDomainRandomization(
+        shared=adr_shared, opponents=opponent_pool and opponent_pool.count
+    ).load_metrics(resume['adr'])
   logger = None
   if args.wandb:
     logger = pufferl.WandbLogger({
@@ -1950,6 +2085,8 @@ def main():
       min_improvement=args.adr_min_improvement, patience=args.adr_patience,
       opponents=opponent_pool and opponent_pool.count,
       recency=args.opponent_recency)
+  if resume is not None:
+    resume_trainer(trainer, resume)
   filler = None
   if args.gpu_filler and args.device == 'cuda':
     from gfootball.examples.gpu_filler import GpuFiller
@@ -1973,7 +2110,7 @@ def main():
       if touch_scale is not None:
         touch_scale.value = touch_reward_scale(
             trainer.global_step, config['total_timesteps'], args.touch_reward,
-            args.touch_reward_anneal_end)
+            args.touch_reward_anneal_end, args.touch_reward_floor)
       if trainer.epoch % args.evaluation_interval == 0:
         started = time.time()
         metrics = trainer.adr.metrics()
@@ -1985,10 +2122,12 @@ def main():
           if bot_check.due(trainer.epoch):
             metrics.update(bot_check.run(trainer.uncompiled_policy,
                                          trainer.adr))
-          # Against the bot the probes play now (after any raise).
           metrics['bot/difficulty'] = bot_check.ladder.difficulty
-          metrics.update(evaluator.versus(trainer.uncompiled_policy,
-                                          BOT_DEFENCE, 'vs_bot'))
+        # Against the bot the probes play now (after any raise), or without
+        # bot probes the bot at its starting difficulty, so every run keeps
+        # a progress curve against a defence that is not its own.
+        metrics.update(evaluator.versus(trainer.uncompiled_policy,
+                                        BOT_DEFENCE, 'vs_bot'))
         if (snapshot_probe and trainer.epoch > 0 and
             args.adr_probe_refresh_interval > 0 and
             trainer.epoch % args.adr_probe_refresh_interval == 0):

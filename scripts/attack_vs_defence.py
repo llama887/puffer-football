@@ -54,6 +54,7 @@ from gfootball.env import defence
 from gfootball.env import kick_hold
 from gfootball.env import entity_observation
 from gfootball.env import wrappers
+from gfootball.env.puffer_env import press_engine_directions
 from gfootball.env.puffer_policy import snapshot_action_layout
 from gfootball.examples.train_puffer import ACTION_NAMES
 
@@ -129,7 +130,7 @@ def main():
   bot = bot_difficulty(args.defence)
   # A 16-direction attack needs the engine's 16-direction action set
   # (ENGINE_DIR in sbatch/attack_vs_defence.sbatch).
-  directions, _ = snapshot_action_layout(args.checkpoint)
+  directions = snapshot_action_layout(args.checkpoint).directions
   options = {
       'action_set': 'default' if directions == 8 else 'directions16',
       'game_engine_random_seed': args.seed,
@@ -192,18 +193,24 @@ def main():
         views = list(raw) * 2 if bot is not None else raw
         rows = entity_observation.build(views, sticky)
         frames = wrappers.Simple115StateWrapper.convert_observation(views, True)
+        # Each agent's direction to press first (a factored policy's) and
+        # the action sent after it, as in the training env's step.
+        pressed = np.zeros(22, np.int64)
         actions = np.zeros(22, np.int64)
-        actions[attack] = attacking_side.act(rows[attack], frames[attack])
-        held_attack = actions[attack]
-        hold.apply(held_attack)
+        pressed[attack], held_attack = attacking_side.layout.split(
+            attacking_side.act(rows[attack], frames[attack]))
+        # A held kick keeps the held direction too.
+        pressed[attack][hold.apply(held_attack)] = 0
         actions[attack] = held_attack
         if defending_side is not None:
-          actions[defend] = kick_hold.to_base(
-              defending_side.act(rows[defend], frames[defend]), directions)
+          pressed[defend], defend_actions = defending_side.layout.split(
+              defending_side.act(rows[defend], frames[defend]))
+          actions[defend] = kick_hold.to_base(defend_actions, directions)
         # A loose-ball ADR scene opens with held directions pressed, as in
         # training.
         if steps == 0 and held.any():
           actions[held > 0] = held[held > 0]
+          pressed[held > 0] = 0
         first = raw[0]
         ball = np.asarray(first['ball'][:2]) * flip
         defenders = (np.asarray(first['right_team' if attacking_left
@@ -216,7 +223,9 @@ def main():
             goal_side.append(int((defenders[:, 0] > ball[0]).sum()))
             pressure.append(float(np.min(np.linalg.norm(
                 defenders - ball, axis=1))))
+        entity_observation.press_buttons(sticky, pressed)
         entity_observation.press_buttons(sticky, actions)
+        press_engine_directions(env, pressed[:len(raw)])
         raw, step_reward, done, _ = env.step(
             actions[:len(raw)].astype(np.int32))
         reward += float(np.asarray(step_reward).reshape(-1)[

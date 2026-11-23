@@ -112,7 +112,7 @@ def test_sixteen_directions_sit_between_the_engine_and_the_power_kicks():
   for directions, power_kicks in ((8, False), (8, True), (16, False),
                                   (16, True)):
     assert kick_hold.layout(len(kick_hold.action_names(
-        power_kicks, directions))) == (directions, power_kicks)
+        power_kicks, directions))) == (directions, power_kicks, False)
   for bad in (lambda: kick_hold.engine_action_names(12),
               lambda: kick_hold.layout(20)):
     try:
@@ -120,6 +120,113 @@ def test_sixteen_directions_sit_between_the_engine_and_the_power_kicks():
     except ValueError:
       continue
     raise AssertionError('must be refused')
+
+
+def test_factored_actions_pair_every_direction_with_every_button():
+  """A factored action is a (direction, button) pair, index
+  direction * buttons + button.  The direction part becomes the engine
+  action pressed first (keep: idle), the button part the action sent after
+  it (none: idle, power kicks as power actions for KickHold).  Directions
+  run once round the circle in angle order."""
+  for directions, power_kicks in ((8, False), (8, True), (16, False),
+                                  (16, True)):
+    layout = kick_hold.ActionLayout(directions, power_kicks, factored=True)
+    direction_names = kick_hold.direction_choice_names(directions)
+    button_names = kick_hold.button_choice_names(power_kicks)
+    assert direction_names[:2] == ('keep', 'release_direction')
+    assert len(direction_names) == 2 + directions
+    assert button_names[0] == 'none'
+    assert len(button_names) == 10 + 4 * power_kicks
+    assert layout.size == len(direction_names) * len(button_names)
+    assert kick_hold.layout(layout.size) == layout
+    angles = kick_hold.direction_angles(directions)
+    assert len(angles) == directions and angles[0] == 0
+    assert np.all(np.diff(angles) > 0) and angles[-1] < 2 * np.pi
+    engine = kick_hold.engine_action_names(directions)
+    policy = kick_hold.action_names(power_kicks, directions)
+    actions = np.arange(layout.size)
+    first, second = layout.split(actions)
+    for action in actions:
+      direction, button = divmod(int(action), len(button_names))
+      expected_first = {'keep': 'idle'}.get(
+          direction_names[direction], direction_names[direction])
+      expected_second = {'none': 'idle'}.get(
+          button_names[button], button_names[button])
+      assert engine[first[action]] == expected_first
+      assert policy[second[action]] == expected_second
+  for directions, power_kicks in ((8, False), (16, True)):
+    flat = kick_hold.ActionLayout(directions, power_kicks)
+    assert not flat.factored
+    assert kick_hold.layout(flat.size) == flat
+    actions = np.arange(flat.size)
+    first, second = flat.split(actions)
+    assert not first.any() and second.tolist() == actions.tolist()
+
+
+def test_directions_between_the_sixteen_are_pressed_by_angle():
+  """Above 16 directions (factored only) every direction keeps its engine
+  action where it has one (the 16 named ones), and the rest become angle
+  codes that hold their own angle; the engine's flat actions stay the 27,
+  and no two layouts share a size."""
+  sizes = set()
+  for directions in kick_hold.DIRECTIONS:
+    for power_kicks in (False, True):
+      for factored in (False, True):
+        if directions > kick_hold.NAMED_DIRECTIONS and not factored:
+          continue
+        layout = kick_hold.ActionLayout(directions, power_kicks, factored)
+        assert kick_hold.layout(layout.size) == layout
+        sizes.add(layout.size)
+  assert len(sizes) == 2 * 2 * 2 + 3 * 2
+  for directions in (32, 48, 64):
+    assert kick_hold.ANGLE_GRID % directions == 0
+    assert kick_hold.engine_action_names(directions) == (
+        kick_hold.engine_action_names(16))
+    layout = kick_hold.ActionLayout(directions, False, factored=True)
+    names = kick_hold.direction_choice_names(directions)
+    buttons = kick_hold.button_choice_names(False)
+    engine = kick_hold.engine_action_names(directions)
+    first, second = layout.split(
+        np.arange(len(names)) * len(buttons) + buttons.index('shot'))
+    assert all(kick_hold.ACTION_NAMES[a] == 'shot' for a in second)
+    assert engine[first[0]] == 'idle'
+    assert engine[first[1]] == 'release_direction'
+    for name, code, angle in zip(names[2:], first[2:],
+                                 kick_hold.direction_angles(directions)):
+      if code < kick_hold.ANGLE_CODES:
+        assert engine[code] == name
+      else:
+        assert name.startswith('angle_')
+        assert abs(kick_hold.angle_code_turns(code) * 2 * np.pi - angle) < 1e-9
+    assert sum(code >= kick_hold.ANGLE_CODES for code in first) == (
+        directions - 16)
+  names = kick_hold.direction_choice_names(48)
+  assert names[2:6] == ('right', 'angle_7.5', 'angle_15', 'right_top_right')
+  assert kick_hold.angle_code(1.0) == kick_hold.angle_code(0.0)
+
+
+def test_action_counts_report_each_part_of_a_factored_action():
+  """Logged action counts: a flat policy's per action, a factored policy's
+  per direction choice and per button choice, under names that do not
+  collide (so action_shot_fraction means the same in both)."""
+  flat = kick_hold.ActionLayout(8, False)
+  assert flat.log_names == kick_hold.ACTION_NAMES
+  assert flat.counts(np.array([A['shot'], A['shot'], A['top']])).tolist(
+      ) == [2 if name == 'shot' else 1 if name == 'top' else 0
+            for name in kick_hold.ACTION_NAMES]
+  layout = kick_hold.ActionLayout(16, False, factored=True)
+  names = layout.log_names
+  assert len(set(names)) == len(names)
+  directions = kick_hold.direction_choice_names(16)
+  buttons = kick_hold.button_choice_names(False)
+  assert names == directions + buttons
+  pairs = [('top_right', 'shot'), ('keep', 'shot'), ('top_right', 'none')]
+  actions = np.array([directions.index(d) * len(buttons) + buttons.index(b)
+                      for d, b in pairs])
+  counts = dict(zip(names, layout.counts(actions).tolist()))
+  assert counts['top_right'] == 2 and counts['keep'] == 1
+  assert counts['shot'] == 2 and counts['none'] == 1
+  assert sum(counts.values()) == 2 * len(pairs)
 
 
 if __name__ == '__main__':

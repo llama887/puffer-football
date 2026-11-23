@@ -386,6 +386,21 @@ ahead of the repo's on `PYTHONPATH` (the env refuses `directions=16`
 otherwise).  The entity observation keeps its size: an in-between direction
 shows as 0.5 on each of the two default directions it lies between.
 
+`DIRECTIONS=32`, `48` or `64` (with `FACTORED_ACTIONS=1`) put more
+directions between those 16 (11.25°, 7.5° or 5.625° apart), so kicks can be
+aimed between them. With 16, a shot from 15–20 m can only go at the
+centre of the goal (where the keeper stands) or outside a post. The extra
+directions have no engine action of their own: the engine needs
+`game_direction_angle` (`game_env.cpp`: action 1000 + k holds the direction
+k/5760 of a turn), and the env presses them by angle
+(`kick_hold.angle_code`, `puffer_env.press_engine_directions`). With the
+magnet off a shot flies along the held direction exactly
+(`AI_GetShotDirection` with no auto-direction), so the angle is the aim.
+They show on the sticky buttons as their share of the two default
+directions they lie between. With `DIRECTION_HARMONICS` the head adds the
+order-16 term to the Fourier series. That term picks a direction within
+each 22.5° sector, while the low orders keep the direction choice smooth.
+
 `LATERAL_SCALING=reach` couples the lateral position to the distance.  With
 the magnet off a kick goes along the pressed direction (straight or a ~37°
 diagonal), so one kick scores from |y| up to about `0.044 + 0.49 * distance`
@@ -480,6 +495,13 @@ The launcher's PPO defaults predate the 2026-10-18 Optuna study.  Every run
 since 2026-10-21 used the study's best trial (17); its settings and each later
 experiment's changes are in `sbatch/configs/` (see its README).
 
+`ADR_START_FULL=ball_lateral` starts the named settings at their full valid
+range (ball_lateral ±0.36) instead of their start range, so the policy meets
+balls across the whole width from the first episode.  Such an edge can only
+move inward, no further than its start range; under the relative rule that
+takes a significant decline from its first tally.  Test difficulties keep
+the usual start ranges, so scores compare with other runs.
+
 `TOUCH_REWARD` (off by default) pays an agent for gaining the ball from a
 loose ball or the other team, at most once per agent per episode, annealed
 linearly to 0 at `TOUCH_REWARD_ANNEAL_END` (0.8) of the run.  It is not
@@ -487,7 +509,22 @@ potential-based, so the last stretch trains on goals alone.  In the fetch
 drill (`FETCH_REWARD`, 2026-10-30) a touch reward taught players to go to a
 still ball where no reward and team potential did not; per-agent potential
 rose and collapsed repeatedly.  The ADR line adds `touch/scale` and
-`touch/per_episode`.
+`touch/per_episode`.  `TOUCH_REWARD_FLOOR` (0) is where the anneal settles
+instead of 0, and `TOUCH_REWARD_TEAM=attack` pays the attacking team only
+(default `both`).  In the 48-direction pool run (2026-11-11) possession fell
+by two-thirds once the reward reached 0, and 44% of self-play test episodes
+of the 4B checkpoint ended in a foul: the reward also pays defenders for
+winning the ball, and a foul ends an episode at no cost.
+
+`RESUME_STATE` carries on an earlier run from one of its saved checkpoints:
+a JSON file with the checkpoint, its epoch and agent steps, the earlier
+run's `opponents` directory and that epoch's `ADR` log line (see
+`load_resume_state` in `train_puffer.py`).  The run restores the weights,
+every ADR range, the pool snapshots saved before that epoch, and the epoch,
+step and update counts that the touch and uniform-KL schedules read.  The
+optimizer starts fresh, because PufferLib keeps its state only for the
+latest checkpoint.  A literal `{task}` in the path becomes the array task
+index.
 
 `ADR_PROBE_DEFENCE=pool` makes the probe opponent an ADR setting instead.
 The learner's starting weights are snapshot 0 of a pool in
