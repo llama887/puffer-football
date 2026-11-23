@@ -1613,6 +1613,12 @@ def build_parser():
   # random-defender score at each test difficulty and, with a snapshot probe
   # defence, the refresh check.
   parser.add_argument('--evaluation-interval', type=int, default=100)
+  parser.add_argument(
+      '--evaluation-play-interval', type=int, default=0,
+      help='epochs between the evaluation matches (vs random defenders and '
+           'vs the bot), a multiple of --evaluation-interval; the ADR line '
+           'is still logged every --evaluation-interval.  0: every '
+           'evaluation epoch.  Training pauses while they play.')
   parser.add_argument('--evaluation-workers', type=int, default=30,
                       help='worker processes per evaluation pool (at least '
                            '2; one pool per defence stays alive)')
@@ -2235,6 +2241,10 @@ def main():
     # PufferLib's Multiprocessing close can hang at interpreter exit once the
     # workers are gone; a benchmark has nothing to save.
     os._exit(0)
+  play_interval = args.evaluation_play_interval or args.evaluation_interval
+  if play_interval % args.evaluation_interval:
+    raise ValueError('--evaluation-play-interval must be a multiple of '
+                     '--evaluation-interval')
   try:
     while trainer.global_step < config['total_timesteps']:
       if opponent_pool is not None:
@@ -2250,7 +2260,9 @@ def main():
           metrics['touch/scale'] = touch_scale.value
           metrics['touch/per_episode'] = trainer.take_touches_per_episode()
         metrics.update(trainer.outcome_stats.summary())
-        metrics.update(evaluator.baseline(trainer.uncompiled_policy))
+        play = trainer.epoch % play_interval == 0
+        if play:
+          metrics.update(evaluator.baseline(trainer.uncompiled_policy))
         if bot_check is not None:
           if bot_check.due(trainer.epoch):
             metrics.update(bot_check.run(trainer.uncompiled_policy,
@@ -2259,8 +2271,9 @@ def main():
         # Against the bot the probes play now (after any raise), or without
         # bot probes the bot at its starting difficulty, so every run keeps
         # a progress curve against a defence that is not its own.
-        metrics.update(evaluator.versus(trainer.uncompiled_policy,
-                                        BOT_DEFENCE, 'vs_bot'))
+        if play:
+          metrics.update(evaluator.versus(trainer.uncompiled_policy,
+                                          BOT_DEFENCE, 'vs_bot'))
         if (snapshot_probe and trainer.epoch > 0 and
             args.adr_probe_refresh_interval > 0 and
             trainer.epoch % args.adr_probe_refresh_interval == 0):
