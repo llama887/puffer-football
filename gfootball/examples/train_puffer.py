@@ -1297,6 +1297,15 @@ def touch_reward_scale(step, total_steps, start, anneal_end, floor=0.0):
       0.0, 1.0 - step / (anneal_end * total_steps))
 
 
+def resume_pool_size(epoch, interval):
+  """How many snapshots a pool resumed at `epoch` starts with: those its
+  earlier run saved before that epoch, one every `interval` epochs from
+  epoch 0 (the one at `epoch` itself is saved again from the resumed
+  weights).  OpponentPool.copy_from copies them; scripts/preflight.py
+  checks they exist."""
+  return -(-int(epoch) // int(interval))
+
+
 def load_resume_state(path):
   """A --resume-state file: where an earlier run stood at one of its saved
   checkpoints, to carry on from there.
@@ -1409,7 +1418,7 @@ class OpponentPool:
     if os.path.exists(self._path(0)):
       return
     os.makedirs(self.directory, exist_ok=True)
-    for index in range(-(-int(epoch) // self._interval)):
+    for index in range(resume_pool_size(epoch, self._interval)):
       shutil.copyfile(os.path.join(directory, opponent_file(index)),
                       self._path(index))
 

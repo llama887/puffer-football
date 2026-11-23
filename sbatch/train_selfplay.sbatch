@@ -21,7 +21,27 @@ set -euo pipefail
 # Paths follow whoever submits: the repo is the submit directory and runs go
 # under /scratch/$USER/experiments.  Each one can be overridden.
 REPO=${REPO:-${SLURM_SUBMIT_DIR:-$PWD}}
-ENV_PREFIX=${ENV_PREFIX:-$REPO/.venv}
+# The interpreter: ENV_PREFIX when given, else the repo's own .venv, else the
+# canonical checkout's.  A copied snapshot or a worktree has no .venv of its
+# own: the 15 Nov resume jobs were submitted from one, defaulted to its
+# missing .venv and all six died 3 s in.  A given ENV_PREFIX that has no
+# bin/python is an error, never a reason to fall back.
+CANONICAL_ENV_PREFIX=/scratch/$USER/repos/football/.venv
+if [[ -z ${ENV_PREFIX:-} ]]; then
+  for candidate in "$REPO/.venv" "$CANONICAL_ENV_PREFIX"; do
+    if [[ -x $candidate/bin/python ]]; then
+      ENV_PREFIX=$candidate
+      break
+    fi
+  done
+fi
+if [[ -z ${ENV_PREFIX:-} || ! -x $ENV_PREFIX/bin/python ]]; then
+  echo "No interpreter: ENV_PREFIX=${ENV_PREFIX:-(unset)}; neither" \
+    "$REPO/.venv nor $CANONICAL_ENV_PREFIX has bin/python." \
+    "Run: bash scripts/setup_uv_hpc.sh" >&2
+  exit 1
+fi
+echo "ENV_PREFIX=$ENV_PREFIX"
 TOOLCHAIN_PREFIX=${TOOLCHAIN_PREFIX:-/scratch/$USER/.conda/envs/football-fast}
 EXPERIMENTS_DIR=${EXPERIMENTS_DIR:-/scratch/$USER/experiments}
 if [[ -z ${PUFFER_SOCCER:-} ]]; then
@@ -271,17 +291,78 @@ if [[ ${CARRY_LSTM_MEMORY:-0} == 1 ]]; then
   MEMORY_ARGS=(--carry-lstm-memory)
 fi
 
-mkdir -p "$RUN_ROOT/checkpoints" "$REPO/sbatch/logs"
+TRAIN_ARGS=(
+  "${ANNEAL_LR_ARGS[@]}"
+  --device cuda
+  --num-workers "$NUM_WORKERS"
+  --envs-per-worker "$ENVS_PER_WORKER"
+  "${OVERLAP_ARGS[@]}"
+  "${GRAPH_ARGS[@]}"
+  "${GPU_FILLER_ARGS[@]}"
+  "${COMPILE_ARGS[@]}"
+  --log-interval-seconds "$LOG_INTERVAL_SECONDS"
+  --frame-stack "$FRAME_STACK"
+  --hidden-size "$HIDDEN_SIZE"
+  --observation "$OBSERVATION"
+  --network "$NETWORK"
+  --learning-rate "$LEARNING_RATE"
+  --ent-coef "$ENT_COEF"
+  --past-kl-coef "$PAST_KL_COEF"
+  --uniform-kl-base-coef "$UNIFORM_KL_BASE_COEF"
+  --uniform-kl-power "$UNIFORM_KL_POWER"
+  --vf-coef "$VF_COEF"
+  --clip-coef "$CLIP_COEF"
+  --gamma "$GAMMA"
+  --ball-potential "$BALL_POTENTIAL"
+  --player-potential "$PLAYER_POTENTIAL"
+  --player-potential-fade-speed "$PLAYER_POTENTIAL_FADE_SPEED"
+  "${ADR_ARGS[@]}"
+  "${FETCH_ARGS[@]}"
+  "${TOUCH_ARGS[@]}"
+  "${RESUME_ARGS[@]}"
+  --evaluation-interval "$EVALUATION_INTERVAL"
+  --evaluation-difficulties "$EVALUATION_DIFFICULTIES"
+  --evaluation-episodes "$EVALUATION_EPISODES"
+  --evaluation-workers "$EVALUATION_WORKERS"
+  --gae-lambda "$GAE_LAMBDA"
+  --update-epochs "$UPDATE_EPOCHS"
+  --bptt-horizon "$BPTT_HORIZON"
+  "${MEMORY_ARGS[@]}"
+  --seed "$SEED"
+  "${FROZEN_DEFENCE_ARGS[@]}"
+  --total-timesteps "$TOTAL_TIMESTEPS"
+  --wandb
+  --wandb-project google-football-fast-rl
+  --wandb-group "$WANDB_GROUP"
+  ${WANDB_TAG:+--wandb-tag "$WANDB_TAG"}
+  --data-dir "$RUN_ROOT/checkpoints"
+)
 
 module purge
-if [ ! -x "$ENV_PREFIX/bin/python" ]; then
-  echo "Missing $ENV_PREFIX. Run: bash scripts/setup_uv_hpc.sh" >&2
-  exit 1
-fi
 export PATH="$ENV_PREFIX/bin:$PATH"
 export LD_LIBRARY_PATH="$TOOLCHAIN_PREFIX/lib:$ENV_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTHONPATH="${ENGINE_DIR:+$ENGINE_DIR:}$REPO:$REPO/third_party"
 export GFOOTBALL_DATA_DIR="$REPO/third_party/gfootball_engine/data"
+export GFOOTBALL_FONT="$REPO/third_party/fonts/AlegreyaSansSC-ExtraBold.ttf"
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export NUMEXPR_NUM_THREADS=1
+export PYTHONUNBUFFERED=1
+# Fail in seconds rather than after the queue: scripts/preflight.py checks
+# the interpreter, the engine ENGINE_DIR names (a 48-direction angle press
+# when DIRECTIONS > 16) and RESUME_STATE's checkpoint and opponent pool, with
+# the trainer's own arguments.  PREFLIGHT=0 skips it; PREFLIGHT_ONLY=1 stops
+# after it (check a launch's settings in a CPU job, e.g.
+# `PREFLIGHT_ONLY=1 SLURM_CPUS_PER_TASK=8 bash sbatch/train_selfplay.sbatch`).
+if [[ ${PREFLIGHT:-1} != 0 ]]; then
+  "$ENV_PREFIX/bin/python" -u "$REPO/scripts/preflight.py" "${TRAIN_ARGS[@]}"
+fi
+if [[ ${PREFLIGHT_ONLY:-0} == 1 ]]; then
+  exit 0
+fi
+
+mkdir -p "$RUN_ROOT/checkpoints" "$REPO/sbatch/logs"
 # Every engine reset re-reads animations, meshes and bitmaps from the data
 # dir.  From /scratch that is ~280 ms per reset with multi-second stragglers
 # when 30 workers reset at once; from node-local memory it is ~28 ms.
@@ -291,12 +372,6 @@ if [[ ${LOCAL_GAME_DATA:-1} == 1 ]]; then
   cp -r "$GFOOTBALL_DATA_DIR/." "$LOCAL_DATA/"
   export GFOOTBALL_DATA_DIR="$LOCAL_DATA"
 fi
-export GFOOTBALL_FONT="$REPO/third_party/fonts/AlegreyaSansSC-ExtraBold.ttf"
-export OMP_NUM_THREADS=1
-export MKL_NUM_THREADS=1
-export OPENBLAS_NUM_THREADS=1
-export NUMEXPR_NUM_THREADS=1
-export PYTHONUNBUFFERED=1
 
 if [ -f "$PUFFER_SOCCER/.env" ]; then
   set -a
@@ -320,48 +395,4 @@ trap cleanup EXIT
 nvidia-smi
 
 cd "$RUN_ROOT"
-"$ENV_PREFIX/bin/python" -u -m gfootball.examples.train_puffer \
-  "${ANNEAL_LR_ARGS[@]}" \
-  --device cuda \
-  --num-workers "$NUM_WORKERS" \
-  --envs-per-worker "$ENVS_PER_WORKER" \
-  "${OVERLAP_ARGS[@]}" \
-  "${GRAPH_ARGS[@]}" \
-  "${GPU_FILLER_ARGS[@]}" \
-  "${COMPILE_ARGS[@]}" \
-  --log-interval-seconds "$LOG_INTERVAL_SECONDS" \
-  --frame-stack "$FRAME_STACK" \
-  --hidden-size "$HIDDEN_SIZE" \
-  --observation "$OBSERVATION" \
-  --network "$NETWORK" \
-  --learning-rate "$LEARNING_RATE" \
-  --ent-coef "$ENT_COEF" \
-  --past-kl-coef "$PAST_KL_COEF" \
-  --uniform-kl-base-coef "$UNIFORM_KL_BASE_COEF" \
-  --uniform-kl-power "$UNIFORM_KL_POWER" \
-  --vf-coef "$VF_COEF" \
-  --clip-coef "$CLIP_COEF" \
-  --gamma "$GAMMA" \
-  --ball-potential "$BALL_POTENTIAL" \
-  --player-potential "$PLAYER_POTENTIAL" \
-  --player-potential-fade-speed "$PLAYER_POTENTIAL_FADE_SPEED" \
-  "${ADR_ARGS[@]}" \
-  "${FETCH_ARGS[@]}" \
-  "${TOUCH_ARGS[@]}" \
-  "${RESUME_ARGS[@]}" \
-  --evaluation-interval "$EVALUATION_INTERVAL" \
-  --evaluation-difficulties "$EVALUATION_DIFFICULTIES" \
-  --evaluation-episodes "$EVALUATION_EPISODES" \
-  --evaluation-workers "$EVALUATION_WORKERS" \
-  --gae-lambda "$GAE_LAMBDA" \
-  --update-epochs "$UPDATE_EPOCHS" \
-  --bptt-horizon "$BPTT_HORIZON" \
-  "${MEMORY_ARGS[@]}" \
-  --seed "$SEED" \
-  "${FROZEN_DEFENCE_ARGS[@]}" \
-  --total-timesteps "$TOTAL_TIMESTEPS" \
-  --wandb \
-  --wandb-project google-football-fast-rl \
-  --wandb-group "$WANDB_GROUP" \
-  ${WANDB_TAG:+--wandb-tag "$WANDB_TAG"} \
-  --data-dir "$RUN_ROOT/checkpoints"
+"$ENV_PREFIX/bin/python" -u -m gfootball.examples.train_puffer "${TRAIN_ARGS[@]}"
