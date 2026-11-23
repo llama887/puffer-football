@@ -1833,6 +1833,68 @@ class PufferEnvTest(absltest.TestCase):
       env.close()
       twin.close()
 
+  def test_episode_infos_report_first_owner_recoveries_and_the_ending(self):
+    """Instrumentation (gfootball/env/episode_outcome.py) on real episodes
+    with random play: every info names exactly one ending and the last game
+    mode, loose-ball starts name one first owner, and the recovery counts
+    are consistent with each other and with the touch payments.  Prints,
+    per ending, how far each team's nearest player stood from the ball on
+    the last frame: on a set piece the awarded team's taker is at it."""
+    from gfootball.env import episode_outcome
+    shared = adr.shared_ranges()
+    ranges = adr.AutomaticDomainRandomization(shared=shared)
+    ranges.set_range('fetch_distance', 0.2, 0.4)
+    ranges.set_range('ball_distance', 0.1, 0.6)
+    ranges.set_range('formation', 0.0, 1.0)
+    touch_scale = puffer_env.shared_touch_scale()
+    touch_scale.value = 0.5
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=21, observation='entities', adr_shared=shared,
+        frozen_defence_path='random', touch_scale=touch_scale)
+    endings = []
+    original = env._outcome.ending
+
+    def ending(view, attack_reward):
+      name = original(view, attack_reward)
+      ball = np.asarray(view['ball'], dtype=np.float64)[:2]
+      gaps = [round(float(np.min(np.hypot(
+          *(np.asarray(view[team], dtype=np.float64) - ball).T))), 3)
+              for team in ('left_team', 'right_team')]
+      endings.append((name, int(view['game_mode']), gaps))
+      return name
+
+    env._outcome.ending = ending
+    rng = np.random.default_rng(0)
+    seen = []
+    try:
+      env.reset()
+      for _ in range(6000):
+        _, _, _, _, infos = env.step(
+            rng.integers(0, env.single_action_space.n, 22))
+        seen.extend(infos)
+        if len(seen) >= 30:
+          break
+    finally:
+      env.close()
+    for name, mode, gaps in endings:
+      print('OUTCOME_DIAG ending={} mode={} nearest left/right={}'.format(
+          name, episode_outcome.GAME_MODES[mode], gaps))
+    self.assertGreaterEqual(len(seen), 5)
+    for info in seen:
+      self.assertEqual(sum(info['end_' + name]
+                           for name in episode_outcome.ENDINGS), 1.0)
+      self.assertIn(info['end_game_mode'], range(7))
+      recoveries = info['attack_recoveries']
+      for part in ('paid', 'retained'):
+        self.assertLessEqual(info['attack_recoveries_' + part], recoveries)
+      self.assertLessEqual(info['attack_dead_recoveries'], recoveries)
+      self.assertLessEqual(info['attack_recoveries_paid'], info['touches'])
+      if info['loose_ball']:
+        self.assertEqual(sum(info['first_owner_' + who]
+                             for who in episode_outcome.FIRST_OWNERS), 1.0)
+      else:
+        self.assertNotIn('first_owner_step', info)
+
   def test_a_snapshot_defence_plays_its_own_layout_and_kick_holds(self):
     """Astra B7: an 8-direction power-kick defender in a 48-direction match.
     Its power_long_pass is its action 19; decoded with the match's layout

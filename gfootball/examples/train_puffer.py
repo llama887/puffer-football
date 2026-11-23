@@ -901,6 +901,7 @@ class FootballPuffeRL(pufferl.PuffeRL):
     # sets how often the trainer pays for them.
     self.log_interval_seconds = float(log_interval_seconds)
     self.fetch_drill_stats = FetchDrillStats()
+    self.outcome_stats = OutcomeStats()
     self._touches = []
 
   def _record_batch(self, infos, steps):
@@ -909,6 +910,7 @@ class FootballPuffeRL(pufferl.PuffeRL):
     if self.adr is not None:
       record_adr_probes(self.adr, infos)
     self.fetch_drill_stats.add(infos)
+    self.outcome_stats.add(infos)
     for info in infos:
       if 'touches' in info:
         self._touches.append(float(info['touches']))
@@ -1372,6 +1374,80 @@ class FetchDrillStats:
             'episode_length': mean('episode_length'),
             'held_toward': mean('fetch_held_toward'),
             'pressed_direction': mean('fetch_pressed_direction')}
+
+
+class OutcomeStats:
+  """What happened in the training episodes finished since the last ADR
+  line (gfootball/env/episode_outcome.py), for that line:
+
+    outcome/episodes, outcome/loose_episodes  episodes, and those that
+        started with a loose ball;
+    outcome/end_<ending>  share of episodes ending each way (a goal for
+        either side, a timeout, a penalty / free kick / offside / corner /
+        goal kick / throw-in awarded to the attack or the defence);
+    outcome/first_owner_<who>  share of loose-ball starts first owned by
+        an attacker, an outfield defender, the defending keeper, the
+        attacking keeper or nobody;
+    outcome/attack_recoveries_per_episode  the attack gaining a loose ball,
+        paid by the touch reward or not (..._paid_per_episode: paid), and
+        outcome/attack_dead_recoveries_per_episode those after the ball
+        had been still for episode_outcome.DEAD_BALL_STEPS steps;
+    outcome/attack_recovery_retained_rate  share of recoveries the attack
+        still owned 5 steps later; outcome/attack_recovery_still_steps the
+        mean still steps before a recovery;
+    outcome/race_infeasible_rate  share of episodes whose race for the ball
+        could not be built as requested (adr.RACE).
+
+  Every field is also in the episode infos, which the trainer's stats log.
+  touch/per_episode stays the count of touch payments.
+  """
+
+  def __init__(self):
+    self._rows = []
+
+  def add(self, infos):
+    """Keep the finished episodes' outcome fields."""
+    self._rows.extend(info for info in infos if 'end_game_mode' in info)
+
+  def summary(self):
+    """The fields above over the episodes kept since the last call (NaN
+    where there is nothing to average), then start over; {} without any."""
+    from gfootball.env import episode_outcome
+    rows, self._rows = self._rows, []
+    if not rows:
+      return {}
+
+    def mean(values):
+      values = [float(value) for value in values]
+      return sum(values) / len(values) if values else float('nan')
+
+    def total(key):
+      return sum(float(row.get(key, 0.0)) for row in rows)
+
+    metrics = {'outcome/episodes': float(len(rows))}
+    for ending in episode_outcome.ENDINGS:
+      key = 'end_' + ending
+      metrics['outcome/' + key] = mean(row.get(key, 0.0) for row in rows)
+    loose = [row for row in rows if 'first_owner_step' in row]
+    metrics['outcome/loose_episodes'] = float(len(loose))
+    for who in episode_outcome.FIRST_OWNERS:
+      metrics['outcome/first_owner_' + who] = mean(
+          row['first_owner_' + who] for row in loose)
+    recoveries = total('attack_recoveries')
+    for key in ('attack_recoveries', 'attack_recoveries_paid',
+                'attack_dead_recoveries'):
+      metrics['outcome/{}_per_episode'.format(key)] = total(key) / len(rows)
+    metrics['outcome/attack_recovery_retained_rate'] = (
+        total('attack_recoveries_retained') / recoveries if recoveries
+        else float('nan'))
+    metrics['outcome/attack_recovery_still_steps'] = (
+        sum(float(row.get('attack_recovery_still_steps', 0.0)) *
+            float(row['attack_recoveries']) for row in rows) / recoveries
+        if recoveries else float('nan'))
+    metrics['outcome/race_infeasible_rate'] = mean(
+        1.0 - float(row['race_feasible']) for row in rows
+        if 'race_feasible' in row)
+    return metrics
 
 
 class OpponentPool:
@@ -2173,6 +2249,7 @@ def main():
         if touch_scale is not None:
           metrics['touch/scale'] = touch_scale.value
           metrics['touch/per_episode'] = trainer.take_touches_per_episode()
+        metrics.update(trainer.outcome_stats.summary())
         metrics.update(evaluator.baseline(trainer.uncompiled_policy))
         if bot_check is not None:
           if bot_check.due(trainer.epoch):

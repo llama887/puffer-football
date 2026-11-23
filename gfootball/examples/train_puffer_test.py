@@ -1937,6 +1937,51 @@ def test_resume_pool_copy_completes_a_partial_pool_or_fails():
       raise AssertionError('a pool shorter than the resume was accepted')
 
 
+def test_outcome_stats_sum_the_episode_outcomes_for_the_adr_line():
+  """OutcomeStats turns the finished episodes' outcome fields into the ADR
+  line's outcome/ metrics: ending shares, first owners among loose-ball
+  starts, recoveries per episode and retained per recovery."""
+  from gfootball.env import episode_outcome
+  from gfootball.examples.train_puffer import OutcomeStats
+
+  def info(ending, recoveries=0, retained=0, still=0.0, first=None,
+           feasible=1.0):
+    row = {'end_' + name: float(name == ending)
+           for name in episode_outcome.ENDINGS}
+    row.update({'end_game_mode': 0.0, 'attack_recoveries': recoveries,
+                'attack_recoveries_paid': 0.0,
+                'attack_recoveries_retained': retained,
+                'attack_dead_recoveries': float(still >= 10),
+                'race_feasible': feasible})
+    if recoveries:
+      row['attack_recovery_still_steps'] = still
+    if first:
+      row.update({'first_owner_' + who: float(who == first)
+                  for who in episode_outcome.FIRST_OWNERS})
+      row['first_owner_step'] = 3.0
+    return row
+
+  stats = OutcomeStats()
+  assert stats.summary() == {}
+  stats.add([info('penalty_attack', 2, 1, 12.0, first='keeper'),
+             info('timeout', first='attacker', feasible=0.0),
+             {'success': 1.0},
+             info('goal_attack', 1, 1, 0.0),
+             info('free_kick_defence', first='keeper')])
+  metrics = stats.summary()
+  assert metrics['outcome/episodes'] == 4
+  assert metrics['outcome/end_penalty_attack'] == 0.25
+  assert metrics['outcome/end_goal_attack'] == 0.25
+  assert metrics['outcome/loose_episodes'] == 3
+  assert abs(metrics['outcome/first_owner_keeper'] - 2 / 3) < 1e-9
+  assert metrics['outcome/attack_recoveries_per_episode'] == 0.75
+  assert abs(metrics['outcome/attack_recovery_retained_rate'] - 2 / 3) < 1e-9
+  assert metrics['outcome/attack_recovery_still_steps'] == 8.0
+  assert metrics['outcome/attack_dead_recoveries_per_episode'] == 0.25
+  assert metrics['outcome/race_infeasible_rate'] == 0.25
+  assert stats.summary() == {}
+
+
 if __name__ == '__main__':
   # At the end of the module so every test above is defined when it runs.
   for name, test in sorted(dict(globals()).items()):

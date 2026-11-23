@@ -13,6 +13,7 @@ import pufferlib.vector
 import gfootball.env as football_env
 from gfootball import adr
 from gfootball.env import defence
+from gfootball.env import episode_outcome
 from gfootball.env import kick_hold
 from gfootball.env import entity_observation
 from gfootball.env import football_action_set
@@ -349,6 +350,10 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._team_owned = np.zeros(2, dtype=bool)
     self._touch_paid = np.zeros(22, dtype=bool)
     self._touches = 0
+    # Whether the touch reward paid an attacking row this step.
+    self._attack_paid = False
+    # What happened in the episode, for its info (no behaviour).
+    self._outcome = episode_outcome.EpisodeOutcome()
     if fetch_reward is not None:
       if fetch_reward not in FETCH_REWARDS:
         raise ValueError('fetch_reward must be one of {}'.format(FETCH_REWARDS))
@@ -695,6 +700,9 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       self._touch_paid.fill(False)
       self._touches = 0
       self._read_touches()
+    self._outcome.start(self._outcome_view(observations),
+                        self._attacking_left, scene.loose_ball,
+                        bool(config.ScenarioConfig().offsides))
     return observations
 
   def _read_touches(self):
@@ -726,6 +734,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
         self._touch_paid[row] = True
         self._touches += 1
         rewards[row] = scale
+        self._attack_paid |= attack.start <= row < attack.stop
     return rewards
 
   def _fetch_offsets(self):
@@ -785,6 +794,15 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       self._pool_defences[index] = self._make_side(
           os.path.join(self._opponent_dir, opponent_file(index)))
     return self._pool_defences[index]
+
+  def _outcome_view(self, observations):
+    """The left team's raw view of the latest frame (absolute
+    coordinates) for the episode outcome, or in a simple115 match its
+    stand-in built from `observations` (episode_outcome.frame_view)."""
+    if self._observation == 'entities':
+      return self._raw_views[0]
+    return episode_outcome.frame_view(np.asarray(
+        observations, dtype=np.float32).reshape(self.num_agents, -1)[0, -115:])
 
   def _side_actions(self, layout):
     """The kick_hold.SideActions that plays a defence of `layout` in this
@@ -995,8 +1013,11 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       if not done:
         self._attack_potential = current_attack
         self._defence_potential = current_defence
+    self._attack_paid = False
     if self._touch_scale is not None:
       rewards = rewards + self._touch_rewards(episode_active_mask)
+    self._outcome.step(self._outcome_view(observations),
+                       paid=self._attack_paid)
     self.rewards[:] = rewards
     self.terminals.fill(done)
     self.truncations.fill(False)
@@ -1025,6 +1046,10 @@ class FootballPufferEnv(pufferlib.PufferEnv):
               self._shaping_return[0 if self._attacking_left else 1]),
           'score_reward': float(info['score_reward']),
       })
+      # First owner, loose-ball recoveries and how the episode ended.
+      infos[0].update(self._outcome.finish(
+          self._outcome_view(observations),
+          info['score_reward'] * (1.0 if self._attacking_left else -1.0)))
       if self._touch_scale is not None:
         infos[0]['touches'] = float(self._touches)
       if self._fetch_reward:

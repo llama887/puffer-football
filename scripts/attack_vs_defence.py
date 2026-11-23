@@ -56,6 +56,7 @@ import gfootball.env as football_env
 from gfootball import adr
 from gfootball.env import defence
 from gfootball.env import kick_hold
+from gfootball.env import episode_outcome
 from gfootball.env import entity_observation
 from gfootball.env import wrappers
 from gfootball.env.puffer_env import press_engine_directions
@@ -278,6 +279,12 @@ def main():
       scene = adr.read_scene(env.unwrapped._config)
       sticky.fill(0)
       match.start(scene)
+      # First owner, loose-ball recoveries and how the episode ends, as the
+      # training env reports them.
+      outcome = episode_outcome.EpisodeOutcome()
+      outcome.start(raw[0], scene.attacking_left, scene.loose_ball,
+                    env.unwrapped._config.ScenarioConfig().offsides)
+      last_reward = 0.0
       attacking_side.start_episode()
       if defending_side is not None:
         defending_side.start_episode()
@@ -317,14 +324,17 @@ def main():
         press_engine_directions(env, pressed[:len(raw)])
         raw, step_reward, done, _ = env.step(
             actions[:len(raw)].astype(np.int32))
-        reward += float(np.asarray(step_reward).reshape(-1)[
+        last_reward = float(np.asarray(step_reward).reshape(-1)[
             0 if attacking_left else 11])
+        reward += last_reward
+        outcome.step(raw[0])
         steps += 1
       record = {'scored': reward > 0, 'conceded': reward < 0,
                 'steps': steps, 'regained': regained,
                 'goal_side': float(np.mean(goal_side)) if goal_side else None,
                 'pressure': float(np.mean(pressure)) if pressure else None,
-                'values': values}
+                'values': values,
+                'outcome': outcome.finish(raw[0], last_reward)}
       episodes.append(record)
       print('EPISODE ' + json.dumps(record), flush=True)
   finally:
@@ -338,7 +348,12 @@ def main():
              'checkpoint': args.checkpoint, 'episodes': len(episodes),
              'scored': mean('scored'), 'conceded': mean('conceded'),
              'regained': mean('regained'), 'goal_side': mean('goal_side'),
-             'pressure': mean('pressure'), 'steps': mean('steps')}
+             'pressure': mean('pressure'), 'steps': mean('steps'),
+             'outcome': {
+                 key: float(np.mean([e['outcome'][key] for e in episodes
+                                     if key in e['outcome']]))
+                 for key in sorted(set().union(
+                     *(e['outcome'] for e in episodes)))}}
   os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
   with open(args.output, 'w') as f:
     json.dump({'summary': summary, 'episodes': episodes}, f)
