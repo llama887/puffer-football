@@ -340,7 +340,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                fetch_reward=None, touch_scale=None, touch_attack_only=False,
                lateral_scaling='absolute', kick_hold_steps=1,
                wide_practice_fraction=0.0, power_kicks=False,
-               directions=8, factored_actions=False):
+               directions=8, factored_actions=False,
+               keeper_waits=False):
     if touch_scale is not None and observation != 'entities':
       raise ValueError('the touch reward needs entity observations')
     self._touch_scale = touch_scale
@@ -350,6 +351,16 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._team_owned = np.zeros(2, dtype=bool)
     self._touch_paid = np.zeros(22, dtype=bool)
     self._touches = 0
+    # keeper_waits (KEEPER_WAITS): in a race for a loose ball the defending
+    # keeper is held idle and its row hidden (never trained on those
+    # frames, like other scripted ones) until an outfield player of either
+    # side first has the ball.  Needs entity observations (the raw views
+    # say which row is the keeper); a bot defence is never held.
+    if keeper_waits and observation != 'entities':
+      raise ValueError('keeper_waits needs entity observations')
+    self._keeper_waits = bool(keeper_waits)
+    self._keeper_row = None
+    self._keeper_waited = 0
     # Whether the touch reward paid an attacking row this step.
     self._attack_paid = False
     # What happened in the episode, for its info (no behaviour).
@@ -679,6 +690,12 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._attacking_left = scene.attacking_left
     self._episode_loose_ball = scene.loose_ball
     self._race = scene.race
+    # keeper_waits: in a race for a loose ball the defending keeper stands
+    # idle, its row hidden, until an outfield player first has the ball.
+    self._keeper_row = None
+    self._keeper_waited = 0
+    if self._keeper_waits and scene.loose_ball and not self._bot_episode:
+      self._keeper_row = self._defending_keeper_row()
     self._set_active_players()
     # A scene with held players (ADR held_share) presses their directions on
     # the first step.  Every row is hidden for that step, so the trainer
@@ -823,6 +840,30 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     if self._episode_defence is not None or self._bot_episode:
       # The defence is acted by this worker or the bot, never the caller.
       self._active_mask[self._defending_rows()] = False
+    if self._keeper_row is not None:
+      # A waiting keeper is scripted: hidden like any scripted row.
+      self._active_mask[self._keeper_row] = False
+
+  def _defending_keeper_row(self):
+    """The defending row that controls its team's keeper (each team's own
+    views list its players as left_team), or None."""
+    defending = self._defending_rows()
+    for row in range(defending.start, defending.stop):
+      view = self._raw_views[row]
+      player = int(view['active'])
+      if player >= 0 and int(view['left_team_roles'][player]) == 0:
+        return row
+    return None
+
+  @staticmethod
+  def _outfield_touched(view):
+    """Whether an outfield player of either side has the ball in `view`
+    (the left team's raw view)."""
+    team = int(view['ball_owned_team'])
+    if team < 0:
+      return False
+    roles = view['left_team_roles' if team == 0 else 'right_team_roles']
+    return int(roles[int(view['ball_owned_player'])]) != 0
 
   def _adr_info(self):
     """Episode-end ADR fields: whether it was a probe, which setting and
@@ -947,15 +988,25 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       # trained with other directions or power kicks than this match); on
       # an opening step its rows holding a scripted direction start none.
       defending = self._defending_rows()
+      controlled = (self._warmup_actions[defending] == 0 if warmup
+                    else None)
+      if self._keeper_row is not None:
+        # A waiting keeper starts no kick hold either.
+        controlled = (np.ones(11, dtype=bool) if controlled is None
+                      else controlled.copy())
+        controlled[self._keeper_row - defending.start] = False
       directions[defending], actions[defending] = self._defence_side(
-          self._defence_actions,
-          controlled=(self._warmup_actions[defending] == 0 if warmup
-                      else None))
+          self._defence_actions, controlled=controlled)
     if warmup:
       pressed = self._warmup_actions > 0
       actions[pressed] = self._warmup_actions[pressed]
       directions[pressed] = 0
       self._warmup_actions = None
+    if self._keeper_row is not None:
+      # The defending keeper waits: no button, no direction.
+      actions[self._keeper_row] = 0
+      directions[self._keeper_row] = 0
+      self._keeper_waited += 1
     if self._observation == 'entities':
       entity_observation.press_buttons(self._sticky, directions)
       entity_observation.press_buttons(self._sticky, actions)
@@ -968,6 +1019,12 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     observations, _, done, info = self._engine.step(
         actions[:11] if self._bot_episode else actions)
     observations = self._from_engine(observations)
+    if (self._keeper_row is not None and
+        self._outfield_touched(self._raw_views[0])):
+      # An outfield player has the ball: the keeper plays from the next
+      # step (and its row is visible from this observation).
+      self._keeper_row = None
+      self._set_active_players()
     rewards = centralized_score_rewards(
         info['score_reward'], episode_active_mask, out=self._step_rewards)
     for team, team_slice in enumerate((slice(0, 11), slice(11, 22))):
@@ -1052,6 +1109,9 @@ class FootballPufferEnv(pufferlib.PufferEnv):
           info['score_reward'] * (1.0 if self._attacking_left else -1.0)))
       if self._touch_scale is not None:
         infos[0]['touches'] = float(self._touches)
+      if self._keeper_waits:
+        # Steps the defending keeper was held idle this episode.
+        infos[0]['keeper_waited_steps'] = float(self._keeper_waited)
       if self._fetch_reward:
         infos[0].update({
             'success': float(touched),

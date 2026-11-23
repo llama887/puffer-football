@@ -187,6 +187,14 @@ ADR_ARGS=("${POWER_KICK_ARGS[@]}" "${FACTORED_ARGS[@]}"
 # annealed linearly to TOUCH_REWARD_FLOOR (default 0) at
 # TOUCH_REWARD_ANNEAL_END of the run; 0 is off.  TOUCH_REWARD_TEAM=attack
 # pays the attacking team only (default both).
+# KEEPER_WAITS=1: training episodes (probes too) that open with a race for a
+# loose ball hold the defending keeper idle, its row hidden from training like
+# any scripted frame, until an outfield player of either side first has the
+# ball; evaluation keeps the keeper free.  0 (the default) never holds it.
+KEEPER_ARGS=(--no-keeper-waits)
+if [[ ${KEEPER_WAITS:-0} == 1 ]]; then
+  KEEPER_ARGS=(--keeper-waits)
+fi
 TOUCH_ARGS=(--touch-reward "${TOUCH_REWARD:-0}"
             --touch-reward-anneal-end "${TOUCH_REWARD_ANNEAL_END:-0.8}"
             --touch-reward-floor "${TOUCH_REWARD_FLOOR:-0}"
@@ -319,6 +327,7 @@ TRAIN_ARGS=(
   "${ADR_ARGS[@]}"
   "${FETCH_ARGS[@]}"
   "${TOUCH_ARGS[@]}"
+  "${KEEPER_ARGS[@]}"
   "${RESUME_ARGS[@]}"
   --evaluation-interval "$EVALUATION_INTERVAL"
   --evaluation-difficulties "$EVALUATION_DIFFICULTIES"
