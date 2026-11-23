@@ -264,6 +264,10 @@ def _push_out(point, ball_x, ball_y, radius, rng):
 
   Bearings that would leave the pitch are retried at random, so a player
   pushed off the ball near a goal line or touchline still lands in play.
+  Returns the point and whether it is at `radius`: after 40 bearings off
+  the pitch (none may exist, e.g. 1.16 from a ball on halfway, where the
+  farthest corner is at most 1.04 away) the last one is clipped onto the
+  pitch, closer than `radius`.
   """
   dx, dy = point[0] - ball_x, point[1] - ball_y
   angle = math.atan2(dy, dx) if math.hypot(dx, dy) > 1e-6 else (
@@ -272,9 +276,10 @@ def _push_out(point, ball_x, ball_y, radius, rng):
     x = ball_x + radius * math.cos(angle)
     y = ball_y + radius * math.sin(angle)
     if abs(x) <= _PITCH_X and abs(y) <= _PITCH_Y:
-      return [x, y]
+      return [x, y], True
     angle = rng.uniform(-math.pi, math.pi)
-  return [max(-_PITCH_X, min(_PITCH_X, x)), max(-_PITCH_Y, min(_PITCH_Y, y))]
+  return [max(-_PITCH_X, min(_PITCH_X, x)),
+          max(-_PITCH_Y, min(_PITCH_Y, y))], False
 
 
 def _chance_count(value, rng):
@@ -287,20 +292,56 @@ def _race_for_the_ball(positions, roles, ball_x, ball_y, fetch, head_start,
                        rng):
   """Nearest attacker exactly `fetch` from the ball, nearest outfield
   defender exactly `fetch + head_start` (at least 0.03), everyone else of
-  each team at least that far.  The keepers are not moved."""
+  each team at least that far.  The keepers are not moved.  Returns
+  whether both nearest players could be put at their distances (_push_out).
+  """
   distance = lambda i: math.hypot(positions[i][0] - ball_x,
                                   positions[i][1] - ball_y)
-  defender_reach = max(0.03, fetch + head_start)
-  for team, reach in (('attacker', fetch), ('defender', defender_reach)):
+  reached = True
+  for team, reach in (('attacker', fetch),
+                      ('defender', _defender_reach(fetch, head_start))):
     members = [i for i, role in enumerate(roles)
                if (role == 'attacker') == (team == 'attacker')]
     for i in members:
       if distance(i) < reach:
-        positions[i] = _push_out(positions[i], ball_x, ball_y,
-                                 reach + rng.uniform(0.0, 0.05), rng)
+        positions[i], _ = _push_out(positions[i], ball_x, ball_y,
+                                    reach + rng.uniform(0.0, 0.05), rng)
     nearest = min(members, key=distance)
-    positions[nearest] = _push_out(positions[nearest], ball_x, ball_y, reach,
-                                   rng)
+    positions[nearest], placed = _push_out(positions[nearest], ball_x,
+                                           ball_y, reach, rng)
+    reached = reached and placed
+  return reached
+
+
+def _defender_reach(fetch, head_start):
+  """The nearest outfield defender's requested distance from the ball."""
+  return max(0.03, fetch + head_start)
+
+
+def _race_record(spaced, roles, ball_x, ball_y, direction, fetch, head_start,
+                 reached):
+  """The race as requested and as built (adr.RACE): the nearest attacker's
+  and nearest outfield defender's distances from the ball after every
+  adjustment (overlap relaxation, onside), the defending keeper's (it stands
+  on the goal line it defends, (direction, 0)), and whether the race is
+  feasible: both nearest players were placed at their distances and stayed
+  within adr.RACE_TOLERANCE of them."""
+  distance = lambda point: math.hypot(point[0] - ball_x, point[1] - ball_y)
+  attacker = min(distance(point) for point, role in zip(spaced, roles)
+                 if role == 'attacker')
+  defender = min(distance(point) for point, role in zip(spaced, roles)
+                 if role != 'attacker')
+  requested_defender = _defender_reach(fetch, head_start)
+  return {
+      'requested_attacker': fetch,
+      'requested_defender': requested_defender,
+      'attacker': attacker,
+      'defender': defender,
+      'keeper': math.hypot(direction - ball_x, ball_y),
+      'feasible': bool(
+          reached and abs(attacker - fetch) <= adr.RACE_TOLERANCE and
+          abs(defender - requested_defender) <= adr.RACE_TOLERANCE),
+  }
 
 
 def build_scenario(builder):
@@ -380,9 +421,10 @@ def build_scenario(builder):
                     _chance_count(float(settings['attackers_ahead']), rng))
   ahead = (_place_attackers_ahead(positions, roles, ball_x, ball_y, direction,
                         ahead_count, rng) if ahead_count else [])
-  _race_for_the_ball(positions, roles, ball_x, ball_y,
-                     float(settings['fetch_distance']),
-                     float(settings['defender_head_start']), rng)
+  fetch = float(settings['fetch_distance'])
+  head_start = float(settings['defender_head_start'])
+  reached = _race_for_the_ball(positions, roles, ball_x, ball_y, fetch,
+                               head_start, rng)
   held = [0] * 22
   held_share = float(settings['held_share'])
   for row in outfield:
@@ -397,6 +439,8 @@ def build_scenario(builder):
     # In a race only offside matters (the race already placed everyone).
     _keep_attackers_ahead(spaced, roles, [] if racing else ahead, ball_x, ball_y,
                       direction, lane=not racing)
+  values[adr.RACE] = _race_record(spaced, roles, ball_x, ball_y, direction,
+                                  fetch, head_start, reached)
   for team in (Team.e_Left, Team.e_Right):
     builder.SetTeam(team)
     for index, (_, _, role) in enumerate(_FORMATION):

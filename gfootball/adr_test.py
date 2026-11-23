@@ -590,6 +590,26 @@ def _middle_half(name):
   return (parameter.minimum + 0.25 * span, parameter.minimum + 0.75 * span)
 
 
+def test_infeasible_probes_are_counted_apart_from_the_tallies():
+  """A probe whose race for the ball was infeasible tested an easier scene
+  than its pinned values say: it is counted per edge and never enters a
+  tally, so it cannot move the edge."""
+  randomizer = _fresh(buffer_size=2)
+  index = adr.PARAMETER_INDEX['fetch_distance']
+  for _ in range(3):
+    assert not randomizer.record(index, adr.UPPER, 1, feasible=False)
+  assert randomizer.ranges()[index][1] == adr.PARAMETERS[index].start
+  metrics = randomizer.metrics()
+  assert metrics['adr/probes_infeasible'] == 3
+  assert metrics['adr/fetch_distance/high_infeasible'] == 3
+  assert metrics['adr/fetch_distance/low_infeasible'] == 0
+  assert metrics['adr/probes_recorded'] == 0
+  randomizer.record(index, adr.UPPER, 1)
+  assert randomizer.record(index, adr.UPPER, 1)
+  assert randomizer.ranges()[index][1] > adr.PARAMETERS[index].start
+  assert randomizer.metrics()['adr/probes_recorded'] == 2
+
+
 if __name__ == '__main__':
   for test_name, test in sorted(globals().items()):
     if test_name.startswith('test_'):

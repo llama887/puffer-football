@@ -62,6 +62,16 @@ SCENARIO = '11_vs_11_adr'
 VALUES = 'adr_values'
 HELD_DIRECTIONS = 'held_directions'
 LOOSE_BALL = 'loose_ball'
+# Also written by the scenario: the race for the ball as requested and as
+# built (read_scene): a dict of the nearest attacker's and nearest outfield
+# defender's requested and realized distances from the ball, the defending
+# keeper's, and whether the race was feasible.  A race is infeasible when
+# the pitch has no in-play point at a requested distance (the player was
+# clipped onto the pitch, closer) or a realized distance is more than
+# RACE_TOLERANCE off the requested one (the overlap relaxation alone moves a
+# player up to about a player-width, 0.025); ADR does not count such probes.
+RACE = 'race'
+RACE_TOLERANCE = 0.03
 # Optional config value: the engine AI's skill (0-1) for the defending team,
 # the built-in bot (ADR probes and scripts/attack_vs_defence.py).  The
 # engine also scales every player's stats on a team by its difficulty, so
@@ -133,7 +143,8 @@ BOT_LADDER = (0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95)
 
 # What the scenario built for an episode (read_scene).
 Scene = collections.namedtuple(
-    'Scene', ('attacking_left', 'held_directions', 'loose_ball'))
+    'Scene', ('attacking_left', 'held_directions', 'loose_ball', 'race'),
+    defaults=(None,))
 
 
 class ADRParameter(collections.namedtuple(
@@ -270,6 +281,10 @@ class AutomaticDomainRandomization:
     self._last_rates = [[math.nan, math.nan] for _ in PARAMETERS]
     self._reference = [[None, None] for _ in PARAMETERS]
     self._stale = [[0, 0] for _ in PARAMETERS]
+    # Probe results counted into tallies, and (per edge) those dropped
+    # because their race was infeasible (record).
+    self._recorded = 0
+    self._infeasible = [[0, 0] for _ in PARAMETERS]
 
   @property
   def shared(self):
@@ -360,8 +375,13 @@ class AutomaticDomainRandomization:
     values[PARAMETERS[index].name] = float(ranges[index][edge])
     return values
 
-  def record(self, index, edge, success):
+  def record(self, index, edge, success, feasible=True):
     """Add one probe result at a setting's edge; move the edge when due.
+
+    A probe whose race for the ball was infeasible (`feasible` False, see
+    RACE) tested an easier scene than its pinned values describe: it is
+    counted per edge (metrics `adr/probes_infeasible`) and otherwise
+    dropped.
 
     When the edge's tally is full, the decision rule (see the module
     docstring) says outward, inward or stay.  An edge moves outward no
@@ -372,6 +392,10 @@ class AutomaticDomainRandomization:
     tally, and any decision restarts the count of tallies without a gain.  Returns True when this
     result triggered a move.
     """
+    if not feasible:
+      self._infeasible[index][edge] += 1
+      return False
+    self._recorded += 1
     buffer = self._buffers[index][edge]
     buffer.append(float(success))
     if len(buffer) < self._buffer_size:
@@ -475,8 +499,13 @@ class AutomaticDomainRandomization:
     (`adr/<setting>/low`, `adr/<setting>/high`, `adr/entropy`), and per edge
     the last full tally's success rate (`adr/<setting>/<edge>_rate`; NaN
     before the first) and the relative rule's count of tallies in a row
-    without a significant gain (`.../<edge>_stale`)."""
-    metrics = {'adr/entropy': self.entropy()}
+    without a significant gain (`.../<edge>_stale`).  Also the probe results
+    counted into tallies so far (`adr/probes_recorded`) and those dropped
+    as infeasible, in all (`adr/probes_infeasible`) and per edge
+    (`.../<edge>_infeasible`)."""
+    metrics = {'adr/entropy': self.entropy(),
+               'adr/probes_recorded': float(self._recorded),
+               'adr/probes_infeasible': float(sum(map(sum, self._infeasible)))}
     if self._opponents is not None:
       metrics['adr/opponent_snapshots'] = float(self._opponents.value)
     for i, (parameter, (low, high)) in enumerate(zip(PARAMETERS,
@@ -488,6 +517,8 @@ class AutomaticDomainRandomization:
             self._last_rates[i][edge])
         metrics['adr/{}/{}_stale'.format(parameter.name, name)] = float(
             self._stale[i][edge])
+        metrics['adr/{}/{}_infeasible'.format(parameter.name, name)] = float(
+            self._infeasible[i][edge])
     return metrics
 
   def load_metrics(self, metrics):
@@ -575,8 +606,9 @@ class BotLadder:
 
 def read_scene(config):
   """What the scenario built for the episode just reset into `config`: which
-  side attacks, the direction each agent holds on the first step (0: none)
-  and whether the opening is a race for a still ball."""
+  side attacks, the direction each agent holds on the first step (0: none),
+  whether the opening is a race for a still ball, and the race as requested
+  and as built (RACE; None from a scenario that does not record it)."""
   values = config._values
   attacking_left = values.get(ATTACKING_LEFT)
   if attacking_left is None:
@@ -586,4 +618,5 @@ def read_scene(config):
       attacking_left=bool(attacking_left),
       held_directions=np.asarray(values.get(HELD_DIRECTIONS, [0] * 22),
                                  dtype=np.int64),
-      loose_ball=bool(values.get(LOOSE_BALL, False)))
+      loose_ball=bool(values.get(LOOSE_BALL, False)),
+      race=values.get(RACE))

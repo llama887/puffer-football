@@ -1832,6 +1832,25 @@ def test_factored_actions_reach_evaluation_and_its_action_counts():
   assert metrics['action_none_fraction'] == 0.5
 
 
+def test_probes_with_an_infeasible_race_stay_out_of_the_tallies():
+  """A probe whose info says its race for the ball was infeasible
+  (race_feasible 0) is counted apart and never moves an edge; infos from
+  before the flag count as feasible."""
+  from gfootball import adr
+  from gfootball.examples.train_puffer import record_adr_probes
+  randomizer = adr.AutomaticDomainRandomization(buffer_size=2)
+  index = adr.PARAMETER_INDEX['defender_head_start']
+  probe = {'adr_probe': 1.0, 'adr_parameter': float(index),
+           'adr_edge': float(adr.UPPER), 'success': 1.0}
+  infos = [dict(probe, race_feasible=0.0), dict(probe, race_feasible=0.0)]
+  assert record_adr_probes(randomizer, infos) == 0
+  assert randomizer.ranges()[index][1] == adr.PARAMETERS[index].start
+  assert randomizer.metrics()['adr/probes_infeasible'] == 2
+  assert record_adr_probes(randomizer, [dict(probe, race_feasible=1.0),
+                                        probe]) == 2
+  assert randomizer.ranges()[index][1] > adr.PARAMETERS[index].start
+
+
 if __name__ == '__main__':
   # At the end of the module so every test above is defined when it runs.
   for name, test in sorted(dict(globals()).items()):

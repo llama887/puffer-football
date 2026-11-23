@@ -1224,16 +1224,19 @@ class Evaluator:
 def record_adr_probes(randomizer, infos):
   """Feed every finished ADR probe episode in `infos` to the randomizer.
 
-  A probe's info names the setting and edge it pinned and whether the
-  attack scored against the probe defence; other episodes are skipped.
-  Returns how many probes were recorded.
+  A probe's info names the setting and edge it pinned, whether the attack
+  scored against the probe defence and whether its race for the ball was
+  feasible (race_feasible; the randomizer counts infeasible probes apart
+  from its tallies); other episodes are skipped.  Returns how many probes
+  went into the tallies.
   """
   recorded = 0
   for info in infos:
     if info.get('adr_probe'):
+      feasible = bool(info.get('race_feasible', 1.0))
       randomizer.record(int(info['adr_parameter']), int(info['adr_edge']),
-                        info['success'])
-      recorded += 1
+                        info['success'], feasible=feasible)
+      recorded += int(feasible)
   return recorded
 
 

@@ -702,6 +702,63 @@ class PufferEnvTest(absltest.TestCase):
       for x, _ in attackers:
         self.assertLessEqual(x, max(ball[0], second_last) + 1e-6)
 
+  def test_races_record_requested_and_realized_distances(self):
+    """The scenario records the race as requested and as built (adr.RACE):
+    the nearest attacker's and nearest outfield defender's distances from
+    the ball, the defending keeper's, and whether the race is feasible.
+    From a ball on halfway no point of the pitch is 1.16 away (the farthest
+    corner is at most 1.04), so a defender asked to start there is clipped
+    closer
+    and the race is infeasible (Astra B5: fetch 0.71 + head start 0.45)."""
+    start = {p.name: p.start for p in adr.PARAMETERS}
+    cases = (
+        (start, 0.03, 0.08, True),
+        (dict(start, ball_distance=0.55, ball_lateral=-0.2, blockers=2.0,
+              fetch_distance=0.4, defender_head_start=0.1), 0.4, 0.5, True),
+        (dict(start, ball_distance=1.0, fetch_distance=0.71,
+              defender_head_start=0.45), 0.71, 1.16, False))
+    for values, attacker, defender, feasible in cases:
+      for seed in range(10):
+        cfg = _scene_config(seed=seed, values=values)
+        cfg.NewScenario(seed % 7)
+        race = adr.read_scene(cfg).race
+        self.assertAlmostEqual(race['requested_attacker'], attacker)
+        self.assertAlmostEqual(race['requested_defender'], defender)
+        self.assertEqual(race['feasible'], feasible, (values, seed, race))
+        self.assertAlmostEqual(race['attacker'], attacker,
+                               delta=adr.RACE_TOLERANCE)
+        scenario = cfg.ScenarioConfig()
+        # The engine's Vector3 indexes, it does not slice.
+        ball_x, ball_y = scenario.ball_position[0], scenario.ball_position[1]
+        self.assertAlmostEqual(race['keeper'],
+                               math.hypot(math.copysign(1.0, ball_x) - ball_x
+                                          if ball_x else 1.0, ball_y),
+                               places=6)
+        if feasible:
+          self.assertAlmostEqual(race['defender'], defender,
+                                 delta=adr.RACE_TOLERANCE)
+        else:
+          self.assertLess(race['defender'], 1.05)
+
+    shared = adr.shared_ranges()
+    randomizer = adr.AutomaticDomainRandomization(shared=shared)
+    for name, value in cases[2][0].items():
+      if name != 'opponent':
+        randomizer.set_range(name, value, value)
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=4, observation='entities', adr_shared=shared)
+    try:
+      env.reset()
+      info = env._adr_info()
+      self.assertEqual(info['race_feasible'], 0.0)
+      self.assertAlmostEqual(info['race_requested_defender'], 1.16)
+      self.assertLess(info['race_defender_distance'], 1.05)
+      self.assertAlmostEqual(info['race_attacker_distance'], 0.71,
+                             delta=adr.RACE_TOLERANCE)
+      self.assertIn('race_keeper_distance', info)
+    finally:
+      env.close()
+
   def test_adr_env_draws_each_episode_from_the_live_shared_ranges(self):
     """An ADR env samples every episode from the shared ranges, so a range
     the trainer moves takes effect at the next episode in every worker."""

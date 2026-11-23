@@ -458,6 +458,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._frame_stack = frame_stack
     self._sort_players = bool(sort_players)
     self._episode_loose_ball = False
+    # The race for the ball as requested and as built (adr.RACE).
+    self._race = None
     self._attacking_left = True
     self._active_mask = np.ones(self.num_agents, dtype=bool)
     # Scratch buffers reused by step(), so a transition allocates nothing.
@@ -657,6 +659,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     scene = adr.read_scene(config)
     self._attacking_left = scene.attacking_left
     self._episode_loose_ball = scene.loose_ball
+    self._race = scene.race
     self._set_active_players()
     # A scene with held players (ADR held_share) presses their directions on
     # the first step.  Every row is hidden for that step, so the trainer
@@ -781,13 +784,23 @@ class FootballPufferEnv(pufferlib.PufferEnv):
 
   def _adr_info(self):
     """Episode-end ADR fields: whether it was a probe, which setting and
-    edge it tested (-1 if none) and every setting it was played with."""
+    edge it tested (-1 if none), every setting it was played with
+    and its race for the ball as requested and as built (adr.RACE:
+    race_feasible, race_<attacker|defender>_distance and
+    race_requested_<attacker|defender>, race_keeper_distance)."""
     index, edge = self._adr_probe if self._adr_probe else (-1, -1)
     info = {'adr_probe': float(self._adr_probe is not None),
             'adr_parameter': float(index), 'adr_edge': float(edge),
             'wide_practice': float(self._wide_practice)}
     for name, value in self._adr_values.items():
       info['adr_' + name] = float(value)
+    if self._race:
+      info['race_feasible'] = float(self._race['feasible'])
+      for name in ('attacker', 'defender'):
+        info['race_{}_distance'.format(name)] = float(self._race[name])
+        info['race_requested_' + name] = float(
+            self._race['requested_' + name])
+      info['race_keeper_distance'] = float(self._race['keeper'])
     return info
 
   def _from_engine(self, observations):
