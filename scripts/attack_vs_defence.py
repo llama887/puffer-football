@@ -14,7 +14,11 @@ The attack is --checkpoint.  The defence (--defence) is:
             / 0.95, as in the stock 11_vs_11_*_stochastic scenarios) or a
             difficulty in [0, 1]
 Every defence except the bot is gfootball/env/defence.py, exactly what the
-training env and its evaluation pools play.  The bot is the engine's own AI
+training env and its evaluation pools play, and both sides' actions reach
+the engine as the training env sends them (MatchActions): each side in its
+own action layout with its own kick holds, and on a held-direction opening
+every learner row hidden for that step (its policy reads zeros) while only
+the scripted directions and a frozen defence's own actions are pressed.  The bot is the engine's own AI
 (adr.BOT_DIFFICULTY) with the ADR scenes' physics (no magnet, no automatic
 aiming), like the policies.  Its team has no agents at all: players handed
 to the AI with the builtin_ai action do not defend when the magnet is off
@@ -109,6 +113,101 @@ def scene_ranges(scene, log_path):
   return randomizer
 
 
+class MatchActions:
+  """What a scored match sends the engine at each step: exactly what the
+  training env (puffer_env.FootballPufferEnv.step) sends for the same
+  policy actions (scripts/attack_vs_defence_test.py compares the two on
+  real resets).
+
+  The attack plays like the learner.  A 'self' defence (`self_play`) is
+  the learner's other half; any other defence plays like the env's frozen
+  defence; None is the bot (no rows).  On an opening step with held
+  directions (ADR held_share) every learner row is hidden: its policy
+  reads a zero row (policy_input), which still advances its memory as it
+  does in training, its action is dropped and it starts no kick hold.  A
+  frozen defence reads its real rows on that step and its actions stand
+  except on rows pressing a scripted direction.  Then the scripted
+  directions are pressed.  Each side reads its actions with its own layout
+  and kick holds (kick_hold.SideActions).
+  """
+
+  def __init__(self, attack_layout, defence_layout, kick_hold_steps,
+               directions, self_play=False):
+    self._attack = kick_hold.SideActions(attack_layout, 11, kick_hold_steps,
+                                         directions)
+    self._defence = None if defence_layout is None else (
+        kick_hold.SideActions(defence_layout, 11, kick_hold_steps,
+                              directions))
+    self._self_play = bool(self_play)
+    self._held = None
+    self.attacking_left = True
+
+  @property
+  def attack(self):
+    return slice(0, 11) if self.attacking_left else slice(11, 22)
+
+  @property
+  def defend(self):
+    return slice(11, 22) if self.attacking_left else slice(0, 11)
+
+  def start(self, scene):
+    """A new episode of `scene` (adr.read_scene)."""
+    self.attacking_left = scene.attacking_left
+    held = np.asarray(scene.held_directions, dtype=np.int64)
+    self._held = held if held.any() else None
+    self._attack.reset()
+    if self._defence is not None:
+      self._defence.reset()
+
+  def _learner(self, side):
+    return side == 'attack' or self._self_play
+
+  def learner_mask(self):
+    """The rows the learner plays this step (the training env's active
+    mask): the attack, and with a 'self' defence the defence too; none on
+    an opening step."""
+    mask = np.zeros(22, dtype=bool)
+    if self._held is None:
+      mask[self.attack] = True
+      if self._self_play and self._defence is not None:
+        mask[self.defend] = True
+    return mask
+
+  def policy_input(self, rows, side):
+    """What `side` ('attack' or 'defence') reads this step from `rows` (its
+    entity rows or simple115 frames): zeros for a learner side on an
+    opening step, as the training env hides every row then."""
+    if self._held is not None and self._learner(side):
+      return np.zeros_like(rows)
+    return rows
+
+  def step(self, attack_actions, defence_actions=None):
+    """(directions to press first, engine actions, learner mask) for all
+    22 rows from each side's policy actions in its own layout; advances
+    the kick holds and ends the opening."""
+    pressed = np.zeros(22, dtype=np.int64)
+    actions = np.zeros(22, dtype=np.int64)
+    mask = self.learner_mask()
+    opening = self._held is not None
+    if not opening:
+      pressed[self.attack], actions[self.attack] = self._attack(
+          attack_actions)
+    if self._defence is not None and defence_actions is not None:
+      if not self._self_play:
+        pressed[self.defend], actions[self.defend] = self._defence(
+            defence_actions,
+            controlled=self._held[self.defend] == 0 if opening else None)
+      elif not opening:
+        pressed[self.defend], actions[self.defend] = self._defence(
+            defence_actions)
+    if opening:
+      scripted = self._held > 0
+      actions[scripted] = self._held[scripted]
+      pressed[scripted] = 0
+      self._held = None
+    return pressed, actions, mask
+
+
 def main():
   parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
   parser.add_argument('--checkpoint', required=True)
@@ -149,19 +248,18 @@ def main():
       number_of_left_players_agent_controls=11,
       number_of_right_players_agent_controls=0 if bot is not None else 11,
       other_config_options=options)
-  # Both sides are fixed policies played like the training env's defence
-  # ('self' defends with the attacking checkpoint); separate seeds keep
-  # their sampling noise independent.
+  # Both sides are fixed policies ('self' defends with the attacking
+  # checkpoint); separate seeds keep their sampling noise independent.
+  # MatchActions turns their actions into what the training env would send.
   attacking_side = defence.Defence(args.checkpoint, len(ACTION_NAMES),
                                    args.seed, memory_window=HORIZON)
   defending_side = None if bot is not None else defence.Defence(
       args.checkpoint if args.defence == 'self' else args.defence,
       len(ACTION_NAMES), args.seed + 1, memory_window=HORIZON)
-  # The defence's actions read with its own layout and kick holds, as the
-  # training env plays a frozen defence (kick_hold.SideActions).
-  defending_actions = None if defending_side is None else (
-      kick_hold.SideActions(defending_side.layout, 11, args.kick_hold,
-                            directions))
+  match = MatchActions(
+      attacking_side.layout,
+      None if defending_side is None else defending_side.layout,
+      args.kick_hold, directions, self_play=args.defence == 'self')
   # Scenes have their own generator so every defence sees the same scenes.
   scene_rng = np.random.default_rng([args.seed, 0xad5])
   sticky = np.zeros((22, entity_observation.STICKY_ACTIONS), np.float32)
@@ -179,16 +277,12 @@ def main():
       raw = env.reset()
       scene = adr.read_scene(env.unwrapped._config)
       sticky.fill(0)
-      held = scene.held_directions
+      match.start(scene)
       attacking_side.start_episode()
-      hold = kick_hold.KickHold(11, args.kick_hold, power_kicks=True,
-                                directions=directions)
       if defending_side is not None:
         defending_side.start_episode()
-        defending_actions.reset()
       attacking_left = scene.attacking_left
-      attack = slice(0, 11) if attacking_left else slice(11, 22)
-      defend = slice(11, 22) if attacking_left else slice(0, 11)
+      attack, defend = match.attack, match.defend
       flip = 1.0 if attacking_left else -1.0
       done, steps, reward = False, 0, 0.0
       regained, goal_side, pressure = False, [], []
@@ -199,23 +293,13 @@ def main():
         views = list(raw) * 2 if bot is not None else raw
         rows = entity_observation.build(views, sticky)
         frames = wrappers.Simple115StateWrapper.convert_observation(views, True)
-        # Each agent's direction to press first (a factored policy's) and
-        # the action sent after it, as in the training env's step.
-        pressed = np.zeros(22, np.int64)
-        actions = np.zeros(22, np.int64)
-        pressed[attack], held_attack = attacking_side.layout.split(
-            attacking_side.act(rows[attack], frames[attack]))
-        # A held kick keeps the held direction too.
-        pressed[attack][hold.apply(held_attack)] = 0
-        actions[attack] = held_attack
-        if defending_side is not None:
-          pressed[defend], actions[defend] = defending_actions(
-              defending_side.act(rows[defend], frames[defend]))
-        # A loose-ball ADR scene opens with held directions pressed, as in
-        # training.
-        if steps == 0 and held.any():
-          actions[held > 0] = held[held > 0]
-          pressed[held > 0] = 0
+        attack_actions = attacking_side.act(
+            match.policy_input(rows[attack], 'attack'),
+            match.policy_input(frames[attack], 'attack'))
+        defence_actions = None if defending_side is None else (
+            defending_side.act(match.policy_input(rows[defend], 'defence'),
+                               match.policy_input(frames[defend], 'defence')))
+        pressed, actions, _ = match.step(attack_actions, defence_actions)
         first = raw[0]
         ball = np.asarray(first['ball'][:2]) * flip
         defenders = (np.asarray(first['right_team' if attacking_left
