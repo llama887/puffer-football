@@ -298,3 +298,57 @@ class KickHold:
       self._left[starts] = self.steps - 1
     to_base(actions, self.directions)
     return held
+
+
+def check_playable(layout, match_directions):
+  """Raise ValueError unless a match of `match_directions` can play a
+  policy of `layout`: its engine action set has the 16 named directions
+  only when the match has 16 or more ('directions16'), and directions
+  between those need an engine with direction angles."""
+  if (layout.directions >= NAMED_DIRECTIONS and
+      match_directions < NAMED_DIRECTIONS):
+    raise ValueError(
+        'a {}-direction policy cannot play in a {}-direction match: its '
+        'engine has only the 8 default directions'.format(
+            layout.directions, match_directions))
+  if (layout.directions > NAMED_DIRECTIONS and
+      not football_action_set.DIRECTION_ANGLES_SUPPORTED):
+    raise ValueError(
+        'a {}-direction policy needs an engine built with direction '
+        'angles'.format(layout.directions))
+
+
+class SideActions:
+  """Turns one side's policy actions into what the engine is sent, read
+  with that side's own ActionLayout and kick holds.
+
+  A frozen defence (a pool snapshot, a fixed file) can have another
+  layout than the match it plays in: its flat action 19 is power_long_pass
+  for an 8-direction power-kick head but right_top_right in a 48-direction
+  match, whose power kicks start at 27.  Decoding it with the match's
+  layout sent its long passes as runs.  Each side also keeps its own
+  KickHold, so a power kick is held MAX_STEPS steps for the defence as for
+  the learner (`steps` applies to its default kicks).  Calling returns
+  (direction to press first, flat engine action) per row, like
+  ActionLayout.split followed by KickHold.apply.
+  """
+
+  def __init__(self, layout, agents=11, steps=1, match_directions=None):
+    if match_directions is not None:
+      check_playable(layout, match_directions)
+    self.layout = layout
+    self._hold = KickHold(agents, steps, layout.power_kicks,
+                          layout.directions)
+
+  def reset(self):
+    """Drop every hold (a new episode)."""
+    self._hold.reset()
+
+  def __call__(self, actions, controlled=None):
+    """(directions, engine actions) for `actions` in this side's layout;
+    rows not in `controlled` (default: all) start no hold (they are about
+    to be overridden, e.g. by a scripted opening)."""
+    directions, buttons = self.layout.split(actions)
+    held = self._hold.apply(buttons, controlled=controlled)
+    directions[held] = 0
+    return directions, buttons

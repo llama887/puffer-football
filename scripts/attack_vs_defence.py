@@ -157,6 +157,11 @@ def main():
   defending_side = None if bot is not None else defence.Defence(
       args.checkpoint if args.defence == 'self' else args.defence,
       len(ACTION_NAMES), args.seed + 1, memory_window=HORIZON)
+  # The defence's actions read with its own layout and kick holds, as the
+  # training env plays a frozen defence (kick_hold.SideActions).
+  defending_actions = None if defending_side is None else (
+      kick_hold.SideActions(defending_side.layout, 11, args.kick_hold,
+                            directions))
   # Scenes have their own generator so every defence sees the same scenes.
   scene_rng = np.random.default_rng([args.seed, 0xad5])
   sticky = np.zeros((22, entity_observation.STICKY_ACTIONS), np.float32)
@@ -180,6 +185,7 @@ def main():
                                 directions=directions)
       if defending_side is not None:
         defending_side.start_episode()
+        defending_actions.reset()
       attacking_left = scene.attacking_left
       attack = slice(0, 11) if attacking_left else slice(11, 22)
       defend = slice(11, 22) if attacking_left else slice(0, 11)
@@ -203,9 +209,8 @@ def main():
         pressed[attack][hold.apply(held_attack)] = 0
         actions[attack] = held_attack
         if defending_side is not None:
-          pressed[defend], defend_actions = defending_side.layout.split(
+          pressed[defend], actions[defend] = defending_actions(
               defending_side.act(rows[defend], frames[defend]))
-          actions[defend] = kick_hold.to_base(defend_actions, directions)
         # A loose-ball ADR scene opens with held directions pressed, as in
         # training.
         if steps == 0 and held.any():

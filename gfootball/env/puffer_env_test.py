@@ -1833,6 +1833,59 @@ class PufferEnvTest(absltest.TestCase):
       env.close()
       twin.close()
 
+  def test_a_snapshot_defence_plays_its_own_layout_and_kick_holds(self):
+    """Astra B7: an 8-direction power-kick defender in a 48-direction match.
+    Its power_long_pass is its action 19; decoded with the match's layout
+    (power kicks from 27) it reached the engine as right_top_right, a run.
+    Now it is a long pass, held MAX_STEPS steps at full power whatever the
+    defender plays next, with a kick hold of the defence's own."""
+    from gfootball.env import football_action_set
+    from gfootball.env import kick_hold
+    if not football_action_set.DIRECTION_ANGLES_SUPPORTED:
+      self.skipTest('needs an engine with direction angles (ENGINE_DIR)')
+    spaces = SimpleNamespace(
+        single_observation_space=gymnasium.spaces.Box(
+            low=-np.inf, high=np.inf, shape=(entity_observation.SIZE,),
+            dtype=np.float32),
+        single_action_space=gymnasium.spaces.Discrete(23))
+    snapshot = self.create_tempfile('power_defender.pt').full_path
+    save_policy_snapshot(FootballPolicy(spaces, hidden_size=16), snapshot)
+
+    class RecordingEnv:
+      def __init__(self, wrapped):
+        self.wrapped = wrapped
+        self.sent = []
+
+      def step(self, actions):
+        self.sent.append(np.asarray(actions).copy())
+        return self.wrapped.step(actions)
+
+      def __getattr__(self, name):
+        return getattr(self.wrapped, name)
+
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=3, observation='entities', directions=48,
+        factored_actions=True, frozen_defence_path=snapshot,
+        attacking_team='left')
+    env._env = RecordingEnv(env._env)
+    try:
+      env.reset()
+      self.assertEqual(env._episode_defence.layout,
+                       kick_hold.ActionLayout(8, power_kicks=True))
+      power = kick_hold.action_names(True, 8).index('power_long_pass')
+      self.assertEqual(power, 19)
+      env._defence_actions = np.full(11, power)
+      env._episode_defence.act = lambda rows, frames: np.zeros(11, np.int64)
+      keep = np.zeros(22, dtype=np.int64)
+      for _ in range(kick_hold.MAX_STEPS + 1):
+        env.step(keep)
+      sent = np.stack(env._env.sent)[:, 11:]
+      long_pass = kick_hold.ACTION_NAMES.index('long_pass')
+      np.testing.assert_array_equal(sent[:kick_hold.MAX_STEPS], long_pass)
+      np.testing.assert_array_equal(sent[kick_hold.MAX_STEPS], 0)
+    finally:
+      env.close()
+
 
 if __name__ == '__main__':
   absltest.main()

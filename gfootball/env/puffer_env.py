@@ -510,6 +510,10 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._episode_defence = self._frozen_defence
     self._bot_episode = False
     self._defence_actions = None
+    # How the episode's defence actions reach the engine: its own layout
+    # and kick holds (kick_hold.SideActions), one per layout seen.
+    self._defence_side = None
+    self._side_actions_by_layout = {}
     # Entity mode: the engine's raw per-agent views of the latest frame, and
     # the sticky buttons each agent holds (entity_observation.press_buttons).
     self._raw_views = None
@@ -662,6 +666,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
         self._probe_defence if probe else self._frozen_defence)
     if self._episode_defence is not None:
       self._episode_defence.start_episode()
+      self._defence_side = self._side_actions(self._episode_defence.layout)
+      self._defence_side.reset()
     observations = self._from_engine(self._engine.reset())
     self._sticky.fill(0)
     scene = adr.read_scene(config)
@@ -779,6 +785,16 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       self._pool_defences[index] = self._make_side(
           os.path.join(self._opponent_dir, opponent_file(index)))
     return self._pool_defences[index]
+
+  def _side_actions(self, layout):
+    """The kick_hold.SideActions that plays a defence of `layout` in this
+    match (holding default kicks kick_hold_steps like the learner's and
+    power kicks at full power), built once per layout; refuses a layout
+    this match's engine cannot play."""
+    if layout not in self._side_actions_by_layout:
+      self._side_actions_by_layout[layout] = kick_hold.SideActions(
+          layout, 11, self._kick_hold.steps, self._directions)
+    return self._side_actions_by_layout[layout]
 
   def _defending_rows(self):
     return slice(11, 22) if self._attacking_left else slice(0, 11)
@@ -907,12 +923,16 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     # A held kick keeps the held direction too.
     held = self._kick_hold.apply(actions, controlled=episode_active_mask)
     directions[held] = 0
-    if self._episode_defence is not None:
-      defending = self._defending_rows()
-      directions[defending], actions[defending] = (
-          self._episode_defence.layout.split(self._defence_actions))
-      kick_hold.to_base(actions, self._directions)
     warmup = self._warmup_actions is not None
+    if self._episode_defence is not None:
+      # Read with the defence's own layout and kick holds (it may have been
+      # trained with other directions or power kicks than this match); on
+      # an opening step its rows holding a scripted direction start none.
+      defending = self._defending_rows()
+      directions[defending], actions[defending] = self._defence_side(
+          self._defence_actions,
+          controlled=(self._warmup_actions[defending] == 0 if warmup
+                      else None))
     if warmup:
       pressed = self._warmup_actions > 0
       actions[pressed] = self._warmup_actions[pressed]

@@ -229,6 +229,61 @@ def test_action_counts_report_each_part_of_a_factored_action():
   assert sum(counts.values()) == 2 * len(pairs)
 
 
+def test_a_defender_plays_its_own_layout_and_kick_holds():
+  """Astra B7: an 8-direction power-kick defender's power_long_pass is its
+  action 19.  Decoded with a 48-direction match's layout (power kicks from
+  27) it reached the engine as right_top_right, a run; and even a matching
+  layout sent a power kick as one quick press.  SideActions reads the
+  defender's actions with its own layout and holds its power kicks."""
+  defender = kick_hold.ActionLayout(8, power_kicks=True)
+  long_pass = kick_hold.action_names(True, 8).index('power_long_pass')
+  assert long_pass == 19
+  actions = np.zeros(11, dtype=np.int64)
+  actions[3] = long_pass
+  wrong = kick_hold.to_base(actions.copy(), 48)
+  assert kick_hold.engine_action_names(48)[wrong[3]] == 'right_top_right'
+  side = kick_hold.SideActions(defender, agents=11, steps=1,
+                               match_directions=48)
+  directions, buttons = side(actions)
+  assert buttons[3] == A['long_pass'] and not directions.any()
+  assert not buttons[np.arange(11) != 3].any()
+  # Held at full power whatever the defender presses next.
+  for _ in range(kick_hold.MAX_STEPS - 1):
+    _, buttons = side(np.full(11, A['top'], dtype=np.int64))
+    assert buttons[3] == A['long_pass'] and buttons[0] == A['top']
+  _, buttons = side(np.zeros(11, dtype=np.int64))
+  assert buttons[3] == 0
+  # Rows not controlled this step (a scripted opening) start no hold.
+  side.reset()
+  _, buttons = side(actions, controlled=np.arange(11) != 3)
+  _, buttons = side(np.zeros(11, dtype=np.int64))
+  assert buttons[3] == 0
+  # A factored 48-direction defender splits into its own direction choices.
+  factored = kick_hold.ActionLayout(48, False, factored=True)
+  names = kick_hold.direction_choice_names(48)
+  choice = np.zeros(11, dtype=np.int64)
+  choice[5] = names.index('top_right') * len(
+      kick_hold.button_choice_names(False))
+  if football_action_set_supports_angles():
+    directions, _ = kick_hold.SideActions(factored, match_directions=48)(
+        choice)
+    assert kick_hold.engine_action_names(48)[directions[5]] == 'top_right'
+  # The match's engine must be able to play the defender's directions.
+  for layout, match in ((kick_hold.ActionLayout(16), 8),
+                        (factored, 8)):
+    try:
+      kick_hold.SideActions(layout, match_directions=match)
+    except ValueError:
+      continue
+    raise AssertionError('{} accepted in a {}-direction match'.format(
+        layout, match))
+
+
+def football_action_set_supports_angles():
+  from gfootball.env import football_action_set
+  return football_action_set.DIRECTION_ANGLES_SUPPORTED
+
+
 if __name__ == '__main__':
   for test_name, test in sorted(globals().items()):
     if test_name.startswith('test_'):
