@@ -1895,6 +1895,90 @@ class PufferEnvTest(absltest.TestCase):
       else:
         self.assertNotIn('first_owner_step', info)
 
+  def test_a_waiting_keeper_is_idle_and_hidden_until_an_outfielder_has_it(
+      self):
+    """keeper_waits (KEEPER_WAITS): in a race for a loose ball the
+    defending keeper's row is hidden and the engine gets no action for it,
+    whoever plays the defence (self-play or a worker's defence), until an
+    outfield player first has the ball; from then on it plays (and in
+    self-play its row is visible again).  Off, the keeper plays as usual."""
+
+    class RecordingEnv:
+      def __init__(self, wrapped):
+        self.wrapped = wrapped
+        self.sent = []
+
+      def step(self, actions):
+        self.sent.append(np.asarray(actions).copy())
+        return self.wrapped.step(actions)
+
+      def __getattr__(self, name):
+        return getattr(self.wrapped, name)
+
+    with self.assertRaisesRegex(ValueError, 'entity observations'):
+      puffer_env.FootballPufferEnv(keeper_waits=True)
+    shared = adr.shared_ranges()
+    ranges = adr.AutomaticDomainRandomization(shared=shared)
+    ranges.set_range('ball_distance', 0.3, 0.3)
+    ranges.set_range('ball_lateral', 0.0, 0.0)
+    ranges.set_range('fetch_distance', 0.1, 0.1)
+    ranges.set_range('defender_head_start', 0.5, 0.5)
+    directions = np.array([[-1, 0], [-1, -1], [0, -1], [1, -1], [1, 0],
+                           [1, 1], [0, 1], [-1, 1]], dtype=np.float64)
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+    for waits, defence_path in ((True, None), (True, 'random'),
+                                (False, None)):
+      env = puffer_env.FootballPufferEnv(
+          frame_stack=1, seed=8, observation='entities', adr_shared=shared,
+          attacking_team='left', keeper_waits=waits,
+          frozen_defence_path=defence_path)
+      env._env = RecordingEnv(env._env)
+      try:
+        observations, _ = env.reset()
+        if not waits:
+          self.assertIsNone(env._keeper_row)
+          self.assertTrue(env._active_mask.all())
+          continue
+        keeper = env._keeper_row
+        self.assertIn(keeper, range(11, 22))
+        player = env._raw_views[keeper]['active']
+        self.assertEqual(env._raw_views[keeper]['left_team_roles'][player], 0)
+        self.assertFalse(env._active_mask[keeper])
+        self.assertFalse(np.any(observations[keeper]))
+        start = np.array(env._raw_views[0]['right_team'][player])
+        # The defence presses 'top' (the keeper too); the attack waits.
+        defence_only = np.where(np.arange(22) >= 11, 3, 0)
+        for _ in range(5):
+          observations, _, _, _, _ = env.step(defence_only)
+          self.assertEqual(env._env.sent[-1][keeper], 0)
+          self.assertFalse(np.any(observations[keeper]))
+        np.testing.assert_allclose(env._raw_views[0]['right_team'][player],
+                                   start, atol=1e-3)
+        for _ in range(80):
+          view = env._raw_views[0]
+          ball = np.asarray(view['ball'][:2])
+          actions = np.full(22, 3, dtype=np.int64)
+          for agent in range(11):
+            mine = env._raw_views[agent]['active']
+            offset = ball - np.asarray(view['left_team'][mine])
+            offset[1] *= 83.6 / 54.4
+            actions[agent] = 1 + int(np.argmax(directions @ offset))
+          observations, _, _, _, infos = env.step(actions)
+          self.assertFalse(infos)
+          if int(env._raw_views[0]['ball_owned_team']) == 0:
+            break
+          self.assertEqual(env._env.sent[-1][keeper], 0)
+        self.assertEqual(int(env._raw_views[0]['ball_owned_team']), 0)
+        self.assertIsNone(env._keeper_row)
+        self.assertGreaterEqual(env._keeper_waited, 6)
+        self.assertEqual(env._active_mask[keeper], defence_path is None)
+        if defence_path is None:
+          self.assertTrue(np.any(observations[keeper]))
+          env.step(np.full(22, 3))
+          self.assertEqual(env._env.sent[-1][keeper], 3)
+      finally:
+        env.close()
+
   def test_a_snapshot_defence_plays_its_own_layout_and_kick_holds(self):
     """Astra B7: an 8-direction power-kick defender in a 48-direction match.
     Its power_long_pass is its action 19; decoded with the match's layout

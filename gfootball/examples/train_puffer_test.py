@@ -1982,6 +1982,63 @@ def test_outcome_stats_sum_the_episode_outcomes_for_the_adr_line():
   assert stats.summary() == {}
 
 
+def _training_env_kwargs(*argv):
+  """The keyword arguments main() builds the training envs with for
+  `argv` (stopped there, before any env exists)."""
+  import tempfile
+  from gfootball.examples import train_puffer
+  seen = {}
+
+  class Built(Exception):
+    pass
+
+  def make_vector_env(**kwargs):
+    seen.update(kwargs)
+    raise Built()
+
+  with tempfile.TemporaryDirectory() as directory, \
+      patch.object(train_puffer, 'make_vector_env', make_vector_env), \
+      patch('sys.argv', ['train_puffer', '--device', 'cpu', '--data-dir',
+                         directory, *argv]):
+    try:
+      train_puffer.main()
+    except Built:
+      pass
+  return seen
+
+
+def test_keeper_waits_is_opt_in_and_training_only():
+  """--keeper-waits (KEEPER_WAITS=1) reaches the training envs (off by
+  default), never the evaluation pools, and needs entity observations; the
+  ADR line reports how long keepers waited per loose-ball start."""
+  from gfootball.env import episode_outcome
+  from gfootball.examples.train_puffer import OutcomeStats
+  assert build_parser().parse_args([]).keeper_waits is False
+  assert _training_env_kwargs()['keeper_waits'] is False
+  assert _training_env_kwargs('--observation', 'entities',
+                              '--keeper-waits')['keeper_waits'] is True
+  try:
+    _training_env_kwargs('--keeper-waits')
+  except ValueError as error:
+    assert 'entities' in str(error)
+  else:
+    raise AssertionError('--keeper-waits without entities was accepted')
+  pools = []
+  evaluator = Evaluator(build_parser().parse_args(['--keeper-waits']),
+                        make_pool=lambda **kwargs: pools.append(kwargs))
+  evaluator._pool(None)
+  assert 'keeper_waits' not in pools[0]
+  row = {'end_' + name: 0.0 for name in episode_outcome.ENDINGS}
+  row.update({'end_timeout': 1.0, 'end_game_mode': 0.0,
+              'attack_recoveries': 0.0, 'keeper_waited_steps': 12.0,
+              'first_owner_step': 12.0,
+              **{'first_owner_' + who: float(who == 'attacker')
+                 for who in episode_outcome.FIRST_OWNERS}})
+  stats = OutcomeStats()
+  stats.add([row, dict(row, keeper_waited_steps=20.0)])
+  assert stats.summary()['outcome/keeper_waited_steps'] == 16.0
+
+
 if __name__ == '__main__':
   # At the end of the module so every test above is defined when it runs.
   for name, test in sorted(dict(globals()).items()):

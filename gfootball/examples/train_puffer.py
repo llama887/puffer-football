@@ -1447,6 +1447,11 @@ class OutcomeStats:
     metrics['outcome/race_infeasible_rate'] = mean(
         1.0 - float(row['race_feasible']) for row in rows
         if 'race_feasible' in row)
+    waited = [row['keeper_waited_steps'] for row in loose
+              if 'keeper_waited_steps' in row]
+    if waited:
+      # KEEPER_WAITS: steps the defending keeper was held per loose start.
+      metrics['outcome/keeper_waited_steps'] = mean(waited)
     return metrics
 
 
@@ -1839,6 +1844,14 @@ def build_parser():
                            'significant gain before the edge shrinks; 0 '
                            '(the default) never shrinks an edge for '
                            'standing still, only for a significant decline')
+  parser.add_argument('--keeper-waits', action=argparse.BooleanOptionalAction,
+                      default=False,
+                      help='training episodes (probes included) that open '
+                           'with a race for a loose ball hold the defending '
+                           'keeper idle, its row hidden from training, '
+                           'until an outfield player of either side first '
+                           'has the ball (needs entity observations); '
+                           'evaluation keeps the keeper free')
   parser.add_argument('--update-epochs', type=int, default=4,
                       help='optimizer steps per rollout; each step trains on '
                            'the whole rollout (the minibatch is the rollout)')
@@ -2074,6 +2087,8 @@ def main():
       not resume.get('opponents')):
     raise ValueError('resuming with a snapshot pool needs the earlier '
                      "run's opponents directory in --resume-state")
+  if args.keeper_waits and args.observation != 'entities':
+    raise ValueError('--keeper-waits needs --observation entities')
   touch_scale = None
   if args.touch_reward:
     if not 0 < args.touch_reward_anneal_end <= 1:
@@ -2105,6 +2120,7 @@ def main():
       opponent_dir=opponent_pool and opponent_pool.directory,
       adr_opponents=opponent_pool and opponent_pool.count,
       adr_opponent_recency=args.opponent_recency,
+      keeper_waits=args.keeper_waits,
       fetch_reward=args.fetch_reward,
       touch_scale=touch_scale,
       touch_attack_only=args.touch_reward_team == 'attack',
@@ -2166,6 +2182,7 @@ def main():
       'touch_reward_anneal_end': args.touch_reward_anneal_end,
       'touch_reward_floor': args.touch_reward_floor,
       'touch_reward_team': args.touch_reward_team,
+      'keeper_waits': args.keeper_waits,
       'resume_state': args.resume_state,
       'bot_check_interval': args.bot_check_interval,
       'bot_check_episodes': args.bot_check_episodes,
