@@ -187,12 +187,16 @@ ADR_ARGS=("${POWER_KICK_ARGS[@]}" "${FACTORED_ARGS[@]}"
 # annealed linearly to TOUCH_REWARD_FLOOR (default 0) at
 # TOUCH_REWARD_ANNEAL_END of the run; 0 is off.  TOUCH_REWARD_TEAM=attack
 # pays the attacking team only (default both).
-# KEEPER_WAITS=1: training episodes (probes too) that open with a race for a
-# loose ball hold the defending keeper idle, its row hidden from training like
-# any scripted frame, until an outfield player of either side first has the
-# ball; evaluation keeps the keeper free.  0 (the default) never holds it.
+# KEEPER_WAITS=1 (the default since the 2026-11-23 screens): training episodes
+# (probes too) that open with a race for a loose ball hold the defending keeper
+# idle, its row hidden from training like any scripted frame, until an outfield
+# player of either side first has the ball; evaluation keeps the keeper free.
+# Over 6 paired seeds (+600M steps from the 4B fine-pool checkpoints) it raised
+# self-play goals at test difficulty 0.5 by 0.081 +- 0.012 and at 1.0 by
+# 0.038 +- 0.008, every seed better, with the bot/fixed benchmark unchanged
+# (+0.007 +- 0.025).  KEEPER_WAITS=0 turns it off.
 KEEPER_ARGS=(--no-keeper-waits)
-if [[ ${KEEPER_WAITS:-0} == 1 ]]; then
+if [[ ${KEEPER_WAITS:-1} == 1 ]]; then
   KEEPER_ARGS=(--keeper-waits)
 fi
 TOUCH_ARGS=(--touch-reward "${TOUCH_REWARD:-0}"
