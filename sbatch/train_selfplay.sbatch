@@ -209,6 +209,12 @@ fi
 # its start value out to that share of the way to its limits); empty
 # disables.
 EVALUATION_INTERVAL=${EVALUATION_INTERVAL:-100}
+# EVALUATION_PLAY_INTERVAL: play those matches only every that many epochs
+# (a multiple of EVALUATION_INTERVAL; empty = every evaluation epoch).  The
+# ADR line is still logged every EVALUATION_INTERVAL.  Training waits while
+# they play (about 45 s each in the 48-direction pool runs, a fifth of a
+# 600M-step screen at EVALUATION_INTERVAL=500).
+EVALUATION_PLAY_INTERVAL=${EVALUATION_PLAY_INTERVAL:-0}
 EVALUATION_DIFFICULTIES=${EVALUATION_DIFFICULTIES-0.25,0.5,1.0}
 EVALUATION_EPISODES=${EVALUATION_EPISODES:-64}
 EVALUATION_WORKERS=${EVALUATION_WORKERS:-$NUM_WORKERS}
@@ -321,6 +327,7 @@ TRAIN_ARGS=(
   "${TOUCH_ARGS[@]}"
   "${RESUME_ARGS[@]}"
   --evaluation-interval "$EVALUATION_INTERVAL"
+  --evaluation-play-interval "$EVALUATION_PLAY_INTERVAL"
   --evaluation-difficulties "$EVALUATION_DIFFICULTIES"
   --evaluation-episodes "$EVALUATION_EPISODES"
   --evaluation-workers "$EVALUATION_WORKERS"
