@@ -1740,6 +1740,12 @@ def build_parser():
                            'ball_lateral is drawn over +- 1.6 one-kick '
                            'reaches (adr.WIDE_PRACTICE_REACHES), so beyond-'
                            'reach balls are practised')
+  parser.add_argument('--wide-practice-width', type=float, default=0.0,
+                      help='with --wide-practice-fraction: draw those '
+                           'episodes\' ball_lateral over +- this width '
+                           '(clamped to its limits) instead of +- '
+                           'adr.WIDE_PRACTICE_REACHES one-kick reaches; 0 '
+                           '(the default) keeps the reach width')
   parser.add_argument('--lateral-scaling', default='absolute',
                       choices=adr.LATERAL_SCALINGS,
                       help="how training scenes place the ball for an ADR "
@@ -1874,7 +1880,9 @@ def build_parser():
                            'defends a probe, "range" (the default) the one '
                            'its ADR opponent value names, "newest" always '
                            'the newest saved (the opponent setting is then '
-                           'never probed)')
+                           'never probed), "oldest" the oldest in the '
+                           'opponent range for probes of every other setting '
+                           '(the opponent setting is still probed)')
   parser.add_argument('--update-epochs', type=int, default=4,
                       help='optimizer steps per rollout; each step trains on '
                            'the whole rollout (the minibatch is the rollout)')
@@ -2159,6 +2167,7 @@ def main():
       directions=args.directions,
       factored_actions=args.factored_actions,
       wide_practice_fraction=args.wide_practice_fraction,
+      wide_practice_width=args.wide_practice_width,
       frozen_defence_horizon=defence_memory_window(args))
   # The launcher exports OMP_NUM_THREADS=1 so the env workers do not each
   # spawn a thread per core and thrash.  PyTorch reads that at import, which
@@ -2202,6 +2211,7 @@ def main():
       'factored_actions': args.factored_actions,
       'direction_harmonics': args.direction_harmonics,
       'wide_practice_fraction': args.wide_practice_fraction,
+      'wide_practice_width': args.wide_practice_width,
       'adr_probe_refresh_interval': args.adr_probe_refresh_interval,
       'adr_probe_refresh_margin': args.adr_probe_refresh_margin,
       'opponent_snapshot_interval': args.opponent_snapshot_interval,

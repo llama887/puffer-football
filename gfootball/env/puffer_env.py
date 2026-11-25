@@ -241,7 +241,7 @@ def fetch_drill_values(rng):
 
 
 # Which pool snapshot defends a probe (FootballPufferEnv adr_probe_opponent).
-PROBE_OPPONENTS = ('range', 'newest')
+PROBE_OPPONENTS = ('range', 'newest', 'oldest')
 
 # How many pool snapshots a worker keeps loaded; recency keeps probes on the
 # newest few, so older ones are reloaded only now and then.
@@ -342,7 +342,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                adr_opponents=None, adr_opponent_recency=3.0,
                fetch_reward=None, touch_scale=None, touch_attack_only=False,
                lateral_scaling='absolute', kick_hold_steps=1,
-               wide_practice_fraction=0.0, power_kicks=False,
+               wide_practice_fraction=0.0, wide_practice_width=0.0,
+               power_kicks=False,
                directions=8, factored_actions=False,
                keeper_waits=False,
                adr_probe_opponent='range'):
@@ -434,10 +435,15 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                                          directions)
     # Training (non-probe) episodes with ball_lateral drawn over
     # +- adr.WIDE_PRACTICE_REACHES one-kick reaches, so the policy practises
-    # balls a single kick cannot score from.
+    # balls a single kick cannot score from; or, with wide_practice_width
+    # above 0, over +- that width (clamped to ball_lateral's limits), so it
+    # practises past the ADR edge out to the touchline-side limit.
     if not 0 <= wide_practice_fraction <= 1:
       raise ValueError('wide_practice_fraction must be in [0, 1]')
+    if wide_practice_width < 0:
+      raise ValueError('wide_practice_width must not be negative')
     self._wide_practice_fraction = float(wide_practice_fraction)
+    self._wide_practice_width = float(wide_practice_width)
     self._wide_practice = False
     # Directions to press on the first step of an episode with held players.
     self._warmup_actions = None
@@ -516,11 +522,16 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     # a probe, 'range' the one its ADR opponent value names (drawn from
     # the opponent range like the other settings) or 'newest' always the
     # newest saved (adr_opponents - 1); then the opponent setting is never
-    # probed itself.
+    # probed itself.  'oldest': a probe of any other setting is defended by
+    # the oldest snapshot in the opponent range (its lower edge), so the
+    # scene settings are judged against a fixed weak defence and the
+    # opponent setting alone (still probed at its edges) tracks how strong a
+    # defence the attack beats.
     if adr_probe_opponent not in PROBE_OPPONENTS:
       raise ValueError('adr_probe_opponent must be one of {}'.format(
           PROBE_OPPONENTS))
     self._probe_newest = adr_probe_opponent == 'newest'
+    self._probe_oldest = adr_probe_opponent == 'oldest'
     self._adr_opponents = adr_opponents
     if self._probe_pool and (opponent_dir is None or adr_opponents is None):
       raise ValueError("the 'pool' probe defence needs opponent_dir and "
@@ -673,6 +684,10 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       if self._probe_newest and self._probe_pool:
         self._adr_values[adr.OPPONENT] = float(
             max(0, self._adr_opponents.value - 1))
+      elif (self._probe_oldest and self._probe_pool and
+            probe.index != adr.PARAMETER_INDEX[adr.OPPONENT]):
+        self._adr_values[adr.OPPONENT] = float(
+            self._adr.ranges()[adr.PARAMETER_INDEX[adr.OPPONENT]][adr.LOWER])
     else:
       self._adr_values = self._adr.sample(self._episode_rng)
     if self._fetch_reward:
@@ -681,8 +696,11 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     # Drawn only when enabled, so runs without it keep their sequence.
     if (self._adr_probe is None and self._wide_practice_fraction > 0 and
         self._episode_rng.random() < self._wide_practice_fraction):
-      width = adr.WIDE_PRACTICE_REACHES * adr.one_kick_reach(
-          adr.REACH_REFERENCE_DISTANCE)
+      width = (min(self._wide_practice_width,
+                   adr.PARAMETERS[adr.PARAMETER_INDEX['ball_lateral']].maximum)
+               if self._wide_practice_width > 0 else
+               adr.WIDE_PRACTICE_REACHES * adr.one_kick_reach(
+                   adr.REACH_REFERENCE_DISTANCE))
       self._adr_values['ball_lateral'] = float(
           self._episode_rng.uniform(-width, width))
       self._wide_practice = True
@@ -898,7 +916,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
             'wide_practice': float(self._wide_practice)}
     for name, value in self._adr_values.items():
       info['adr_' + name] = float(value)
-    if self._probe_newest and self._adr_probe and self._probe_pool:
+    if ((self._probe_newest or self._probe_oldest) and self._adr_probe and
+        self._probe_pool):
       # The pool snapshot that defended this probe (the newest saved).
       info['probe_opponent'] = float(self._adr_values[adr.OPPONENT])
     if self._race:

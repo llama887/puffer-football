@@ -128,6 +128,8 @@ PLAYER_POTENTIAL_FADE_SPEED=${PLAYER_POTENTIAL_FADE_SPEED:-0}
 # ADR_PROBE_OPPONENT=newest (with ADR_PROBE_DEFENCE=pool): every probe is
 # defended by the newest pool snapshot instead of one drawn from the ADR
 # opponent range, which is then never probed; 'range' (the default) draws it.
+# ADR_PROBE_OPPONENT=oldest: probes of every other setting are defended by the
+# oldest snapshot in the opponent range; the opponent setting is still probed.
 # ADR_START_FULL=ball_lateral (comma-separated) starts those settings at
 # their full valid range instead of their start range.
 # LATERAL_SCALING=reach: a training scene's ball_lateral is its y at 0.1 from
@@ -139,7 +141,8 @@ PLAYER_POTENTIAL_FADE_SPEED=${PLAYER_POTENTIAL_FADE_SPEED:-0}
 # the engine's single-step press, ~0.15 of full power; 5 = ~0.63;
 # gfootball/env/kick_hold.py).  WIDE_PRACTICE_FRACTION=f: that share of
 # training episodes draws ball_lateral over +-1.6 one-kick reaches, so balls a
-# single kick cannot score from are practised.
+# single kick cannot score from are practised; WIDE_PRACTICE_WIDTH=w (above 0)
+# draws it over +-w instead (0.36: ball_lateral's whole valid range).
 # POWER_KICKS=1 adds four power-kick actions (full-power kicks) next to the
 # default quick ones, 23 actions instead of 19.
 POWER_KICK_ARGS=(--no-power-kicks)
@@ -166,6 +169,7 @@ ADR_ARGS=("${POWER_KICK_ARGS[@]}" "${FACTORED_ARGS[@]}"
           --directions "${DIRECTIONS:-8}"
           --kick-hold-steps "${KICK_HOLD_STEPS:-1}"
           --wide-practice-fraction "${WIDE_PRACTICE_FRACTION:-0}"
+          --wide-practice-width "${WIDE_PRACTICE_WIDTH:-0}"
           --lateral-scaling "${LATERAL_SCALING:-absolute}"
           --adr-probe-fraction "${ADR_PROBE_FRACTION:-0.2}"
           --adr-buffer-size "${ADR_BUFFER_SIZE:-64}"
