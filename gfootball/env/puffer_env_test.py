@@ -374,6 +374,21 @@ class PufferEnvTest(absltest.TestCase):
       self.assertEqual(env._adr_info()['wide_practice'], 1.0)
     finally:
       env.close()
+    # wide_practice_width: over +- that width instead, clamped to the limit.
+    with self.assertRaisesRegex(ValueError, 'wide_practice_width'):
+      puffer_env.FootballPufferEnv(wide_practice_width=-0.1)
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=3, adr_shared=adr.shared_ranges(),
+        wide_practice_fraction=1.0, wide_practice_width=0.5)
+    try:
+      draws = []
+      for _ in range(40):
+        env.reset()
+        draws.append(env._adr_values['ball_lateral'])
+      self.assertTrue(all(abs(y) <= 0.36 for y in draws))
+      self.assertGreater(max(abs(y) for y in draws), 0.25)
+    finally:
+      env.close()
 
   def test_power_kicks_extend_the_action_space_but_not_the_engine(self):
     """power_kicks adds four actions; a power shot reaches the engine as a
@@ -981,6 +996,83 @@ class PufferEnvTest(absltest.TestCase):
       self.assertEqual(infos[0]['adr_opponent'], 1.0)
       # The next episode (started inside that step) plays snapshot 0.
       np.testing.assert_array_equal(env._defence_actions, np.full(11, 5))
+    finally:
+      env.close()
+
+  def test_newest_opponent_probes_play_the_newest_pool_snapshot(self):
+    """adr_probe_opponent 'newest' (ADR_PROBE_OPPONENT=newest): every pool
+    probe is defended by the newest saved snapshot whatever the opponent
+    range says, reports it as probe_opponent (and adr_opponent), and never
+    pins the opponent setting itself; a new snapshot takes over from the
+    next probe.  'range' (the default) plays the range's snapshot."""
+    import os
+    spaces = SimpleNamespace(
+        single_observation_space=gymnasium.spaces.Box(
+            low=-1, high=1, shape=(115,), dtype=np.float32),
+        single_action_space=gymnasium.spaces.Discrete(19))
+
+    def save_always(action, path):
+      policy = FootballPolicy(spaces, hidden_size=16)
+      with torch.no_grad():
+        policy.actor.weight.zero_()
+        policy.actor.bias.fill_(-50.0)
+        policy.actor.bias[action] = 50.0
+      save_policy_snapshot(policy, path)
+
+    pool = self.create_tempdir('opponents').full_path
+    for index, action in enumerate((5, 9, 7, 3)):
+      save_always(action, os.path.join(pool, puffer_env.opponent_file(index)))
+    shared = adr.shared_ranges()
+    count = adr.shared_opponent_count()
+    count.value = 3
+    ranges = adr.AutomaticDomainRandomization(shared=shared, opponents=count)
+    ranges.set_range(adr.OPPONENT, 0, 0)
+    with self.assertRaisesRegex(ValueError, 'adr_probe_opponent'):
+      puffer_env.FootballPufferEnv(adr_probe_opponent='youngest')
+    for mode, action, index in (('range', 5, None), ('newest', 7, 2.0)):
+      env = puffer_env.FootballPufferEnv(
+          frame_stack=1, seed=11, adr_shared=shared, adr_probe_fraction=1.0,
+          adr_probe_defence='pool', opponent_dir=pool, adr_opponents=count,
+          adr_probe_opponent=mode)
+      try:
+        for _ in range(6):
+          env.reset()
+          np.testing.assert_array_equal(env._defence_actions,
+                                        np.full(11, action))
+          info = env._adr_info()
+          self.assertEqual(info.get('probe_opponent'), index)
+          if index is not None:
+            self.assertEqual(info['adr_opponent'], index)
+            self.assertNotEqual(info['adr_parameter'],
+                                adr.PARAMETER_INDEX[adr.OPPONENT])
+        if mode == 'newest':
+          count.value = 4
+          env.reset()
+          np.testing.assert_array_equal(env._defence_actions, np.full(11, 3))
+          self.assertEqual(env._adr_info()['probe_opponent'], 3.0)
+          count.value = 3
+      finally:
+        env.close()
+    # 'oldest': probes of every other setting play the opponent range's
+    # oldest snapshot (here 1, action 9) and report it; the opponent
+    # setting is still probed, at its own edges (snapshots 1 and 2).
+    ranges.set_range(adr.OPPONENT, 1, 2)
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=11, adr_shared=shared, adr_probe_fraction=1.0,
+        adr_probe_defence='pool', opponent_dir=pool, adr_opponents=count,
+        adr_probe_opponent='oldest')
+    opponent = adr.PARAMETER_INDEX[adr.OPPONENT]
+    try:
+      pinned = set()
+      for _ in range(60):
+        env.reset()
+        info = env._adr_info()
+        if info['adr_parameter'] == opponent:
+          pinned.add(info['adr_opponent'])
+          continue
+        np.testing.assert_array_equal(env._defence_actions, np.full(11, 9))
+        self.assertEqual(info.get('probe_opponent'), 1.0)
+      self.assertEqual(pinned, {1.0, 2.0})
     finally:
       env.close()
 

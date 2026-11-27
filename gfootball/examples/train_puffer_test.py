@@ -2039,6 +2039,34 @@ def test_keeper_waits_is_opt_in_and_training_only():
   assert stats.summary()['outcome/keeper_waited_steps'] == 16.0
 
 
+def test_newest_opponent_probes_are_opt_in_and_need_the_pool():
+  """--adr-probe-opponent newest (ADR_PROBE_OPPONENT=newest) reaches the
+  training envs with pool probes; 'range' is the default; without the
+  pool it is refused.  The ADR line reports the snapshots that defended
+  probes (probe/opponent_*)."""
+  from types import MethodType
+  from gfootball.examples import train_puffer
+  assert build_parser().parse_args([]).adr_probe_opponent == 'range'
+  assert _training_env_kwargs(
+      '--adr-probe-defence', 'pool')['adr_probe_opponent'] == 'range'
+  assert _training_env_kwargs(
+      '--adr-probe-defence', 'pool', '--adr-probe-opponent',
+      'newest')['adr_probe_opponent'] == 'newest'
+  try:
+    _training_env_kwargs('--adr-probe-opponent', 'newest')
+  except ValueError as error:
+    assert 'needs --adr-probe-defence pool' in str(error)
+  else:
+    raise AssertionError('newest opponents without a pool were accepted')
+  trainer = SimpleNamespace(_probe_opponents=[4.0, 6.0, 6.0])
+  take = MethodType(train_puffer.FootballPuffeRL.take_probe_opponents,
+                    trainer)
+  assert take() == {'probe/opponent_probes': 3.0,
+                    'probe/opponent_mean': 16.0 / 3,
+                    'probe/opponent_min': 4.0}
+  assert take() == {}
+
+
 if __name__ == '__main__':
   # At the end of the module so every test above is defined when it runs.
   for name, test in sorted(dict(globals()).items()):
