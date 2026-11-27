@@ -127,9 +127,12 @@ PLAYER_POTENTIAL_FADE_SPEED=${PLAYER_POTENTIAL_FADE_SPEED:-0}
 # it crosses ADR_LOW_THRESHOLD / ADR_HIGH_THRESHOLD.
 # ADR_PROBE_OPPONENT=newest (with ADR_PROBE_DEFENCE=pool): every probe is
 # defended by the newest pool snapshot instead of one drawn from the ADR
-# opponent range, which is then never probed; 'range' (the default) draws it.
-# ADR_PROBE_OPPONENT=oldest: probes of every other setting are defended by the
-# oldest snapshot in the opponent range; the opponent setting is still probed.
+# opponent range, which is then never probed; 'range' draws it.
+# ADR_PROBE_OPPONENT=oldest (the default since 2026-11-26): probes of every
+# other setting are defended by the oldest snapshot in the opponent range;
+# the opponent setting is still probed.  Against a pool-range snapshot
+# every scene edge tallied 20-40% and ball_lateral stalled at +-0.24; with
+# oldest it reached the full +-0.36 without the benchmark dropping (wave 3).
 # ADR_START_FULL=ball_lateral (comma-separated) starts those settings at
 # their full valid range instead of their start range.
 # LATERAL_SCALING=reach: a training scene's ball_lateral is its y at 0.1 from
@@ -181,7 +184,7 @@ ADR_ARGS=("${POWER_KICK_ARGS[@]}" "${FACTORED_ARGS[@]}"
           --adr-patience "${ADR_PATIENCE:-0}"
           --adr-start-full "${ADR_START_FULL:-}"
           --adr-probe-defence "${ADR_PROBE_DEFENCE:-bot}"
-          --adr-probe-opponent "${ADR_PROBE_OPPONENT:-range}"
+          --adr-probe-opponent "${ADR_PROBE_OPPONENT:-oldest}"
           --adr-probe-refresh-interval "${ADR_PROBE_REFRESH_INTERVAL:-1000}"
           --adr-probe-refresh-margin "${ADR_PROBE_REFRESH_MARGIN:-0.1}"
           --opponent-snapshot-interval "${OPPONENT_SNAPSHOT_INTERVAL:-1000}"
