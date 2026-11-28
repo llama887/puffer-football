@@ -43,6 +43,17 @@ whether it ever won the ball, how many outfield defenders were goal-side of
 the ball and how close the nearest defender was while the attack had it.
 With --video-dir every episode is rendered to webm; rendering needs an EGL
 display, which Torch has on GPU nodes but not on the cs6xx CPU nodes.
+
+--keeper-waits plays the training env's KEEPER_WAITS rule: on a loose-ball
+scene the defending keeper is held idle (no button, no direction) until an
+outfield player of either side has the ball.  A 'self' defence reads a
+zero row for the waiting keeper, as the learner does in training; any other
+defence reads its real rows, as the env's frozen defence does.  The bot is
+never held.  Each episode then also records the steps the keeper waited and
+whether it was still waiting when the episode ended.
+--trace-episodes N writes the ball and every player's position for every
+step of the first N episodes to OUTPUT with .trace.json for .json, which
+needs no display (unlike video).
 """
 
 import argparse
@@ -59,6 +70,7 @@ from gfootball.env import kick_hold
 from gfootball.env import episode_outcome
 from gfootball.env import entity_observation
 from gfootball.env import wrappers
+from gfootball.env.puffer_env import FootballPufferEnv
 from gfootball.env.puffer_env import press_engine_directions
 from gfootball.env.puffer_policy import snapshot_action_layout
 from gfootball.examples.train_puffer import ACTION_NAMES
@@ -86,6 +98,31 @@ def bot_difficulty(spec):
   if not 0.0 <= difficulty <= 1.0:
     raise ValueError('bot difficulty must be in [0, 1], got {}'.format(spec))
   return difficulty
+
+
+def defending_keeper_row(views, defend):
+  """The row in `defend` (a slice of the 22 rows) that controls its team's
+  keeper, or None: FootballPufferEnv._defending_keeper_row on the scorer's
+  raw views (each team's own views list its players as left_team)."""
+  for row in range(defend.start, defend.stop):
+    view = views[row]
+    player = int(view['active'])
+    if player >= 0 and int(view['left_team_roles'][player]) == 0:
+      return row
+  return None
+
+
+def trace_frame(view, keeper_waiting):
+  """One step of a --trace-episodes trace from the left team's raw view:
+  ball (x, y, z), owner (team, player; -1 if none), both teams' (x, y)
+  and whether the defending keeper is held."""
+  return {'ball': np.round(np.asarray(view['ball'], float), 3).tolist(),
+          'owner': [int(view['ball_owned_team']),
+                    int(view['ball_owned_player'])],
+          'left': np.round(np.asarray(view['left_team'], float), 3).tolist(),
+          'right': np.round(np.asarray(view['right_team'], float),
+                            3).tolist(),
+          'keeper_waiting': bool(keeper_waiting)}
 
 
 def scene_ranges(scene, log_path):
@@ -222,6 +259,13 @@ def main():
                            'steps, as in training with --kick-hold-steps '
                            '(gfootball/env/kick_hold.py)')
   parser.add_argument('--video-dir', default=None)
+  parser.add_argument('--keeper-waits', action='store_true',
+                      help='hold the defending keeper idle on loose-ball '
+                           'scenes until an outfield player has the ball, '
+                           'as training with KEEPER_WAITS=1 does')
+  parser.add_argument('--trace-episodes', type=int, default=0,
+                      help='write every step of the first N episodes to '
+                           'OUTPUT with .trace.json for .json')
   parser.add_argument('--output', required=True)
   args = parser.parse_args()
   ranges = scene_ranges(args.scene, args.adr_log)
@@ -265,7 +309,9 @@ def main():
   scene_rng = np.random.default_rng([args.seed, 0xad5])
   sticky = np.zeros((22, entity_observation.STICKY_ACTIONS), np.float32)
 
+  self_play = args.defence == 'self'
   episodes = []
+  traces = []
   try:
     for _ in range(args.episodes):
       if pinned:
@@ -290,6 +336,13 @@ def main():
         defending_side.start_episode()
       attacking_left = scene.attacking_left
       attack, defend = match.attack, match.defend
+      # The training env's keeper-waits hold (never against the bot).
+      keeper = (defending_keeper_row(raw, defend)
+                if args.keeper_waits and scene.loose_ball and bot is None
+                else None)
+      waited = 0
+      trace = ([trace_frame(raw[0], keeper is not None)]
+               if len(episodes) < args.trace_episodes else None)
       flip = 1.0 if attacking_left else -1.0
       done, steps, reward = False, 0, 0.0
       regained, goal_side, pressure = False, [], []
@@ -300,6 +353,11 @@ def main():
         views = list(raw) * 2 if bot is not None else raw
         rows = entity_observation.build(views, sticky)
         frames = wrappers.Simple115StateWrapper.convert_observation(views, True)
+        if keeper is not None and self_play:
+          # The learner reads a zero row for its waiting keeper in
+          # training; a frozen defence reads its real rows.
+          rows[keeper] = 0
+          frames[keeper] = 0
         attack_actions = attacking_side.act(
             match.policy_input(rows[attack], 'attack'),
             match.policy_input(frames[attack], 'attack'))
@@ -307,6 +365,11 @@ def main():
             defending_side.act(match.policy_input(rows[defend], 'defence'),
                                match.policy_input(frames[defend], 'defence')))
         pressed, actions, _ = match.step(attack_actions, defence_actions)
+        if keeper is not None:
+          # The waiting keeper: no button, no direction.
+          pressed[keeper] = 0
+          actions[keeper] = 0
+          waited += 1
         first = raw[0]
         ball = np.asarray(first['ball'][:2]) * flip
         defenders = (np.asarray(first['right_team' if attacking_left
@@ -329,13 +392,31 @@ def main():
         reward += last_reward
         outcome.step(raw[0])
         steps += 1
+        if keeper is not None and FootballPufferEnv._outfield_touched(raw[0]):
+          # An outfield player has the ball: the keeper plays from the next
+          # step, as in training.
+          keeper = None
+        if trace is not None:
+          trace.append(trace_frame(raw[0], keeper is not None))
       record = {'scored': reward > 0, 'conceded': reward < 0,
                 'steps': steps, 'regained': regained,
                 'goal_side': float(np.mean(goal_side)) if goal_side else None,
                 'pressure': float(np.mean(pressure)) if pressure else None,
                 'values': values,
+                'loose_ball': bool(scene.loose_ball),
+                'keeper_waited': waited,
+                'keeper_waiting_at_end': keeper is not None,
                 'outcome': outcome.finish(raw[0], last_reward)}
       episodes.append(record)
+      if trace is not None:
+        traces.append({'attacking_left': bool(attacking_left),
+                       'scored': record['scored'],
+                       'conceded': record['conceded'],
+                       'left_roles': np.asarray(
+                           raw[0]['left_team_roles']).astype(int).tolist(),
+                       'right_roles': np.asarray(
+                           raw[0]['right_team_roles']).astype(int).tolist(),
+                       'frames': trace})
       print('EPISODE ' + json.dumps(record), flush=True)
   finally:
     env.close()
@@ -349,6 +430,11 @@ def main():
              'scored': mean('scored'), 'conceded': mean('conceded'),
              'regained': mean('regained'), 'goal_side': mean('goal_side'),
              'pressure': mean('pressure'), 'steps': mean('steps'),
+             'keeper_waits': bool(args.keeper_waits),
+             'keeper_waited': mean('keeper_waited'),
+             'scored_keeper_waiting': float(np.mean([
+                 e['scored'] and e['keeper_waiting_at_end']
+                 for e in episodes])) if episodes else float('nan'),
              'outcome': {
                  key: float(np.mean([e['outcome'][key] for e in episodes
                                      if key in e['outcome']]))
@@ -357,6 +443,9 @@ def main():
   os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
   with open(args.output, 'w') as f:
     json.dump({'summary': summary, 'episodes': episodes}, f)
+  if traces:
+    with open(os.path.splitext(args.output)[0] + '.trace.json', 'w') as f:
+      json.dump({'summary': summary, 'episodes': traces}, f)
   print('SUMMARY ' + json.dumps(summary), flush=True)
 
 
