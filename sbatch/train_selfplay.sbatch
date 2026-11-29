@@ -198,30 +198,37 @@ ADR_ARGS=("${POWER_KICK_ARGS[@]}" "${FACTORED_ARGS[@]}"
 # annealed linearly to TOUCH_REWARD_FLOOR (default 0) at
 # TOUCH_REWARD_ANNEAL_END of the run; 0 is off.  TOUCH_REWARD_TEAM=attack
 # pays the attacking team only (default both).
-# KEEPER_WAITS=1 (the default since the 2026-11-23 screens): training episodes
-# (probes too) that open with a race for a loose ball hold the defending keeper
-# idle, its row hidden from training like any scripted frame, until an outfield
-# player of either side first has the ball; evaluation keeps the keeper free.
-# Over 6 paired seeds (+600M steps from the 4B fine-pool checkpoints) it raised
-# self-play goals at test difficulty 0.5 by 0.081 +- 0.012 and at 1.0 by
-# 0.038 +- 0.008, every seed better, with the bot/fixed benchmark unchanged
-# (+0.007 +- 0.025).  KEEPER_WAITS=0 turns it off.
+# KEEPER_WAITS=1 holds the defending keeper idle, its row hidden from
+# training, in loose-ball races (probes too) until an outfield player first
+# has the ball.  It was the default from the 2026-11-23 screens to this
+# branch: the attack learned never to own the ball and to shoot past the
+# frozen keeper (2026-11-28 replay: 65-77% of self-play goals of
+# keeper-waits-trained policies came while it was still frozen), and its
+# defences conceded more against a live keeper.  Off by default here.
 KEEPER_ARGS=(--no-keeper-waits)
-if [[ ${KEEPER_WAITS:-1} == 1 ]]; then
+if [[ ${KEEPER_WAITS:-0} == 1 ]]; then
   KEEPER_ARGS=(--keeper-waits)
 fi
-# KEEPER_MARGIN=m: training scenes (probes too) count the defending keeper in
-# the race for a loose ball instead of holding it.  The keeper stays on its
-# goal line and plays normally; the nearest attacker starts at least m nearer
-# the ball than the keeper.  Use it with KEEPER_WAITS=0.  Evaluation scenes
-# are unchanged.
-# ADR_HEAD_START_MIN=h raises defender_head_start's lower limit to h, so in
-# every training race the attack starts at least h nearer the ball than the
-# nearest outfield defender.
-if [[ -n ${KEEPER_MARGIN:-} ]]; then
+# KEEPER_MARGIN=m (default 0.10; set it empty to turn it off): training
+# scenes (probes too) count the defending keeper in the race for a loose
+# ball.  The keeper stays on its goal line and plays normally; the nearest
+# attacker starts at least m nearer the ball than the keeper.  Evaluation
+# scenes are unchanged.
+# ADR_HEAD_START_MIN=h (default 0.10; empty: off) raises
+# defender_head_start's lower limit to h, so in every training race the
+# attack starts at least h nearer the ball than the nearest outfield
+# defender.
+# 0.10 from the 2026-11-29 check (self-play of the 4.0B checkpoints on their
+# own ranges, keeper live, 384 episodes per margin): the keeper reached the
+# loose ball first in 19% of races without the margin, 6% at 0.05, 4% at
+# 0.10 and 0.20; 0.20 turned 15% of races into a carrier at the ball, 0.10
+# 2%.
+KEEPER_MARGIN=${KEEPER_MARGIN-0.10}
+ADR_HEAD_START_MIN=${ADR_HEAD_START_MIN-0.10}
+if [[ -n $KEEPER_MARGIN ]]; then
   KEEPER_ARGS+=(--keeper-margin "$KEEPER_MARGIN")
 fi
-if [[ -n ${ADR_HEAD_START_MIN:-} ]]; then
+if [[ -n $ADR_HEAD_START_MIN ]]; then
   KEEPER_ARGS+=(--adr-head-start-min "$ADR_HEAD_START_MIN")
 fi
 TOUCH_ARGS=(--touch-reward "${TOUCH_REWARD:-0}"
