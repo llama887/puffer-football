@@ -9,8 +9,10 @@ carriers stand squarely behind it; the other attackers ring the ball and the
 defence holds its formation, both blended toward real match formations by
 `formation`; then `blockers` goal-side blockers, `attackers_ahead` attackers
 between the ball and the goal, the race for the ball (`fetch_distance`,
-`defender_head_start`) and `held_share` of the outfield players holding a
-direction.  Offside is on once the formation is a real match shape, with
+`defender_head_start`; the keepers stay on their goal lines, and only with
+the config value adr.KEEPER_IN_RACE does the defending keeper count, the
+attacker then starting nearer the ball than it too) and `held_share` of the
+outfield players holding a direction.  Offside is on once the formation is a real match shape, with
 every attacker placed onside.  The config value adr.HELD_DIRECTIONS lists
 the held directions per agent (adr.read_scene); puffer_env presses them on
 the first step, outside training.
@@ -318,23 +320,44 @@ def _defender_reach(fetch, head_start):
   return max(0.03, fetch + head_start)
 
 
+# fetch_distance's minimum: the carrier at the ball, no race.
+_CARRIER_FETCH = adr.PARAMETERS[adr.PARAMETER_INDEX['fetch_distance']].minimum
+
+
+def _attacker_reach(fetch, head_start, keeper, keeper_in_race):
+  """The nearest attacker's distance from the ball: `fetch`, or with the
+  keeper in the race (adr.KEEPER_IN_RACE) at most the defending keeper's
+  distance `keeper` minus `head_start`, so the keeper, which stays on its
+  goal line, starts head_start farther from the ball than the attacker, as
+  the nearest outfield defender does.  Never under _CARRIER_FETCH: a ball
+  that close to the keeper starts at the carrier's feet."""
+  if not keeper_in_race:
+    return fetch
+  return max(_CARRIER_FETCH, min(fetch, keeper - head_start))
+
+
 def _race_record(spaced, roles, ball_x, ball_y, direction, fetch, head_start,
-                 reached):
+                 reached, requested_fetch=None):
   """The race as requested and as built (adr.RACE): the nearest attacker's
   and nearest outfield defender's distances from the ball after every
   adjustment (overlap relaxation, onside), the defending keeper's (it stands
   on the goal line it defends, (direction, 0)), and whether the race is
   feasible: both nearest players were placed at their distances and stayed
-  within adr.RACE_TOLERANCE of them."""
+  within adr.RACE_TOLERANCE of them.  `fetch` is the attacker's requested
+  distance; `requested_fetch` the fetch_distance setting when the keeper
+  shortened it (_attacker_reach), recorded with 'fetch_capped'."""
   distance = lambda point: math.hypot(point[0] - ball_x, point[1] - ball_y)
   attacker = min(distance(point) for point, role in zip(spaced, roles)
                  if role == 'attacker')
   defender = min(distance(point) for point, role in zip(spaced, roles)
                  if role != 'attacker')
   requested_defender = _defender_reach(fetch, head_start)
+  requested_fetch = fetch if requested_fetch is None else requested_fetch
   return {
       'requested_attacker': fetch,
       'requested_defender': requested_defender,
+      'requested_fetch': requested_fetch,
+      'fetch_capped': bool(fetch < requested_fetch - 1e-9),
       'attacker': attacker,
       'defender': defender,
       'keeper': math.hypot(direction - ball_x, ball_y),
@@ -421,8 +444,13 @@ def build_scenario(builder):
                     _chance_count(float(settings['attackers_ahead']), rng))
   ahead = (_place_attackers_ahead(positions, roles, ball_x, ball_y, direction,
                         ahead_count, rng) if ahead_count else [])
-  fetch = float(settings['fetch_distance'])
+  requested_fetch = float(settings['fetch_distance'])
   head_start = float(settings['defender_head_start'])
+  # With the keeper in the race (adr.KEEPER_IN_RACE, training scenes) the
+  # attacker starts nearer the ball than the defending keeper too.
+  fetch = _attacker_reach(requested_fetch, head_start,
+                          math.hypot(direction - ball_x, ball_y),
+                          bool(values.get(adr.KEEPER_IN_RACE, False)))
   reached = _race_for_the_ball(positions, roles, ball_x, ball_y, fetch,
                                head_start, rng)
   held = [0] * 22
@@ -431,7 +459,7 @@ def build_scenario(builder):
     if rng.random() < held_share:
       held[(0 if row[0] == Team.e_Left else 11) + row[1]] = rng.choice(
           _DIRECTION_ACTIONS)
-  racing = float(settings['fetch_distance']) > 0.035
+  racing = fetch > 0.035
   values[adr.LOOSE_BALL] = racing
   values[adr.HELD_DIRECTIONS] = held
   spaced = _separate([tuple(p) for p in positions])
@@ -440,7 +468,8 @@ def build_scenario(builder):
     _keep_attackers_ahead(spaced, roles, [] if racing else ahead, ball_x, ball_y,
                       direction, lane=not racing)
   values[adr.RACE] = _race_record(spaced, roles, ball_x, ball_y, direction,
-                                  fetch, head_start, reached)
+                                  fetch, head_start, reached,
+                                  requested_fetch=requested_fetch)
   for team in (Team.e_Left, Team.e_Right):
     builder.SetTeam(team)
     for index, (_, _, role) in enumerate(_FORMATION):

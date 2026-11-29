@@ -72,6 +72,18 @@ LOOSE_BALL = 'loose_ball'
 # player up to about a player-width, 0.025); ADR does not count such probes.
 RACE = 'race'
 RACE_TOLERANCE = 0.03
+# Optional config value: True counts the defending keeper in the race for a
+# loose ball (KEEPER_IN_RACE, training scenes only).  The keeper stays on its
+# goal line, so the nearest attacker starts no farther from the ball than
+# the keeper's distance minus defender_head_start (and no nearer than the
+# carrier's fetch_distance minimum): with a head start above 0 the attack is
+# nearer the ball than every defender, keeper included.  The race record
+# then also says whether fetch_distance had to be shortened
+# ('fetch_capped'); a fetch_distance probe whose race was shortened did not
+# test its edge, and the trainer drops it like an infeasible one.  Unset or
+# False, the keeper is ignored (the evaluation scenes, and every run before
+# 2026-11-29).
+KEEPER_IN_RACE = 'keeper_in_race'
 # Optional config value: the engine AI's skill (0-1) for the defending team,
 # the built-in bot (ADR probes and scripts/attack_vs_defence.py).  The
 # engine also scales every player's stats on a team by its difficulty, so
@@ -261,7 +273,23 @@ class AutomaticDomainRandomization:
   def __init__(self, shared=None, buffer_size=64, low_threshold=0.3,
                high_threshold=0.6, rule='absolute', significance=0.05,
                min_improvement=0.15, patience=0, opponents=None,
-               recency=3.0, generations=None):
+               recency=3.0, generations=None, minimums=None):
+    # minimums: {setting name: raised lower limit}, e.g. a floor on
+    # defender_head_start (--adr-head-start-min) so the attack always starts
+    # nearer a loose ball.  The setting's low edge never moves below it, its
+    # start range is raised to it, and enforce_minimums lifts ranges
+    # already below it.  Only this randomizer's decisions use it:
+    # set_difficulty keeps the valid limits, so evaluation scenes stay the
+    # same for every run.
+    self._minimums = {}
+    for name, value in (minimums or {}).items():
+      if name not in PARAMETER_INDEX or name == OPPONENT:
+        raise ValueError('cannot raise the minimum of {!r}'.format(name))
+      parameter = PARAMETERS[PARAMETER_INDEX[name]]
+      if not parameter.minimum <= float(value) <= parameter.maximum:
+        raise ValueError('{} minimum must lie in [{}, {}]'.format(
+            name, parameter.minimum, parameter.maximum))
+      self._minimums[PARAMETER_INDEX[name]] = float(value)
     if not 0 <= low_threshold < high_threshold <= 1:
       raise ValueError('need 0 <= low_threshold < high_threshold <= 1')
     if buffer_size < 1:
@@ -331,14 +359,47 @@ class AutomaticDomainRandomization:
               else 0.0)
     return parameter.maximum
 
+  def _minimum(self, index):
+    """A setting's lower limit: its `minimum`, or the raised one this
+    randomizer was given (`minimums`)."""
+    return max(PARAMETERS[index].minimum,
+               self._minimums.get(index, PARAMETERS[index].minimum))
+
+  def _start_range(self, index):
+    """The setting's start range, raised to its lower limit (`minimums`)."""
+    start_low, start_high = PARAMETERS[index].start_range
+    floor = self._minimum(index)
+    return max(start_low, floor), max(start_high, floor)
+
+  def enforce_minimums(self):
+    """Lift every range that reaches below its raised lower limit
+    (`minimums`) up to it: a start range, or ranges resumed from a run
+    without the limit.  A lifted edge starts its next generation, so probes
+    sampled before are dropped.  Returns the names of the settings lifted."""
+    lifted = []
+    for index in sorted(self._minimums):
+      floor = self._minimum(index)
+      low, high = self._ranges[index]
+      if low >= floor:
+        continue
+      self._ranges[index] = (floor, max(high, floor))
+      self._generations[index][LOWER] += 1
+      if high < floor:
+        self._generations[index][UPPER] += 1
+      lifted.append(PARAMETERS[index].name)
+    return lifted
+
   def set_range(self, name, low, high):
-    """Set one range directly (tests and restarts), clamped to its limits."""
-    parameter = PARAMETERS[PARAMETER_INDEX[name]]
-    low = max(parameter.minimum, float(low))
-    high = min(self._maximum(PARAMETER_INDEX[name]), float(high))
+    """Set one range directly (tests and restarts), clamped to its limits.
+    A range wholly below a raised lower limit (`minimums`) becomes that
+    limit."""
+    index = PARAMETER_INDEX[name]
+    low = max(PARAMETERS[index].minimum, float(low))
+    high = min(self._maximum(index), float(high))
     if low > high:
       raise ValueError('low must not exceed high')
-    self._ranges[PARAMETER_INDEX[name]] = (low, high)
+    floor = self._minimum(index)
+    self._ranges[index] = (max(low, floor), max(high, floor))
 
   def set_difficulty(self, difficulty):
     """Fix every range at a test difficulty, for evaluation scenes.
@@ -529,7 +590,7 @@ class AutomaticDomainRandomization:
     starts the edge's next generation (after the range is written, so a
     worker that reads the new generation also reads the new range)."""
     parameter = PARAMETERS[index]
-    start_low, start_high = parameter.start_range
+    start_low, start_high = self._start_range(index)
     low, high = self._ranges[index]
     # Moving in stops at the start range; an edge already inside it (set by
     # hand or loaded from an older run) stays put rather than jump out.
@@ -537,7 +598,7 @@ class AutomaticDomainRandomization:
       high = (min(self._maximum(index), high + parameter.step) if outward
               else max(low, min(high, start_high), high - parameter.step))
     else:
-      low = (max(parameter.minimum, low - parameter.step) if outward
+      low = (max(self._minimum(index), low - parameter.step) if outward
              else min(high, max(low, start_low), low + parameter.step))
     moved = (low, high) != tuple(self._ranges[index])
     self._ranges[index] = (low, high)

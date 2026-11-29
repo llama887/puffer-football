@@ -610,6 +610,51 @@ def test_infeasible_probes_are_counted_apart_from_the_tallies():
   assert randomizer.metrics()['adr/probes_recorded'] == 2
 
 
+def test_a_raised_minimum_floors_a_range():
+  """minimums (--adr-head-start-min): enforce_minimums lifts a range below
+  the floor (the start range, or one resumed from a run without it) and
+  starts its edges' next generation; set_range clamps to the floor; the
+  low edge never moves below it and the high edge moves in no further
+  than it; evaluation difficulties keep the valid limits; other settings
+  are untouched."""
+  index = adr.PARAMETER_INDEX['defender_head_start']
+  randomizer = _fresh(buffer_size=2, minimums={'defender_head_start': 0.1})
+  start = adr.PARAMETERS[index].start
+  assert list(randomizer.ranges()[index]) == [start, start]
+  assert randomizer.enforce_minimums() == ['defender_head_start']
+  assert list(randomizer.ranges()[index]) == [0.1, 0.1]
+  assert randomizer.generation(index, adr.LOWER) == 1
+  assert randomizer.generation(index, adr.UPPER) == 1
+  assert randomizer.enforce_minimums() == []
+  randomizer.set_range('defender_head_start', -0.5, 0.5)
+  assert list(randomizer.ranges()[index]) == [0.1, 0.5]
+  randomizer.set_range('defender_head_start', -0.5, -0.2)
+  assert list(randomizer.ranges()[index]) == [0.1, 0.1]
+  randomizer.set_range('defender_head_start', 0.1, 0.3)
+  for _ in range(4):
+    randomizer.record(index, adr.LOWER, 1)
+  assert randomizer.ranges()[index][0] == 0.1
+  for _ in range(20):
+    randomizer.record(index, adr.UPPER, 0)
+  assert abs(randomizer.ranges()[index][1] - 0.1) < 1e-9
+  other = adr.PARAMETER_INDEX['blockers']
+  assert list(randomizer.ranges()[other]) == [adr.PARAMETERS[other].start] * 2
+  randomizer.set_difficulty(1.0)
+  assert randomizer.ranges()[index][0] == adr.PARAMETERS[index].minimum
+  # Without minimums nothing changes.
+  plain = _fresh()
+  assert plain.enforce_minimums() == []
+  plain.set_range('defender_head_start', -0.5, 0.5)
+  assert list(plain.ranges()[index]) == [-0.5, 0.5]
+  for bad in ({'opponent': 0.0}, {'no_such_setting': 0.0},
+              {'defender_head_start': 0.9}):
+    try:
+      _fresh(minimums=bad)
+    except ValueError:
+      continue
+    raise AssertionError('accepted {}'.format(bad))
+
+
 def test_results_from_an_edge_that_has_moved_since_are_dropped():
   """Astra B6, two workers: both sample ball_lateral's upper edge at 0.18.
   Worker A's results fill a tally that moves the edge to 0.20; worker B's

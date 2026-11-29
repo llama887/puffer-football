@@ -345,7 +345,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                wide_practice_fraction=0.0, wide_practice_width=0.0,
                power_kicks=False,
                directions=8, factored_actions=False,
-               keeper_waits=False,
+               keeper_waits=False, keeper_in_race=False,
                adr_probe_opponent='range'):
     if touch_scale is not None and observation != 'entities':
       raise ValueError('the touch reward needs entity observations')
@@ -364,6 +364,12 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     if keeper_waits and observation != 'entities':
       raise ValueError('keeper_waits needs entity observations')
     self._keeper_waits = bool(keeper_waits)
+    # keeper_in_race (KEEPER_IN_RACE): the scenario counts the defending
+    # keeper in the race for a loose ball (adr.KEEPER_IN_RACE), so the
+    # attack starts nearer the ball than every defender whenever the head
+    # start is above 0, and the keeper plays every step.  Training envs
+    # only: evaluation pools keep the scenes every earlier run was scored on.
+    self._keeper_in_race = bool(keeper_in_race)
     self._keeper_row = None
     self._keeper_waited = 0
     # Whether the touch reward paid an attacking row this step.
@@ -644,6 +650,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     }
     if self._lateral_scaling != 'absolute':
       options[adr.LATERAL_SCALING] = self._lateral_scaling
+    if self._keeper_in_race:
+      options[adr.KEEPER_IN_RACE] = True
     if bot:
       options[adr.ATTACKING_TEAM] = 'left'
     elif self._attacking_team is not None:
@@ -908,7 +916,9 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     sampled (-1 if none or not shared), every setting it was played with
     and its race for the ball as requested and as built (adr.RACE:
     race_feasible, race_<attacker|defender>_distance and
-    race_requested_<attacker|defender>, race_keeper_distance)."""
+    race_requested_<attacker|defender>, race_keeper_distance and
+    race_fetch_capped, whether the keeper shortened fetch_distance:
+    adr.KEEPER_IN_RACE)."""
     index, edge = self._adr_probe if self._adr_probe else (-1, -1)
     info = {'adr_probe': float(self._adr_probe is not None),
             'adr_parameter': float(index), 'adr_edge': float(edge),
@@ -927,6 +937,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
         info['race_requested_' + name] = float(
             self._race['requested_' + name])
       info['race_keeper_distance'] = float(self._race['keeper'])
+      info['race_fetch_capped'] = float(
+          self._race.get('fetch_capped', False))
     return info
 
   def _from_engine(self, observations):

@@ -1240,6 +1240,14 @@ class Evaluator:
       pool.close()
 
 
+def adr_range_minimums(args):
+  """The raised ADR lower limits the flags ask for ({} for none):
+  --adr-head-start-min raises defender_head_start's."""
+  if args.adr_head_start_min is None:
+    return {}
+  return {'defender_head_start': float(args.adr_head_start_min)}
+
+
 def record_adr_probes(randomizer, infos):
   """Feed every finished ADR probe episode in `infos` to the randomizer.
 
@@ -1248,16 +1256,21 @@ def record_adr_probes(randomizer, infos):
   edge that has moved since is dropped), whether the attack scored against
   the probe defence and whether its race for the ball was feasible
   (race_feasible; infeasible probes are counted apart from the tallies);
-  other episodes are skipped.  Returns how many probes went into the
+  other episodes are skipped.  A fetch_distance probe whose fetch the
+  keeper shortened (race_fetch_capped, --keeper-in-race) did not test its
+  edge and counts as infeasible.  Returns how many probes went into the
   tallies.
   """
   before = randomizer.recorded
+  fetch = adr.PARAMETER_INDEX['fetch_distance']
   for info in infos:
     if info.get('adr_probe'):
       generation = info.get('adr_generation')
-      randomizer.record(int(info['adr_parameter']), int(info['adr_edge']),
-                        info['success'],
-                        feasible=bool(info.get('race_feasible', 1.0)),
+      index = int(info['adr_parameter'])
+      feasible = bool(info.get('race_feasible', 1.0)) and not (
+          index == fetch and info.get('race_fetch_capped', 0.0))
+      randomizer.record(index, int(info['adr_edge']), info['success'],
+                        feasible=feasible,
                         generation=(None if generation is None
                                     else int(generation)))
   return randomizer.recorded - before
@@ -1412,7 +1425,9 @@ class OutcomeStats:
         still owned 5 steps later; outcome/attack_recovery_still_steps the
         mean still steps before a recovery;
     outcome/race_infeasible_rate  share of episodes whose race for the ball
-        could not be built as requested (adr.RACE).
+        could not be built as requested (adr.RACE);
+        outcome/race_fetch_capped_rate (with --keeper-in-race) the share
+        whose fetch distance the keeper shortened.
 
   Every field is also in the episode infos, which the trainer's stats log.
   touch/per_episode stays the count of touch payments.
@@ -1463,6 +1478,12 @@ class OutcomeStats:
     metrics['outcome/race_infeasible_rate'] = mean(
         1.0 - float(row['race_feasible']) for row in rows
         if 'race_feasible' in row)
+    capped = [float(row['race_fetch_capped']) for row in rows
+              if 'race_fetch_capped' in row]
+    if capped:
+      # KEEPER_IN_RACE: share of episodes whose fetch distance the keeper
+      # shortened.
+      metrics['outcome/race_fetch_capped_rate'] = mean(capped)
     waited = [row['keeper_waited_steps'] for row in loose
               if 'keeper_waited_steps' in row]
     if waited:
@@ -1874,6 +1895,24 @@ def build_parser():
                            'until an outfield player of either side first '
                            'has the ball (needs entity observations); '
                            'evaluation keeps the keeper free')
+  parser.add_argument('--keeper-in-race',
+                      action=argparse.BooleanOptionalAction, default=False,
+                      help='training scenes (probes included) count the '
+                           'defending keeper in the race for a loose ball: '
+                           'the nearest attacker starts no farther from the '
+                           'ball than the keeper minus the head start '
+                           '(adr.KEEPER_IN_RACE); the keeper plays normally. '
+                           'A fetch_distance probe the keeper shortened is '
+                           'dropped like an infeasible race.  Evaluation '
+                           'scenes are unchanged')
+  parser.add_argument('--adr-head-start-min', type=float, default=None,
+                      help='raise defender_head_start\'s lower limit to '
+                           'this (e.g. 0.1): every training race then gives '
+                           'the attack this head start or more over the '
+                           'nearest outfield defender (and, with '
+                           '--keeper-in-race, the keeper); resumed ranges '
+                           'below it are lifted.  Evaluation scenes keep '
+                           'the valid limits')
   parser.add_argument('--adr-probe-opponent', default='range',
                       choices=PROBE_OPPONENTS,
                       help='with --adr-probe-defence pool: which snapshot '
@@ -2124,6 +2163,8 @@ def main():
                      "run's opponents directory in --resume-state")
   if args.keeper_waits and args.observation != 'entities':
     raise ValueError('--keeper-waits needs --observation entities')
+  # Checks --adr-head-start-min before any env worker starts.
+  adr.AutomaticDomainRandomization(minimums=adr_range_minimums(args))
   touch_scale = None
   if args.touch_reward:
     if not 0 < args.touch_reward_anneal_end <= 1:
@@ -2156,6 +2197,7 @@ def main():
       adr_opponents=opponent_pool and opponent_pool.count,
       adr_opponent_recency=args.opponent_recency,
       keeper_waits=args.keeper_waits,
+      keeper_in_race=args.keeper_in_race,
       adr_probe_opponent=args.adr_probe_opponent,
       fetch_reward=args.fetch_reward,
       touch_scale=touch_scale,
@@ -2222,6 +2264,8 @@ def main():
       'touch_reward_floor': args.touch_reward_floor,
       'touch_reward_team': args.touch_reward_team,
       'keeper_waits': args.keeper_waits,
+      'keeper_in_race': args.keeper_in_race,
+      'adr_head_start_min': args.adr_head_start_min,
       'resume_state': args.resume_state,
       'bot_check_interval': args.bot_check_interval,
       'bot_check_episodes': args.bot_check_episodes,
@@ -2256,6 +2300,17 @@ def main():
     adr.AutomaticDomainRandomization(
         shared=adr_shared, opponents=opponent_pool and opponent_pool.count
     ).load_metrics(resume['adr'])
+  # --adr-head-start-min: lift the head-start range to its floor (from the
+  # start range or a resumed one) before any episode samples it.
+  adr_minimums = adr_range_minimums(args)
+  if adr_minimums:
+    lifted = adr.AutomaticDomainRandomization(
+        shared=adr_shared, opponents=opponent_pool and opponent_pool.count,
+        generations=adr_generations, minimums=adr_minimums
+    ).enforce_minimums()
+    print('ADR minimums {} (lifted: {})'.format(
+        json.dumps(adr_minimums, sort_keys=True), ', '.join(lifted) or 'none'),
+          flush=True)
   logger = None
   if args.wandb:
     logger = pufferl.WandbLogger({
@@ -2278,7 +2333,8 @@ def main():
       rule=args.adr_rule, significance=args.adr_significance,
       min_improvement=args.adr_min_improvement, patience=args.adr_patience,
       opponents=opponent_pool and opponent_pool.count,
-      recency=args.opponent_recency, generations=adr_generations)
+      recency=args.opponent_recency, generations=adr_generations,
+      minimums=adr_minimums)
   if resume is not None:
     resume_trainer(trainer, resume)
   filler = None

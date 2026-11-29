@@ -210,6 +210,20 @@ KEEPER_ARGS=(--no-keeper-waits)
 if [[ ${KEEPER_WAITS:-1} == 1 ]]; then
   KEEPER_ARGS=(--keeper-waits)
 fi
+# KEEPER_IN_RACE=1: training scenes (probes too) count the defending keeper
+# in the race for a loose ball instead of holding it.  The keeper stays on
+# its goal line and plays normally; the nearest attacker starts no farther
+# from the ball than the keeper minus the head start.  Use it with
+# KEEPER_WAITS=0.  Evaluation scenes are unchanged.
+# ADR_HEAD_START_MIN=h raises defender_head_start's lower limit to h, so in
+# every training race the attack starts at least h nearer the ball than the
+# nearest outfield defender (and, with KEEPER_IN_RACE=1, the keeper).
+if [[ ${KEEPER_IN_RACE:-0} == 1 ]]; then
+  KEEPER_ARGS+=(--keeper-in-race)
+fi
+if [[ -n ${ADR_HEAD_START_MIN:-} ]]; then
+  KEEPER_ARGS+=(--adr-head-start-min "$ADR_HEAD_START_MIN")
+fi
 TOUCH_ARGS=(--touch-reward "${TOUCH_REWARD:-0}"
             --touch-reward-anneal-end "${TOUCH_REWARD_ANNEAL_END:-0.8}"
             --touch-reward-floor "${TOUCH_REWARD_FLOOR:-0}"

@@ -1856,6 +1856,39 @@ def test_probes_with_an_infeasible_race_stay_out_of_the_tallies():
   assert randomizer.ranges()[index][1] > adr.PARAMETERS[index].start
 
 
+def test_fetch_probes_the_keeper_shortened_stay_out_of_the_tallies():
+  """--keeper-in-race: a fetch_distance probe whose fetch the keeper
+  shortened (race_fetch_capped 1) did not test its edge and is counted as
+  infeasible; a shortened race still counts for any other setting's probe,
+  and infos without the flag count as before."""
+  from gfootball import adr
+  from gfootball.examples.train_puffer import record_adr_probes
+  randomizer = adr.AutomaticDomainRandomization(buffer_size=2)
+  fetch = adr.PARAMETER_INDEX['fetch_distance']
+  probe = {'adr_probe': 1.0, 'adr_parameter': float(fetch),
+           'adr_edge': float(adr.UPPER), 'success': 1.0,
+           'race_feasible': 1.0}
+  capped = dict(probe, race_fetch_capped=1.0)
+  assert record_adr_probes(randomizer, [capped, capped]) == 0
+  assert randomizer.metrics()['adr/fetch_distance/high_infeasible'] == 2
+  assert randomizer.ranges()[fetch][1] == adr.PARAMETERS[fetch].start
+  assert record_adr_probes(randomizer, [
+      dict(probe, race_fetch_capped=0.0), probe]) == 2
+  assert randomizer.ranges()[fetch][1] > adr.PARAMETERS[fetch].start
+  blockers = adr.PARAMETER_INDEX['blockers']
+  assert record_adr_probes(randomizer, [
+      dict(capped, adr_parameter=float(blockers))]) == 1
+
+
+def test_head_start_floor_flag_raises_the_minimum():
+  """--adr-head-start-min becomes a raised defender_head_start minimum; no
+  flag, none."""
+  from gfootball.examples.train_puffer import adr_range_minimums
+  assert adr_range_minimums(SimpleNamespace(adr_head_start_min=None)) == {}
+  assert adr_range_minimums(SimpleNamespace(adr_head_start_min=0.1)) == {
+      'defender_head_start': 0.1}
+
+
 def test_probe_results_from_an_older_generation_are_dropped():
   """Probe infos carry their edge's generation (adr_generation): once the
   edge has moved, results sampled before the move are dropped and counted
