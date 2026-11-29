@@ -202,6 +202,48 @@ def test_an_opening_hides_every_learner_row_and_presses_only_the_script():
     np.testing.assert_array_equal(actions, np.full(22, shots[0]))
 
 
+def test_races_split_into_attack_first_and_defender_first():
+  """attack_first: the nearest attacker nearer the ball than both the
+  nearest outfield defender and the defending keeper.  race_split reports
+  each kind apart, first owners over loose-ball starts only."""
+  race = {'attacker': 0.2, 'defender': 0.3, 'keeper': 0.25}
+  assert attack_vs_defence.attack_first(race)
+  assert not attack_vs_defence.attack_first(dict(race, keeper=0.15))
+  assert not attack_vs_defence.attack_first(dict(race, defender=0.1))
+  assert attack_vs_defence.attack_first(None) is None
+
+  def episode(first, scored, loose_owner=None):
+    outcome = {}
+    if loose_owner:
+      outcome = {'first_owner_step': 3.0}
+      for who in ('attacker', 'defender', 'keeper', 'attack_keeper', 'none'):
+        outcome['first_owner_' + who] = float(who == loose_owner)
+    return {'attack_first': first, 'scored': scored, 'regained': not scored,
+            'outcome': outcome}
+
+  split = attack_vs_defence.race_split([
+      episode(True, True, 'attacker'), episode(True, False),
+      episode(False, False, 'keeper'), episode(None, True)])
+  first, other = split['attack_first'], split['defender_first']
+  assert (first['episodes'], other['episodes']) == (2, 1)
+  assert abs(first['share'] - 2 / 3) < 1e-9
+  assert first['scored'] == 0.5 and other['scored'] == 0.0
+  assert first['loose_episodes'] == 1
+  assert first['first_owner_attacker'] == 1.0
+  assert other['first_owner_keeper'] == 1.0
+
+
+def test_head_start_floor_lifts_the_scene_ranges():
+  """--head-start-min lifts defender_head_start in every kind of scene
+  range; without it the ranges are as before."""
+  index = adr.PARAMETER_INDEX['defender_head_start']
+  for scene in ('adr:difficulty:1.0', 'adr:start', 'adr:full'):
+    plain = attack_vs_defence.scene_ranges(scene, None).ranges()[index]
+    floored = attack_vs_defence.scene_ranges(scene, None, 0.1).ranges()[index]
+    assert floored[0] == max(plain[0], 0.1), (scene, plain, floored)
+    assert floored[1] == max(plain[1], 0.1), (scene, plain, floored)
+
+
 if __name__ == '__main__':
   for name, test in sorted(dict(globals()).items()):
     if name.startswith('test_'):

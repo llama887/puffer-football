@@ -54,6 +54,17 @@ whether it was still waiting when the episode ended.
 --trace-episodes N writes the ball and every player's position for every
 step of the first N episodes to OUTPUT with .trace.json for .json, which
 needs no display (unlike video).
+--keeper-in-race builds the scenes as training with KEEPER_IN_RACE=1 does
+(adr.KEEPER_IN_RACE: the defending keeper counts in the race for a loose
+ball), and --head-start-min H raises defender_head_start's lower limit to H
+in the scene ranges (training's ADR_HEAD_START_MIN); the default benchmark
+uses neither, so its scenes stay those every earlier run was scored on.
+
+Every episode records its race for the ball as built (adr.RACE) and
+whether it was attack-first: the nearest attacker nearer the ball than the
+nearest outfield defender and the defending keeper.  The summary's `split`
+gives the goal rate, regains and first owners for attack-first and
+defender-first scenes apart.
 """
 
 import argparse
@@ -125,15 +136,52 @@ def trace_frame(view, keeper_waiting):
           'keeper_waiting': bool(keeper_waiting)}
 
 
-def scene_ranges(scene, log_path):
+def attack_first(race):
+  """Whether a scene's race for the ball (adr.RACE) puts the nearest
+  attacker nearer the ball than the nearest outfield defender and the
+  defending keeper; None without a race record."""
+  if not race:
+    return None
+  return bool(race['attacker'] < min(race['defender'], race['keeper']))
+
+
+def race_split(episodes):
+  """Per kind of scene ('attack_first', 'defender_first'): how many
+  episodes, their share, the attack's goal rate, how often the defence won
+  the ball, and on loose-ball starts who reached the ball first."""
+  split = {}
+  known = [e for e in episodes if e.get('attack_first') is not None]
+  for name, first in (('attack_first', True), ('defender_first', False)):
+    group = [e for e in known if e['attack_first'] == first]
+    loose = [e for e in group if 'first_owner_step' in e['outcome']]
+    entry = {'episodes': len(group),
+             'share': len(group) / len(known) if known else float('nan'),
+             'scored': (float(np.mean([e['scored'] for e in group]))
+                        if group else float('nan')),
+             'regained': (float(np.mean([e['regained'] for e in group]))
+                          if group else float('nan')),
+             'loose_episodes': len(loose)}
+    for who in episode_outcome.FIRST_OWNERS:
+      entry['first_owner_' + who] = (
+          float(np.mean([e['outcome']['first_owner_' + who]
+                         for e in loose])) if loose else float('nan'))
+    split[name] = entry
+  return split
+
+
+def scene_ranges(scene, log_path, head_start_min=None):
   """The ADR ranges a --scene draws its episodes from.
 
   A test difficulty's ranges, the start values (points), or for full and
   pin scenes every setting's valid limits, or with --adr-log the ranges of
   that training log's last `ADR {json}` line.  Any other scene is refused,
   so a misspelt or retired one (level:L) never quietly plays full ranges.
+  `head_start_min` then lifts defender_head_start's range to that floor
+  (--head-start-min), as training's ADR_HEAD_START_MIN does.
   """
-  randomizer = adr.AutomaticDomainRandomization()
+  randomizer = adr.AutomaticDomainRandomization(
+      minimums=(None if head_start_min is None else
+                {'defender_head_start': float(head_start_min)}))
   kind = scene.split(':')
   parts = {'difficulty': 3, 'start': 2, 'full': 2, 'pin': 4}
   if kind[0] != 'adr' or len(kind) < 2 or parts.get(kind[1]) != len(kind):
@@ -148,6 +196,7 @@ def scene_ranges(scene, log_path):
       randomizer.load_metrics(json.loads(lines[-1][4:]))
     else:
       randomizer.set_difficulty(1.0)
+  randomizer.enforce_minimums()
   return randomizer
 
 
@@ -266,9 +315,17 @@ def main():
   parser.add_argument('--trace-episodes', type=int, default=0,
                       help='write every step of the first N episodes to '
                            'OUTPUT with .trace.json for .json')
+  parser.add_argument('--keeper-in-race', action='store_true',
+                      help='count the defending keeper in the race for a '
+                           'loose ball, as training with KEEPER_IN_RACE=1 '
+                           'does (adr.KEEPER_IN_RACE)')
+  parser.add_argument('--head-start-min', type=float, default=None,
+                      help='raise defender_head_start\'s lower limit in the '
+                           'scene ranges to this, as training with '
+                           'ADR_HEAD_START_MIN does')
   parser.add_argument('--output', required=True)
   args = parser.parse_args()
-  ranges = scene_ranges(args.scene, args.adr_log)
+  ranges = scene_ranges(args.scene, args.adr_log, args.head_start_min)
   pinned = args.scene.split(':')[2:] if ':pin:' in args.scene else None
   video = args.video_dir is not None
   bot = bot_difficulty(args.defence)
@@ -282,6 +339,8 @@ def main():
   if bot is not None:
     options[adr.BOT_DIFFICULTY] = bot
     options[adr.ATTACKING_TEAM] = 'left'
+  if args.keeper_in_race:
+    options[adr.KEEPER_IN_RACE] = True
   if video:
     options.update({'display_game_stats': True, 'render_resolution_x': 1280,
                     'render_resolution_y': 720, 'video_format': 'webm'})
@@ -403,6 +462,8 @@ def main():
                 'goal_side': float(np.mean(goal_side)) if goal_side else None,
                 'pressure': float(np.mean(pressure)) if pressure else None,
                 'values': values,
+                'race': scene.race,
+                'attack_first': attack_first(scene.race),
                 'loose_ball': bool(scene.loose_ball),
                 'keeper_waited': waited,
                 'keeper_waiting_at_end': keeper is not None,
@@ -431,6 +492,9 @@ def main():
              'regained': mean('regained'), 'goal_side': mean('goal_side'),
              'pressure': mean('pressure'), 'steps': mean('steps'),
              'keeper_waits': bool(args.keeper_waits),
+             'keeper_in_race': bool(args.keeper_in_race),
+             'head_start_min': args.head_start_min,
+             'split': race_split(episodes),
              'keeper_waited': mean('keeper_waited'),
              'scored_keeper_waiting': float(np.mean([
                  e['scored'] and e['keeper_waiting_at_end']
