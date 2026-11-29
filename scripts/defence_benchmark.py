@@ -18,7 +18,7 @@ attacks on the same scenes, so candidates from any run compare directly.
 Candidates and references are NAME=PATH pairs.  Keep the references the
 same for every comparison: they define the benchmark.  Scenes are the
 evaluation difficulties' (adr:difficulty:D) with the keeper free and no
-keeper-in-race, exactly the attack benchmark's, and the sbatch's SEED (4242
+keeper margin, exactly the attack benchmark's, and the sbatch's SEED (4242
 by default) fixes them, so every candidate meets the same scenes.  A
 candidate that is also a reference plays its own attack; leave it out of
 comparisons or accept that.

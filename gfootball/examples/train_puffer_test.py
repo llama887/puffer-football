@@ -1857,7 +1857,7 @@ def test_probes_with_an_infeasible_race_stay_out_of_the_tallies():
 
 
 def test_fetch_probes_the_keeper_shortened_stay_out_of_the_tallies():
-  """--keeper-in-race: a fetch_distance probe whose fetch the keeper
+  """--keeper-margin: a fetch_distance probe whose fetch the keeper
   shortened (race_fetch_capped 1) did not test its edge and is counted as
   infeasible; a shortened race still counts for any other setting's probe,
   and infos without the flag count as before."""

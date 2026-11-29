@@ -54,8 +54,8 @@ whether it was still waiting when the episode ended.
 --trace-episodes N writes the ball and every player's position for every
 step of the first N episodes to OUTPUT with .trace.json for .json, which
 needs no display (unlike video).
---keeper-in-race builds the scenes as training with KEEPER_IN_RACE=1 does
-(adr.KEEPER_IN_RACE: the defending keeper counts in the race for a loose
+--keeper-margin M builds the scenes as training with KEEPER_MARGIN=M does
+(adr.KEEPER_MARGIN: the defending keeper counts in the race for a loose
 ball), and --head-start-min H raises defender_head_start's lower limit to H
 in the scene ranges (training's ADR_HEAD_START_MIN); the default benchmark
 uses neither, so its scenes stay those every earlier run was scored on.
@@ -315,10 +315,11 @@ def main():
   parser.add_argument('--trace-episodes', type=int, default=0,
                       help='write every step of the first N episodes to '
                            'OUTPUT with .trace.json for .json')
-  parser.add_argument('--keeper-in-race', action='store_true',
+  parser.add_argument('--keeper-margin', type=float, default=None,
                       help='count the defending keeper in the race for a '
-                           'loose ball, as training with KEEPER_IN_RACE=1 '
-                           'does (adr.KEEPER_IN_RACE)')
+                           'loose ball, the attacker starting at least this '
+                           'much nearer the ball, as training with '
+                           'KEEPER_MARGIN does (adr.KEEPER_MARGIN)')
   parser.add_argument('--head-start-min', type=float, default=None,
                       help='raise defender_head_start\'s lower limit in the '
                            'scene ranges to this, as training with '
@@ -339,8 +340,8 @@ def main():
   if bot is not None:
     options[adr.BOT_DIFFICULTY] = bot
     options[adr.ATTACKING_TEAM] = 'left'
-  if args.keeper_in_race:
-    options[adr.KEEPER_IN_RACE] = True
+  if args.keeper_margin is not None:
+    options[adr.KEEPER_MARGIN] = float(args.keeper_margin)
   if video:
     options.update({'display_game_stats': True, 'render_resolution_x': 1280,
                     'render_resolution_y': 720, 'video_format': 'webm'})
@@ -492,7 +493,7 @@ def main():
              'regained': mean('regained'), 'goal_side': mean('goal_side'),
              'pressure': mean('pressure'), 'steps': mean('steps'),
              'keeper_waits': bool(args.keeper_waits),
-             'keeper_in_race': bool(args.keeper_in_race),
+             'keeper_margin': args.keeper_margin,
              'head_start_min': args.head_start_min,
              'split': race_split(episodes),
              'keeper_waited': mean('keeper_waited'),

@@ -72,18 +72,19 @@ LOOSE_BALL = 'loose_ball'
 # player up to about a player-width, 0.025); ADR does not count such probes.
 RACE = 'race'
 RACE_TOLERANCE = 0.03
-# Optional config value: True counts the defending keeper in the race for a
-# loose ball (KEEPER_IN_RACE, training scenes only).  The keeper stays on its
-# goal line, so the nearest attacker starts no farther from the ball than
-# the keeper's distance minus defender_head_start (and no nearer than the
-# carrier's fetch_distance minimum): with a head start above 0 the attack is
-# nearer the ball than every defender, keeper included.  The race record
-# then also says whether fetch_distance had to be shortened
-# ('fetch_capped'); a fetch_distance probe whose race was shortened did not
-# test its edge, and the trainer drops it like an infeasible one.  Unset or
-# False, the keeper is ignored (the evaluation scenes, and every run before
-# 2026-11-29).
-KEEPER_IN_RACE = 'keeper_in_race'
+# Optional config value: a margin m counts the defending keeper in the race
+# for a loose ball (KEEPER_MARGIN, training scenes only).  The keeper stays
+# on its goal line and plays, so the nearest attacker starts no farther from
+# the ball than the keeper's distance minus m (and no nearer than the
+# carrier's fetch_distance minimum): the attack is nearer the ball than the
+# keeper by m or more.  A fixed margin rather than the drawn
+# defender_head_start (up to 0.5), which turned about 29% of loose-ball
+# scenes into a carrier at the ball (2026-11-29).  The race record then also
+# says whether fetch_distance had to be shortened ('fetch_capped'); a
+# fetch_distance probe whose race was shortened did not test its edge, and
+# the trainer drops it like an infeasible one.  Unset or None, the keeper is
+# ignored (the evaluation scenes, and every run before 2026-11-29).
+KEEPER_MARGIN = 'keeper_margin'
 # Optional config value: the engine AI's skill (0-1) for the defending team,
 # the built-in bot (ADR probes and scripts/attack_vs_defence.py).  The
 # engine also scales every player's stats on a team by its difficulty, so

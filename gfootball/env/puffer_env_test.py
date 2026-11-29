@@ -774,37 +774,41 @@ class PufferEnvTest(absltest.TestCase):
     finally:
       env.close()
 
-  def test_keeper_in_race_puts_the_attack_nearer_than_the_keeper(self):
-    """adr.KEEPER_IN_RACE: the nearest attacker starts no farther from the
-    ball than the defending keeper (on its goal line) minus the head start,
-    and never under the carrier's 0.03; the race records the fetch it was
-    asked for and that it was shortened.  Without the option (or with it
-    False) the keeper is ignored, exactly as before."""
+  def test_keeper_margin_puts_the_attack_nearer_than_the_keeper(self):
+    """adr.KEEPER_MARGIN m: the nearest attacker starts no farther from the
+    ball than the defending keeper (on its goal line) minus m, whatever the
+    outfield head start, and never under the carrier's 0.03; the race
+    records the fetch it was asked for and that it was shortened.  Without
+    the option (or with it None) the keeper is ignored, exactly as
+    before."""
     start = {p.name: p.start for p in adr.PARAMETERS}
     # A centred ball 0.2 from the goal line: the keeper is 0.2 away, so a
-    # fetch of 0.6 with head start 0.1 becomes 0.1, the nearest outfield
-    # defender 0.2.
+    # fetch of 0.6 with margin 0.1 becomes 0.1, and with head start 0.1 the
+    # nearest outfield defender starts 0.2 away.
     near = dict(start, ball_distance=0.2, ball_lateral=0.0, blockers=0.0,
                 fetch_distance=0.6, defender_head_start=0.1)
     cases = (
-        (near, True, 0.1, True, True),
+        (near, 0.1, 0.1, True, True),
+        # The margin, not the head start, sets the keeper's gap.
+        (dict(near, defender_head_start=0.4), 0.1, 0.1, True, True),
+        (near, 0.05, 0.15, True, True),
         # 0.1 from the line the keeper is 0.1 away: the carrier starts at
         # the ball and there is no race.
-        (dict(near, ball_distance=0.1), True, 0.03, True, False),
+        (dict(near, ball_distance=0.1), 0.1, 0.03, True, False),
         # Far out the keeper is 0.9 away: fetch 0.4 stands.
-        (dict(near, ball_distance=0.9, fetch_distance=0.4), True, 0.4,
+        (dict(near, ball_distance=0.9, fetch_distance=0.4), 0.1, 0.4,
          False, True),
         # The option off: the keeper is ignored.
-        (near, False, 0.6, False, True),
+        (near, None, 0.6, False, True),
     )
-    for values, keeper_in_race, attacker, capped, loose in cases:
+    for values, margin, attacker, capped, loose in cases:
       for seed in range(8):
         cfg = _scene_config(seed=seed, values=values,
-                            **{adr.KEEPER_IN_RACE: keeper_in_race})
+                            **{adr.KEEPER_MARGIN: margin})
         cfg.NewScenario(seed % 7)
         scene = adr.read_scene(cfg)
         race = scene.race
-        label = (values, keeper_in_race, seed, race)
+        label = (values, margin, seed, race)
         self.assertAlmostEqual(race['requested_attacker'], attacker,
                                msg=label)
         self.assertAlmostEqual(race['requested_fetch'],
@@ -814,13 +818,13 @@ class PufferEnvTest(absltest.TestCase):
         self.assertTrue(race['feasible'], label)
         self.assertAlmostEqual(race['attacker'], attacker,
                                delta=adr.RACE_TOLERANCE)
-        if keeper_in_race and loose:
-          self.assertLessEqual(race['attacker'] + 0.1,
+        if margin is not None and loose:
+          self.assertLessEqual(race['attacker'] + margin,
                                race['keeper'] + adr.RACE_TOLERANCE, label)
     # Off is the same scene as without the option at all.
     for seed in range(4):
       built = []
-      for options in ({}, {adr.KEEPER_IN_RACE: False}):
+      for options in ({}, {adr.KEEPER_MARGIN: None}):
         cfg = _scene_config(seed=seed, values=near, **options)
         cfg.NewScenario(seed % 7)
         scenario = cfg.ScenarioConfig()
@@ -836,18 +840,21 @@ class PufferEnvTest(absltest.TestCase):
     for name, value in near.items():
       if name != 'opponent':
         randomizer.set_range(name, value, value)
-    for keeper_in_race, capped in ((True, 1.0), (False, 0.0)):
+    for margin, capped in ((0.1, 1.0), (None, 0.0)):
       env = puffer_env.FootballPufferEnv(
           frame_stack=1, seed=4, observation='entities', adr_shared=shared,
-          keeper_in_race=keeper_in_race)
+          keeper_margin=margin)
       try:
         env.reset()
         info = env._adr_info()
         self.assertEqual(info['race_fetch_capped'], capped)
         self.assertAlmostEqual(info['race_requested_attacker'],
-                               0.1 if keeper_in_race else 0.6)
+                               0.1 if margin else 0.6)
       finally:
         env.close()
+    with self.assertRaises(ValueError):
+      puffer_env.FootballPufferEnv(frame_stack=1, observation='entities',
+                                   keeper_margin=1.5)
 
   def test_adr_env_draws_each_episode_from_the_live_shared_ranges(self):
     """An ADR env samples every episode from the shared ranges, so a range

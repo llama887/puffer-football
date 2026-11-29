@@ -1257,7 +1257,7 @@ def record_adr_probes(randomizer, infos):
   the probe defence and whether its race for the ball was feasible
   (race_feasible; infeasible probes are counted apart from the tallies);
   other episodes are skipped.  A fetch_distance probe whose fetch the
-  keeper shortened (race_fetch_capped, --keeper-in-race) did not test its
+  keeper shortened (race_fetch_capped, --keeper-margin) did not test its
   edge and counts as infeasible.  Returns how many probes went into the
   tallies.
   """
@@ -1426,7 +1426,7 @@ class OutcomeStats:
         mean still steps before a recovery;
     outcome/race_infeasible_rate  share of episodes whose race for the ball
         could not be built as requested (adr.RACE);
-        outcome/race_fetch_capped_rate (with --keeper-in-race) the share
+        outcome/race_fetch_capped_rate (with --keeper-margin) the share
         whose fetch distance the keeper shortened.
 
   Every field is also in the episode infos, which the trainer's stats log.
@@ -1481,7 +1481,7 @@ class OutcomeStats:
     capped = [float(row['race_fetch_capped']) for row in rows
               if 'race_fetch_capped' in row]
     if capped:
-      # KEEPER_IN_RACE: share of episodes whose fetch distance the keeper
+      # KEEPER_MARGIN: share of episodes whose fetch distance the keeper
       # shortened.
       metrics['outcome/race_fetch_capped_rate'] = mean(capped)
     waited = [row['keeper_waited_steps'] for row in loose
@@ -1895,24 +1895,23 @@ def build_parser():
                            'until an outfield player of either side first '
                            'has the ball (needs entity observations); '
                            'evaluation keeps the keeper free')
-  parser.add_argument('--keeper-in-race',
-                      action=argparse.BooleanOptionalAction, default=False,
+  parser.add_argument('--keeper-margin', type=float, default=None,
                       help='training scenes (probes included) count the '
                            'defending keeper in the race for a loose ball: '
-                           'the nearest attacker starts no farther from the '
-                           'ball than the keeper minus the head start '
-                           '(adr.KEEPER_IN_RACE); the keeper plays normally. '
+                           'the nearest attacker starts at least this much '
+                           'nearer the ball than the keeper '
+                           '(adr.KEEPER_MARGIN); the keeper plays normally. '
                            'A fetch_distance probe the keeper shortened is '
-                           'dropped like an infeasible race.  Evaluation '
-                           'scenes are unchanged')
+                           'dropped like an infeasible race.  Unset, the '
+                           'keeper is ignored.  Evaluation scenes are '
+                           'unchanged')
   parser.add_argument('--adr-head-start-min', type=float, default=None,
                       help='raise defender_head_start\'s lower limit to '
                            'this (e.g. 0.1): every training race then gives '
                            'the attack this head start or more over the '
-                           'nearest outfield defender (and, with '
-                           '--keeper-in-race, the keeper); resumed ranges '
-                           'below it are lifted.  Evaluation scenes keep '
-                           'the valid limits')
+                           'nearest outfield defender; resumed ranges below '
+                           'it are lifted.  Evaluation scenes keep the valid '
+                           'limits')
   parser.add_argument('--adr-probe-opponent', default='range',
                       choices=PROBE_OPPONENTS,
                       help='with --adr-probe-defence pool: which snapshot '
@@ -2163,8 +2162,11 @@ def main():
                      "run's opponents directory in --resume-state")
   if args.keeper_waits and args.observation != 'entities':
     raise ValueError('--keeper-waits needs --observation entities')
-  # Checks --adr-head-start-min before any env worker starts.
+  # Checks --adr-head-start-min and --keeper-margin before any env worker
+  # starts.
   adr.AutomaticDomainRandomization(minimums=adr_range_minimums(args))
+  if args.keeper_margin is not None and not 0 <= args.keeper_margin <= 1:
+    raise ValueError('--keeper-margin must lie in [0, 1]')
   touch_scale = None
   if args.touch_reward:
     if not 0 < args.touch_reward_anneal_end <= 1:
@@ -2197,7 +2199,7 @@ def main():
       adr_opponents=opponent_pool and opponent_pool.count,
       adr_opponent_recency=args.opponent_recency,
       keeper_waits=args.keeper_waits,
-      keeper_in_race=args.keeper_in_race,
+      keeper_margin=args.keeper_margin,
       adr_probe_opponent=args.adr_probe_opponent,
       fetch_reward=args.fetch_reward,
       touch_scale=touch_scale,
@@ -2264,7 +2266,7 @@ def main():
       'touch_reward_floor': args.touch_reward_floor,
       'touch_reward_team': args.touch_reward_team,
       'keeper_waits': args.keeper_waits,
-      'keeper_in_race': args.keeper_in_race,
+      'keeper_margin': args.keeper_margin,
       'adr_head_start_min': args.adr_head_start_min,
       'resume_state': args.resume_state,
       'bot_check_interval': args.bot_check_interval,
