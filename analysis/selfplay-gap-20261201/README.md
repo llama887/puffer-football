@@ -73,6 +73,19 @@ stoppage.  Its own free kicks, corners and goal kicks freeze the match for
 thousands of steps; throw-ins and goal kicks that do get taken finish in ~26
 steps.  Fouls from section 2 make free kicks common in self-play.
 
+Most dead time is in normal play, though: 84–97% of steps in the bot matches
+are normal play and the ball is still for 90–94% of them.  Tracing three bot
+matches (b6, `setpiece_probe`), every 100-step dead stretch looked the same:
+
+- a bot player stands 0.03–0.10 from the ball and the whole bot team has
+  stopped moving.  With the magnet off the built-in AI walks up to the ball and
+  never touches it, so the bot cannot be the opponent in full matches either.
+- the policy's nearest player is 0.24–0.55 away and walking away from the ball
+  (to 0.35–0.72 fifty steps later), pressing kicks, dribble and sliding as if
+  it had the ball.  Scenes start with the ball next to an attacker; the policy
+  never learned to go and get a ball that is far from everyone, which is the
+  normal state of a full match.
+
 ## 4. Changes (branch `selfplay-gap`)
 
 - `FOUL_REWARD` / `--foul-reward` (`puffer_env.foul_victim`, `foul_value`): a
@@ -85,3 +98,16 @@ steps.  Fouls from section 2 make free kicks common in self-play.
   early once a set piece lasts 40 steps; infos report `match_*`.
 - `scripts/pick_best.py`: picks each run's checkpoint by its in-training score
   against the bot and writes `autopsy.py` configs (bot, self-play, matches).
+  `summarize.py` tabulates them; `chain.sbatch` runs both after a round.
+
+## 5. Round 5 (queued 2026-12-01)
+
+Push recipe with `HIDDEN_SIZE=512` (round 4's best arm, phid512, is the
+control), seeds 0–2: `h5foul` (`FOUL_REWARD=1`) and `h5foulm` (`FOUL_REWARD=1`,
+`MATCH_FRACTION=0.05`).  Report: `/scratch/wz2445/experiments/round5-score/report.txt`.
+
+What a fully self-playing policy still needs after the foul fix, in order:
+scenes that start with the attack's own set piece (free kick, corner, goal
+kick, throw-in) so the taker learns to take it; scenes with the ball far from
+every player, so both sides learn to fetch it; and an ADR gate that does not
+rely on the built-in bot, which stops working once the ball is loose.
