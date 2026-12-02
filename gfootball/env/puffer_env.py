@@ -207,6 +207,71 @@ def centralized_score_rewards(score_reward, active_mask, out=None):
 # episodes that timed out, which were 61-87% of all simulated steps.
 DEAD_BALL_SPEED = 0.002
 DEAD_BALL_STEPS = 10
+# A match (match_fraction) ends once one set piece has lasted this many
+# steps.  A set piece restarts only when its designated taker touches the
+# ball, and policies trained on scenes, which end at the first stoppage,
+# often never kick: 17 of 30 3000-step matches of the 2026-11 push policy
+# froze in a free kick for over 300 steps, 42% of all steps
+# (analysis/selfplay-gap-20261201).  Throw-ins and goal kicks that do get
+# taken finish within ~26 steps.
+MATCH_SET_PIECE_LIMIT = 40
+
+# A scene ends at its first stoppage, scoring nothing, so a foul used to be
+# free for the defence: in self-play the learned defence slid into the
+# attacker to end 28-47% of easy scenes as penalties, where the built-in bot
+# gives away 0-2% (analysis/selfplay-gap-20261201).  With foul_reward a scene
+# that ends in a foul pays the fouled team foul_reward * foul_value and
+# charges the fouling team as much.  simple115v2 game modes (108:115):
+FREE_KICK_MODE = 3
+PENALTY_MODE = 6
+# football_action_set.action_set_v1's sliding tackle.
+SLIDING_ACTION = 16
+# A free kick is the fouling team's when it was the last to press sliding,
+# within the last FOUL_SLIDE_STEPS steps: a sliding foul stops
+# play within a few steps of the tackle (referee.cpp), and every penalty the
+# 2026-11 push policy gave away followed its own slide within 6 steps.
+FOUL_SLIDE_STEPS = 10
+
+
+def foul_victim(mode, ball_x, last_owner, steps_since_slide):
+  """The team (0: left, 1: right) a scene-ending stoppage fouled, or None.
+
+  A penalty's spot is on the fouling team's end (x > 0: the right team's).
+  A free kick is a foul or, with offsides on, an offside.  It is the foul of
+  the team that slid last within FOUL_SLIDE_STEPS steps (steps_since_slide
+  per team, None when it never slid); when both slid on the same step, of
+  the team that was not last on the ball (last_owner, None when nobody has
+  owned it); when neither slid (a standing tackle, an offside) it is not
+  counted.  A bot's slides are not seen, so its free kicks count only when
+  the learner slid.  In the 2026-11 push policy's self-play the defence
+  pressed sliding on most steps and slid 0-2 steps before every foul it
+  gave away; the victim was not always the last owner, as a sliding
+  defender can win the ball and still be called for the foul.
+  """
+  if mode == PENALTY_MODE:
+    return 0 if ball_x > 0 else 1
+  if mode != FREE_KICK_MODE:
+    return None
+  since = [s if s is not None and s <= FOUL_SLIDE_STEPS else None
+           for s in steps_since_slide]
+  if since[0] is None and since[1] is None:
+    return None
+  if since[0] is None or since[1] is None:
+    return 1 if since[1] is None else 0
+  if since[0] != since[1]:
+    return 1 if since[0] < since[1] else 0
+  return last_owner
+
+
+def foul_value(mode, ball_x, ball_y, victim):
+  """What a foul ending a scene is worth to the fouled team: a goal for a
+  penalty, and for a free kick the fouled team's ball potential at the spot
+  (ball_potential at scale 1, clipped to [0, 1]): 0 in its own half, rising
+  to ~0.7 at the edge of the box."""
+  if mode == PENALTY_MODE:
+    return 1.0
+  advance = ball_x if victim == 0 else -ball_x
+  return min(1.0, max(0.0, ball_potential(advance, ball_y, 1.0)))
 
 
 def shared_touch_scale():
@@ -317,7 +382,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                fetch_reward=None, touch_scale=None,
                lateral_scaling='absolute', kick_hold_steps=1,
                wide_practice_fraction=0.0, power_kicks=False,
-               directions=8, dead_ball_touches=0):
+               directions=8, dead_ball_touches=0, match_fraction=0.0,
+               match_steps=600, foul_reward=0.0):
     if touch_scale is not None and observation != 'entities':
       raise ValueError('the touch reward needs entity observations')
     if dead_ball_touches < 0:
@@ -389,6 +455,24 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       raise ValueError('wide_practice_fraction must be in [0, 1]')
     self._wide_practice_fraction = float(wide_practice_fraction)
     self._wide_practice = False
+    # Training (non-probe) episodes played as a full match from the kick-off
+    # (adr.MATCH) instead of an ADR scene: both teams the learner, or the
+    # frozen defence playing the right team; match_steps steps long.
+    if not 0 <= match_fraction <= 1:
+      raise ValueError('match_fraction must be in [0, 1]')
+    if match_fraction and not 1 <= match_steps <= 3000:
+      raise ValueError('match_steps must be in [1, 3000]')
+    self._match_fraction = float(match_fraction)
+    self._match_steps = int(match_steps)
+    self._match = False
+    # Scenes ending in a foul pay the fouled team foul_reward * foul_value
+    # (see FREE_KICK_MODE); the episode's last ball owner (0/1) and the step
+    # each team last pressed sliding attribute free kicks.
+    if foul_reward < 0:
+      raise ValueError('foul_reward must be non-negative')
+    self._foul_reward = float(foul_reward)
+    self._last_owner = None
+    self._last_slide = [None, None]
     # Directions to press on the first step of an episode with held players.
     self._warmup_actions = None
     if not 0 <= adr_probe_fraction <= 1:
@@ -497,6 +581,13 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     # improving before it starts converting.
     self._possession_steps = 0
     self._advance_sum = 0.0
+    # Match bookkeeping (goals left/right, steps owned by either team, steps
+    # loose and still), reset with every episode.
+    self._match_goals = [0, 0]
+    self._match_owned = 0
+    self._match_dead = 0
+    self._match_set_piece = 0
+    self._match_frozen = False
     # Potential-based shaping on the ball's progress toward the attacked
     # goal.  The score reward stays the only thing that defines success;
     # shaping is added to the rewards the learner sees and nothing else.
@@ -537,6 +628,12 @@ class FootballPufferEnv(pufferlib.PufferEnv):
         22, -1)[0, -115:]
     advance = self._ball_advance(raw_observations, self._attacking_left)
     ball = ball_potential(advance, frame[89], self._ball_potential_scale)
+    if self._match:
+      # Both teams attack in a match: the left team's potential is the
+      # mean of its own attacking potential and minus the right team's, so
+      # it is zero on the halfway line and the game stays zero-sum.
+      ball = 0.5 * (ball - ball_potential(-advance, frame[89],
+                                          self._ball_potential_scale))
     weight = settled_ball_weight(
         np.hypot(frame[91], frame[92] * _Y_TO_X_DISTANCE),
         self._player_potential_fade_speed)
@@ -600,8 +697,16 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     if self._fetch_reward:
       self._adr_values = fetch_drill_values(self._episode_rng)
     self._wide_practice = False
+    self._match = False
     # Drawn only when enabled, so runs without it keep their sequence.
-    if (self._adr_probe is None and self._wide_practice_fraction > 0 and
+    if (self._adr_probe is None and self._match_fraction > 0 and
+        not self._fetch_reward and
+        self._episode_rng.random() < self._match_fraction):
+      self._adr_values = dict(self._adr_values)
+      self._adr_values[adr.MATCH] = float(self._match_steps)
+      self._match = True
+    if (self._adr_probe is None and not self._match and
+        self._wide_practice_fraction > 0 and
         self._episode_rng.random() < self._wide_practice_fraction):
       width = adr.WIDE_PRACTICE_REACHES * adr.one_kick_reach(
           adr.REACH_REFERENCE_DISTANCE)
@@ -856,6 +961,13 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._episode_length = 0
     self._possession_steps = 0
     self._advance_sum = 0.0
+    self._match_goals = [0, 0]
+    self._match_owned = 0
+    self._match_dead = 0
+    self._match_set_piece = 0
+    self._match_frozen = False
+    self._last_owner = None
+    self._last_slide = [None, None]
     return self.observations, []
 
   def step(self, actions):
@@ -899,10 +1011,47 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     attacking_owner = 1 if self._attacking_left else 2
     if owner == attacking_owner:
       self._possession_steps += 1
+    if self._match:
+      score_reward = float(info['score_reward'])
+      if score_reward > 0:
+        self._match_goals[0] += 1
+      elif score_reward < 0:
+        self._match_goals[1] += 1
+      # Owned by either team, or loose and still (simple115v2 91:93 is the
+      # ball's movement).
+      self._match_owned += owner != 0
+      self._match_dead += owner == 0 and float(
+          np.hypot(frame[91], frame[92])) < DEAD_BALL_SPEED
+      # simple115v2 108:115 is the game mode one-hot (0: normal play).
+      self._match_set_piece = (self._match_set_piece + 1
+                               if int(np.argmax(frame[108:115])) else 0)
+      if self._match_set_piece > MATCH_SET_PIECE_LIMIT and not done:
+        done = True
+        self._match_frozen = True
     touched = bool(self._fetch_reward) and owner == attacking_owner
     if self._fetch_reward:
       done = bool(done) or touched
       rewards = self._fetch_rewards(touched, done)
+    fouled = None
+    if self._foul_reward and not self._match and not self._fetch_reward:
+      if owner:
+        self._last_owner = owner - 1
+      for team, rows in enumerate((slice(0, 11), slice(11, 22))):
+        if (actions[rows] == SLIDING_ACTION).any():
+          self._last_slide[team] = self._episode_length
+      if done:
+        mode = int(np.argmax(frame[108:115]))
+        fouled = foul_victim(
+            mode, float(frame[88]), self._last_owner,
+            [None if s is None else self._episode_length - s
+             for s in self._last_slide])
+      if fouled is not None:
+        value = self._foul_reward * foul_value(
+            mode, float(frame[88]), float(frame[89]), fouled)
+        # Zero-sum like the score; the left team's share is +value when
+        # it was fouled.
+        rewards = rewards + centralized_score_rewards(
+            value if fouled == 0 else -value, episode_active_mask)
     # +1 means the ball is on the goal being attacked, -1 the other end.
     advance = float(frame[88] if self._attacking_left else -frame[88])
     self._advance_sum += advance
@@ -960,6 +1109,39 @@ class FootballPufferEnv(pufferlib.PufferEnv):
               self._shaping_return[0 if self._attacking_left else 1]),
           'score_reward': float(info['score_reward']),
       })
+      if self._foul_reward and not self._match and not self._fetch_reward:
+        attacking = 0 if self._attacking_left else 1
+        infos[0].update({
+            # Scenes that ended in a foul against the attack (a penalty, or
+            # a free kick after the defence's slide), and against the defence.
+            'attack_fouled': float(fouled == attacking),
+            'defence_fouled': float(fouled == 1 - attacking),
+            'attack_penalty': float(
+                fouled == attacking and
+                int(np.argmax(frame[108:115])) == PENALTY_MODE),
+        })
+      if self._match:
+        # A match is not a scene: 'success' (an attack's goal) would mix
+        # wins into the scenes' goal rate, so it reports its own keys.
+        # Neither are its scene settings, length or one-sided possession,
+        # which would skew the scenes' averages on the dashboard.
+        left, right = self._match_goals
+        record = infos[0]
+        for key in [k for k in record if k.startswith('adr_') and
+                    k != 'adr_probe'] + [
+                        'success', 'loose_ball', 'attacking_left',
+                        'episode_length', 'possession_fraction',
+                        'mean_ball_advance', 'attacking_shaping_return']:
+          record.pop(key, None)
+        record.update({'match': 1.0, 'match_goals': float(left + right),
+                       'match_length': float(self._episode_length),
+                       'match_goal_difference': float(left - right),
+                       'match_win': float(left > right),
+                       'match_frozen': float(self._match_frozen),
+                       'match_dead_fraction': (
+                           self._match_dead / max(1, self._episode_length)),
+                       'match_possession': (
+                           self._match_owned / max(1, self._episode_length))})
       if self._touch_scale is not None:
         infos[0]['touches'] = float(self._touches)
         if self._dead_ball_touches:
@@ -979,6 +1161,13 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       self._episode_length = 0
       self._possession_steps = 0
       self._advance_sum = 0.0
+      self._match_goals = [0, 0]
+      self._match_owned = 0
+      self._match_dead = 0
+      self._match_set_piece = 0
+      self._match_frozen = False
+      self._last_owner = None
+      self._last_slide = [None, None]
     elif warmup:
       # The held directions are pressed; the policy takes over from here.
       self._set_active_players()

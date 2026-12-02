@@ -303,12 +303,59 @@ def _race_for_the_ball(positions, roles, ball_x, ball_y, fetch, head_start,
                                    rng)
 
 
+# A match (adr.MATCH): the stock 11_vs_11_stochastic kick-off formations.
+# The team listed first kicks off (its RM and CF stand on the centre spot).
+_KICK_OFF = (
+    (-1.0, 0.0, e_PlayerRole_GK),
+    (0.0, 0.02, e_PlayerRole_RM),
+    (0.0, -0.02, e_PlayerRole_CF),
+)
+_RECEIVE = (
+    (-1.0, 0.0, e_PlayerRole_GK),
+    (-0.05, 0.0, e_PlayerRole_RM),
+    (-0.01, 0.216102, e_PlayerRole_CF),
+)
+
+
+def _build_match(builder, steps, episode, values):
+  """A kick-off at the centre spot, both teams in match formation, played
+  for `steps` steps with the ADR scenes' physics (magnet off).  Goals and
+  balls out of play do not end it: kick-offs after goals and set pieces are
+  part of the match.  The left team is the reference side (it 'attacks'
+  for puffer_env's bookkeeping); who kicks off alternates by episode."""
+  config = builder.config()
+  config.game_duration = int(steps)
+  config.deterministic = False
+  config.use_magnet = False
+  config.offsides = True
+  config.end_episode_on_score = False
+  config.end_episode_on_out_of_play = False
+  builder._config['reverse_team_processing'] = False
+  if values.get(adr.BOT_DIFFICULTY) is not None:
+    config.right_team_difficulty = float(values[adr.BOT_DIFFICULTY])
+  builder.SetBallPosition(0.0, 0.0)
+  kicking = Team.e_Left if episode % 2 == 0 else Team.e_Right
+  for team in (Team.e_Left, Team.e_Right):
+    builder.SetTeam(team)
+    head = _KICK_OFF if team == kicking else _RECEIVE
+    for index, (x, y, role) in enumerate(_FORMATION):
+      if index < len(head):
+        x, y, role = head[index]
+      builder.AddPlayer(x, y, role)
+  values[adr.LOOSE_BALL] = False
+  values[adr.HELD_DIRECTIONS] = [0] * 22
+  values['goalside_blockers'] = 0
+
+
 def build_scenario(builder):
   episode = builder.EpisodeNumber()
   values = builder._config._values
   seed = int(values.get('game_engine_random_seed', 0))
   settings = values.get(adr.VALUES) or {
       parameter.name: parameter.start for parameter in adr.PARAMETERS}
+  if settings.get(adr.MATCH):
+    _build_match(builder, settings[adr.MATCH], episode, values)
+    return
   rng = random.Random('{}:{}:adr'.format(seed, episode))
   attacking_team = values.get(adr.ATTACKING_TEAM)
   if attacking_team is None:

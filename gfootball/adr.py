@@ -128,9 +128,16 @@ def ball_y(lateral, distance, scaling='absolute'):
 # scenarios use 0.05 / 0.6 / 0.95).  BotLadder moves up one at a time.
 BOT_LADDER = (0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95)
 
+# Optional ADR value: a positive number of steps makes the episode a full
+# match from the kick-off (11_vs_11_adr _build_match) instead of a scene;
+# the other settings are ignored.  FootballPufferEnv sets it for its
+# match_fraction of episodes.
+MATCH = 'match'
+
 # What the scenario built for an episode (read_scene).
 Scene = collections.namedtuple(
-    'Scene', ('attacking_left', 'held_directions', 'loose_ball'))
+    'Scene', ('attacking_left', 'held_directions', 'loose_ball', 'match'),
+    defaults=(False,))
 
 
 class ADRParameter(collections.namedtuple(
@@ -603,8 +610,12 @@ def read_scene(config):
   side attacks, the direction each agent holds on the first step (0: none)
   and whether the opening is a race for a still ball."""
   values = config._values
+  match = bool((values.get(VALUES) or {}).get(MATCH))
   return Scene(
-      attacking_left=config.ScenarioConfig().ball_position[0] > 0,
+      # A match's ball starts on the centre spot; the left team is its
+      # reference side.
+      attacking_left=match or config.ScenarioConfig().ball_position[0] > 0,
       held_directions=np.asarray(values.get(HELD_DIRECTIONS, [0] * 22),
                                  dtype=np.int64),
-      loose_ball=bool(values.get(LOOSE_BALL, False)))
+      loose_ball=bool(values.get(LOOSE_BALL, False)),
+      match=match)

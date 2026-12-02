@@ -1551,6 +1551,17 @@ def build_parser():
   parser.add_argument('--touch-reward-anneal-end', type=float, default=0.8,
                       help='share of --total-timesteps at which the touch '
                            'reward reaches 0')
+  parser.add_argument('--match-fraction', type=float, default=0.0,
+                      help='share of training (non-probe) episodes played as '
+                           'a full self-play match from the kick-off '
+                           '(adr.MATCH) instead of an ADR scene')
+  parser.add_argument('--match-steps', type=int, default=600,
+                      help='length of a --match-fraction match in steps')
+  parser.add_argument('--foul-reward', type=float, default=0.0,
+                      help='a scene ending in a foul pays the fouled team '
+                           'this times puffer_env.foul_value (1 for a '
+                           'penalty) and charges the fouling team as much; '
+                           '0 leaves fouls free')
   parser.add_argument('--fetch-reward', default=None, choices=FETCH_REWARDS,
                       help='play the fetch drill instead of ADR scenes: a '
                            'still ball, idle defenders, the first attacker '
@@ -1886,6 +1897,9 @@ def main():
       power_kicks=args.power_kicks,
       directions=args.directions,
       wide_practice_fraction=args.wide_practice_fraction,
+      match_fraction=args.match_fraction,
+      match_steps=args.match_steps,
+      foul_reward=args.foul_reward,
       frozen_defence_horizon=defence_memory_window(args))
   # The launcher exports OMP_NUM_THREADS=1 so the env workers do not each
   # spawn a thread per core and thrash.  PyTorch reads that at import, which
@@ -1927,6 +1941,9 @@ def main():
       'power_kicks': args.power_kicks,
       'directions': args.directions,
       'wide_practice_fraction': args.wide_practice_fraction,
+      'match_fraction': args.match_fraction,
+      'match_steps': args.match_steps,
+      'foul_reward': args.foul_reward,
       'adr_probe_refresh_interval': args.adr_probe_refresh_interval,
       'adr_probe_refresh_margin': args.adr_probe_refresh_margin,
       'opponent_snapshot_interval': args.opponent_snapshot_interval,

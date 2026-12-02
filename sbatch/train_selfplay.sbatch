@@ -33,7 +33,10 @@ if [[ -z ${PUFFER_SOCCER:-} ]]; then
   done
 fi
 PUFFER_SOCCER=${PUFFER_SOCCER:-/scratch/$USER/Puffer-Soccer}
-NUM_WORKERS=$((SLURM_CPUS_PER_TASK - 2))
+# NUM_WORKERS env workers (one env each by default) make the PPO batch, so
+# keep it at 46 (a 48-CPU node's default) when a smaller node, such as
+# h100_tandon's 32-CPU limit, should run the same batch oversubscribed.
+NUM_WORKERS=${NUM_WORKERS:-$((SLURM_CPUS_PER_TASK - 2))}
 
 # Single-seed results on this task are not reliable: seeds of the same
 # configuration differ as much as different configurations do.  Submit as an
@@ -119,6 +122,12 @@ PLAYER_POTENTIAL_FADE_SPEED=${PLAYER_POTENTIAL_FADE_SPEED:-0}
 # gfootball/env/kick_hold.py).  WIDE_PRACTICE_FRACTION=f: that share of
 # training episodes draws ball_lateral over +-1.6 one-kick reaches, so balls a
 # single kick cannot score from are practised.
+# MATCH_FRACTION=f plays that share of training (non-probe) episodes as a
+# full self-play match from the kick-off, MATCH_STEPS (600) steps long, with
+# set pieces and kick-offs after goals (adr.MATCH); infos report match_*.
+# FOUL_REWARD=r: a scene ending in a foul pays the fouled team r (a penalty)
+# or r * its ball potential at the spot (a free kick after the other team's
+# slide), and charges the fouling team as much; 0 (default) leaves fouls free.
 # POWER_KICKS=1 adds four power-kick actions (full-power kicks) next to the
 # default quick ones, 23 actions instead of 19.
 POWER_KICK_ARGS=(--no-power-kicks)
@@ -133,6 +142,9 @@ ADR_ARGS=("${POWER_KICK_ARGS[@]}"
           --directions "${DIRECTIONS:-8}"
           --kick-hold-steps "${KICK_HOLD_STEPS:-1}"
           --wide-practice-fraction "${WIDE_PRACTICE_FRACTION:-0}"
+          --match-fraction "${MATCH_FRACTION:-0}"
+          --match-steps "${MATCH_STEPS:-600}"
+          --foul-reward "${FOUL_REWARD:-0}"
           --lateral-scaling "${LATERAL_SCALING:-absolute}"
           --adr-probe-fraction "${ADR_PROBE_FRACTION:-0.2}"
           --adr-buffer-size "${ADR_BUFFER_SIZE:-256}"
