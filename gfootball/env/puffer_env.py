@@ -18,6 +18,7 @@ from gfootball.env import kick_hold
 from gfootball.env import entity_observation
 from gfootball.env import football_action_set
 from gfootball.env import observation_rotation
+from gfootball.env import pitch
 from gfootball.env import wrappers
 
 
@@ -103,7 +104,7 @@ def sort_players_by_distance(observations):
   return observations
 
 
-def ball_potential(advance, lateral, scale):
+def ball_potential(advance, lateral, scale, goal=1.0):
   """Potential of a state for the side attacking the goal at advance +1.
 
   Ng, Harada and Russell (1999) shape with an estimate of V*; here it is
@@ -125,8 +126,12 @@ def ball_potential(advance, lateral, scale):
   -scale * (1 - advance), differed per team only by a constant but summed to
   -2 * scale, which paid both teams together 2 * scale * (1 - gamma) per
   step and 2 * scale at every episode end.
+
+  `goal` is the attacked goal's x: 1 on the full-size pitch, the pitch's
+  length scale on a smaller one (gfootball/env/pitch.py), where the goal is
+  that much closer in the same units.
   """
-  distance = np.hypot(1.0 - float(advance),
+  distance = np.hypot(float(goal) - float(advance),
                       float(lateral) * _Y_TO_X_DISTANCE)
   return float(scale) * float(1.0 - distance)
 
@@ -331,6 +336,11 @@ class FootballPufferEnv(pufferlib.PufferEnv):
   so every defence plays the same scenes as the bot); None alternates.
   """
 
+  # The pitch-size option and the (length, width) scales of the current
+  # episode (see __init__); full size unless the option says otherwise.
+  _pitch_scale = None
+  _pitch = pitch.FULL_SIZE
+
   def __init__(self, env_name=adr.SCENARIO, buf=None, seed=0,
                frame_stack=4, sort_players=True, frozen_defence_path=None,
                frozen_defence_horizon=32, ball_potential_scale=0.0,
@@ -341,6 +351,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                attacking_team=None, opponent_dir=None,
                adr_opponents=None, adr_opponent_recency=3.0,
                fetch_reward=None, touch_scale=None, touch_attack_only=False,
+               pitch_scale=None,
                lateral_scaling='absolute', kick_hold_steps=1,
                wide_practice_fraction=0.0, wide_practice_width=0.0,
                power_kicks=False,
@@ -351,6 +362,15 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       raise ValueError('the touch reward needs entity observations')
     self._touch_scale = touch_scale
     self._touch_attack_only = bool(touch_attack_only)
+    # pitch_scale: the size of the pitch as a fraction of full size (gfootball/
+    # env/pitch.py): None plays full size exactly as before; a number or a
+    # (length, width) pair fixes it; anything with a `.value` (shared
+    # memory the trainer writes, like touch_scale) is read at every reset,
+    # so the pitch can grow over training.  Scenes are relative to the
+    # pitch and shrink with it; observations keep their units.
+    self._pitch_scale = pitch_scale
+    if pitch_scale is not None:
+      pitch.scales(self._read_pitch_scale())
     # Per team (0: rows 0-10, 1: rows 11-21): whether it held the ball last
     # step; per row: whether it has been paid this episode.
     self._team_owned = np.zeros(2, dtype=bool)
@@ -618,7 +638,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     frame = np.asarray(raw_observations, dtype=np.float32).reshape(
         22, -1)[0, -115:]
     advance = self._ball_advance(raw_observations, self._attacking_left)
-    ball = ball_potential(advance, frame[89], self._ball_potential_scale)
+    ball = ball_potential(advance, frame[89], self._ball_potential_scale,
+                          goal=self._pitch[0])
     weight = settled_ball_weight(
         np.hypot(frame[91], frame[92] * _Y_TO_X_DISTANCE),
         self._player_potential_fade_speed)
@@ -710,6 +731,9 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._engine = self._bot_engine() if self._bot_episode else self._env
     config = self._engine.unwrapped._config
     config[adr.VALUES] = self._adr_values
+    if self._pitch_scale is not None:
+      self._pitch = pitch.scales(self._read_pitch_scale())
+      config[pitch.PITCH_SCALE] = self._pitch
     if self._bot_episode:
       config[adr.BOT_DIFFICULTY] = float(self._bot_difficulty.value)
     self._episode_defence = (
@@ -758,6 +782,11 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                         self._attacking_left, scene.loose_ball,
                         bool(config.ScenarioConfig().offsides))
     return observations
+
+  def _read_pitch_scale(self):
+    """The pitch scale asked for now: the option itself, or its `.value`
+    when it is shared memory."""
+    return getattr(self._pitch_scale, 'value', self._pitch_scale)
 
   def _read_touches(self):
     """The rows that just gained the ball for their team (none or one), as
@@ -956,8 +985,9 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     in entity mode the rows come from the raw views kept by _from_engine.
     """
     if self._observation == 'entities':
-      entity_observation.build(self._raw_views, self._sticky,
-                               out=self.observations)
+      entity_observation.build(
+          self._raw_views, self._sticky, out=self.observations,
+          pitch_scale=None if self._pitch_scale is None else self._pitch)
     else:
       observations = np.asarray(observations, dtype=np.float32)
       if observations.shape != self.observations.shape:
@@ -1150,6 +1180,9 @@ class FootballPufferEnv(pufferlib.PufferEnv):
           info['score_reward'] * (1.0 if self._attacking_left else -1.0)))
       if self._touch_scale is not None:
         infos[0]['touches'] = float(self._touches)
+      if self._pitch_scale is not None:
+        infos[0]['pitch_length_scale'] = float(self._pitch[0])
+        infos[0]['pitch_width_scale'] = float(self._pitch[1])
       if self._keeper_waits:
         # Steps the defending keeper was held idle this episode.
         infos[0]['keeper_waited_steps'] = float(self._keeper_waited)
