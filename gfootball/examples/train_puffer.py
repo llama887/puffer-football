@@ -14,6 +14,7 @@ from collections import defaultdict
 import filecmp
 import json
 import math
+import multiprocessing
 import os
 import shutil
 import time
@@ -32,6 +33,7 @@ from gfootball.env.defence import IDLE as IDLE_DEFENCE
 from gfootball.env.defence import POOL as POOL_DEFENCE
 from gfootball.env.defence import RANDOM as RANDOM_DEFENCE
 from gfootball.env import kick_hold
+from gfootball.env import pitch
 from gfootball.env.puffer_env import (
     FETCH_REWARDS, PROBE_OPPONENTS, make_vector_env, opponent_file,
     shared_touch_scale)
@@ -1323,6 +1325,35 @@ def touch_reward_scale(step, total_steps, start, anneal_end, floor=0.0):
       0.0, 1.0 - step / (anneal_end * total_steps))
 
 
+def pitch_scale_at(step, total_steps, ladder, start=0.0, end=0.65):
+  """The pitch scale at `step` of a pitch-size curriculum (--pitch-scale-
+  ladder): the ladder's first value until `start` of `total_steps`, then
+  through its values in equal stretches, each blended linearly into the
+  next, reaching the last at `end` of `total_steps` and staying there.
+
+  A timetable, not a test of the policy: the pitch grows whether or not
+  the smaller one was mastered (as in Puffer-Soccer, whose pitch goes
+  0.35, 0.55, 0.75, 1 over the first 65% of training).  The last value
+  should be 1, so the run ends on the real game.
+  """
+  ladder = [float(value) for value in ladder]
+  begin, finish = start * total_steps, end * total_steps
+  if len(ladder) == 1 or step >= finish:
+    return ladder[-1]
+  position = max(0.0, (step - begin) / (finish - begin)) * (len(ladder) - 1)
+  index = min(int(position), len(ladder) - 2)
+  return ladder[index] + (position - index) * (
+      ladder[index + 1] - ladder[index])
+
+
+def _scale_ladder(text):
+  """--pitch-scale-ladder's value: scales separated by commas or colons
+  (a colon survives `sbatch --export`, which splits on commas), '' for
+  none."""
+  return tuple(float(value) for value in text.replace(':', ',').split(',')
+               if value.strip())
+
+
 def resume_pool_size(epoch, interval):
   """How many snapshots a pool resumed at `epoch` starts with: those its
   earlier run saved before that epoch, one every `interval` epochs from
@@ -1794,6 +1825,21 @@ def build_parser():
                       choices=('both', 'attack'),
                       help="who the touch reward pays: learners on either "
                            "team, or the attacking team's only")
+  parser.add_argument('--pitch-scale-ladder', type=_scale_ladder, default=(),
+                      help='pitch-size curriculum for the training matches: '
+                           'comma- or colon-separated pitch scales (gfootball/'
+                           'env/pitch.py), e.g. 0.35,0.55,0.75,1, stepped '
+                           'through between --pitch-scale-start and '
+                           '--pitch-scale-end of the run (pitch_scale_at); '
+                           'empty (the default): full size, and the env is '
+                           'built exactly as without the option.  '
+                           'Evaluation is always on the full-size pitch')
+  parser.add_argument('--pitch-scale-start', type=float, default=0.0,
+                      help='share of --total-timesteps at which the pitch '
+                           'starts to grow from the ladder\'s first value')
+  parser.add_argument('--pitch-scale-end', type=float, default=0.65,
+                      help='share of --total-timesteps at which the pitch '
+                           'reaches the ladder\'s last value')
   parser.add_argument('--resume-state', default=None,
                       help='carry on an earlier run from one of its '
                            'checkpoints: a JSON file (load_resume_state) '
@@ -2136,6 +2182,18 @@ def main():
         resume['global_step'] if resume else 0, args.total_timesteps,
         args.touch_reward, args.touch_reward_anneal_end,
         args.touch_reward_floor)
+  pitch_scale = None
+  if args.pitch_scale_ladder:
+    for scale in args.pitch_scale_ladder:
+      pitch.scales(scale)
+    if not 0 <= args.pitch_scale_start < args.pitch_scale_end <= 1:
+      raise ValueError('need 0 <= --pitch-scale-start < --pitch-scale-end '
+                       '<= 1')
+    # Shared with the env workers, which read it at every reset.
+    pitch_scale = multiprocessing.RawValue('d', pitch_scale_at(
+        resume['global_step'] if resume else 0, args.total_timesteps,
+        args.pitch_scale_ladder, args.pitch_scale_start,
+        args.pitch_scale_end))
   num_envs = args.num_workers * args.envs_per_worker
   env = make_vector_env(
       num_envs=num_envs, num_workers=args.num_workers, batch_size=num_envs,
@@ -2168,7 +2226,10 @@ def main():
       factored_actions=args.factored_actions,
       wide_practice_fraction=args.wide_practice_fraction,
       wide_practice_width=args.wide_practice_width,
-      frozen_defence_horizon=defence_memory_window(args))
+      frozen_defence_horizon=defence_memory_window(args),
+      # Only when a curriculum is on, so the env is otherwise built exactly
+      # as before.
+      **({} if pitch_scale is None else {'pitch_scale': pitch_scale}))
   # The launcher exports OMP_NUM_THREADS=1 so the env workers do not each
   # spawn a thread per core and thrash.  PyTorch reads that at import, which
   # also pins the update and the evaluation forward to a single core, and
@@ -2221,6 +2282,9 @@ def main():
       'touch_reward_anneal_end': args.touch_reward_anneal_end,
       'touch_reward_floor': args.touch_reward_floor,
       'touch_reward_team': args.touch_reward_team,
+      'pitch_scale_ladder': list(args.pitch_scale_ladder),
+      'pitch_scale_start': args.pitch_scale_start,
+      'pitch_scale_end': args.pitch_scale_end,
       'keeper_waits': args.keeper_waits,
       'resume_state': args.resume_state,
       'bot_check_interval': args.bot_check_interval,
@@ -2309,9 +2373,16 @@ def main():
         touch_scale.value = touch_reward_scale(
             trainer.global_step, config['total_timesteps'], args.touch_reward,
             args.touch_reward_anneal_end, args.touch_reward_floor)
+      if pitch_scale is not None:
+        pitch_scale.value = pitch_scale_at(
+            trainer.global_step, config['total_timesteps'],
+            args.pitch_scale_ladder, args.pitch_scale_start,
+            args.pitch_scale_end)
       if trainer.epoch % args.evaluation_interval == 0:
         started = time.time()
         metrics = trainer.adr.metrics()
+        if pitch_scale is not None:
+          metrics['pitch/scale'] = pitch_scale.value
         if touch_scale is not None:
           metrics['touch/scale'] = touch_scale.value
           metrics['touch/per_episode'] = trainer.take_touches_per_episode()

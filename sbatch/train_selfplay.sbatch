@@ -214,6 +214,20 @@ TOUCH_ARGS=(--touch-reward "${TOUCH_REWARD:-0}"
             --touch-reward-anneal-end "${TOUCH_REWARD_ANNEAL_END:-0.8}"
             --touch-reward-floor "${TOUCH_REWARD_FLOOR:-0}"
             --touch-reward-team "${TOUCH_REWARD_TEAM:-both}")
+# PITCH_SCALE_LADDER=0.35:0.55:0.75:1 (colons or commas; a colon survives
+# sbatch --export) trains on a pitch that grows through those sizes
+# (fractions of the full-size pitch, gfootball/env/pitch.py)
+# between PITCH_SCALE_START and PITCH_SCALE_END of the run (shares of
+# TOTAL_TIMESTEPS, default 0 and 0.65) and then stays at the last one, which
+# should be 1; evaluation is always on the full-size pitch.  Unset (the
+# default): full size throughout, the env built exactly as before.  Needs an
+# engine built with pitch scaling (ENGINE_DIR).
+PITCH_ARGS=()
+if [[ -n ${PITCH_SCALE_LADDER:-} ]]; then
+  PITCH_ARGS=(--pitch-scale-ladder "$PITCH_SCALE_LADDER"
+              --pitch-scale-start "${PITCH_SCALE_START:-0}"
+              --pitch-scale-end "${PITCH_SCALE_END:-0.65}")
+fi
 # RESUME_STATE carries on an earlier run from one of its checkpoints (see
 # load_resume_state in train_puffer.py); a literal {task} in it becomes the
 # array task index, so one array resumes one earlier run per seed.
@@ -348,6 +362,7 @@ TRAIN_ARGS=(
   "${ADR_ARGS[@]}"
   "${FETCH_ARGS[@]}"
   "${TOUCH_ARGS[@]}"
+  "${PITCH_ARGS[@]}"
   "${KEEPER_ARGS[@]}"
   "${RESUME_ARGS[@]}"
   --evaluation-interval "$EVALUATION_INTERVAL"
