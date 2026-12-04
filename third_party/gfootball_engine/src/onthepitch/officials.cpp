@@ -52,9 +52,11 @@ Officials::Officials(Match *match,
   playerNode->Exit();
   playerNode.reset();
 
-  referee->CastHumanoid()->ResetPosition(Vector3(10, -10, 0), Vector3(0));
-  linesmen[0]->CastHumanoid()->ResetPosition(Vector3(25, -36.5, 0), Vector3(0));
-  linesmen[1]->CastHumanoid()->ResetPosition(Vector3(-25, 36.5, 0), Vector3(0));
+  // The linesmen start half a metre outside the touchlines.
+  const Pitch &pitch = GetPitch();
+  referee->CastHumanoid()->ResetPosition(Vector3(pitch.X(10.0f), -pitch.Y(10.0f), 0), Vector3(0));
+  linesmen[0]->CastHumanoid()->ResetPosition(Vector3(pitch.X(25.0f), -(pitch.halfH + 0.5f), 0), Vector3(0));
+  linesmen[1]->CastHumanoid()->ResetPosition(Vector3(-pitch.X(25.0f), pitch.halfH + 0.5f, 0), Vector3(0));
 
   boost::intrusive_ptr<Resource<GeometryData> > geometry =
       GetContext().geometry_manager.Fetch(

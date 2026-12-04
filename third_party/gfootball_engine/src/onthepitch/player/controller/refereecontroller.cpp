@@ -75,6 +75,7 @@ void RefereeController::GetForceField(std::vector<ForceSpot> &forceField) {
 
 void RefereeController::RequestCommand(PlayerCommandQueue &commandQueue) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   switch (CastPlayer()->GetOfficialType()) {
     DO_VALIDATION;
@@ -153,10 +154,10 @@ void RefereeController::RequestCommand(PlayerCommandQueue &commandQueue) {
         if (player->GetPosition().coords[1] < 0) {
           DO_VALIDATION;
           offside = AI_GetOffsideLine(match, match->GetMentalImage(0), 1);
-          desiredPosition = Vector3(offside, -(pitchHalfH + 0.8f), 0);
+          desiredPosition = Vector3(offside, -(pitch.halfH + 0.8f), 0);
         } else {
           offside = AI_GetOffsideLine(match, match->GetMentalImage(0), 0);
-          desiredPosition = Vector3(offside, pitchHalfH + 0.8f, 0);
+          desiredPosition = Vector3(offside, pitch.halfH + 0.8f, 0);
         }
 
         command.desiredDirection = (desiredPosition - CastPlayer()->GetPosition()).GetNormalized(CastPlayer()->GetDirectionVec());

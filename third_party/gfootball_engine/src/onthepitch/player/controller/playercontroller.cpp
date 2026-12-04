@@ -84,6 +84,7 @@ float PlayerController::GetLastSwitchBias() {
 void PlayerController::AddDefensiveComponent(Vector3 &desiredPosition,
                                              float bias, Player *forcedOpp) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   Player* opponent = 0;
   if (!forcedOpp) opponent = CastPlayer()->GetManMarking(); else
@@ -113,11 +114,11 @@ void PlayerController::AddDefensiveComponent(Vector3 &desiredPosition,
         shootThreshold = possessionPlayerShootThreshold;
       }
 
-      Vector3 goalPos = Vector3(pitchHalfW * team->GetDynamicSide(), 0, 0);
+      Vector3 goalPos = Vector3(pitch.halfW * team->GetDynamicSide(), 0, 0);
 
       // calculate how close the opponent is to the goal/shooting threshold
       float oppToGoalDistance = (goalPos - oppPos).GetLength();
-      float oppToThresholdDistance = clamp(oppToGoalDistance - shootThreshold, minDistance, pitchHalfW);
+      float oppToThresholdDistance = clamp(oppToGoalDistance - shootThreshold, minDistance, pitch.halfW);
       Vector3 shootingPoint = oppPos + (goalPos - oppPos).GetNormalized(0) * oppToThresholdDistance;
 
       // if shootingPoint.coords[0] exceeds offside trap line, alter oppToThresholdDistance in such a way, that it results in the shootingPoint being at least offsideTrapX distance away from goal (unless player is closer already)
@@ -128,8 +129,8 @@ void PlayerController::AddDefensiveComponent(Vector3 &desiredPosition,
         oppToGoalLine.SetVertex(0, oppPos);
         oppToGoalLine.SetVertex(1, goalPos);
         Line offsideLine;
-        offsideLine.SetVertex(0, Vector3(team->GetController()->GetOffsideTrapX(), -pitchHalfH, 0));
-        offsideLine.SetVertex(1, Vector3(team->GetController()->GetOffsideTrapX(),  pitchHalfH, 0));
+        offsideLine.SetVertex(0, Vector3(team->GetController()->GetOffsideTrapX(), -pitch.halfH, 0));
+        offsideLine.SetVertex(1, Vector3(team->GetController()->GetOffsideTrapX(),  pitch.halfH, 0));
         shootingPoint = oppToGoalLine.GetIntersectionPoint(offsideLine);
         oppToThresholdDistance = (shootingPoint - oppPos).GetLength();
       }
@@ -155,12 +156,26 @@ void PlayerController::AddDefensiveComponent(Vector3 &desiredPosition,
 
       desiredPosition = desiredPosition * (1.0f - bias) +
                         defendPosition  * bias;
+
+      // The marking above counts in real metres (how far out an opponent
+      // may shoot from, how much closer to stay), and a smaller pitch lies
+      // almost wholly inside those distances: "too late, fall back towards
+      // our goal" then carries the target past the goal line, into the
+      // goal.  On a smaller pitch keep it on the pitch; the full-size
+      // pitch keeps the engine's behaviour bit for bit.
+      if (!pitch.IsFullSize()) {
+        desiredPosition.coords[0] =
+            clamp(desiredPosition.coords[0], -pitch.halfW, pitch.halfW);
+        desiredPosition.coords[1] =
+            clamp(desiredPosition.coords[1], -pitch.halfH, pitch.halfH);
+      }
     }
   }
 }
 
 Vector3 PlayerController::GetDefendPosition(Player *opp, float distance) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   PlayerImage oppImage = match->GetMentalImage(_mentalImageTime)->GetPlayerImage(opp);
 
@@ -170,7 +185,7 @@ Vector3 PlayerController::GetDefendPosition(Player *opp, float distance) {
   // 2) create another line CD perpendicular to AB, that intersects the middle point of AB
   // 3) find the intersection point of CD with the original opp to goal line. if this intersection point is between opp and goal, it's our target. (if not, we're too late, just run to goal :p)
 
-  Vector3 goalPos = Vector3(pitchHalfW * team->GetDynamicSide(), 0, 0);
+  Vector3 goalPos = Vector3(pitch.halfW * team->GetDynamicSide(), 0, 0);
   Vector3 oppPosition = oppImage.position; // lol @ varname
   Vector3 oppToGoal = goalPos - oppPosition;
 
@@ -201,6 +216,12 @@ Vector3 PlayerController::GetDefendPosition(Player *opp, float distance) {
   */
 
   target += (oppToGoal.GetNormalized(0) * sprintVelocity * 0.1f) + (oppImage.movement * 0.14f) + (oppToGoal.GetNormalized(0) * distance);
+
+  // As in AddDefensiveComponent: on a smaller pitch the target stays on it.
+  if (!pitch.IsFullSize()) {
+    target.coords[0] = clamp(target.coords[0], -pitch.halfW, pitch.halfW);
+    target.coords[1] = clamp(target.coords[1], -pitch.halfH, pitch.halfH);
+  }
 
   return target;
 }
@@ -299,6 +320,7 @@ void PlayerController::_Preprocess() {
 void PlayerController::_KeeperDeflectCommand(PlayerCommandQueue &commandQueue,
                                              bool onlyPickupAnims) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   if (CastPlayer()->GetFormationEntry().role != e_PlayerRole_GK) return;
   if (match->GetBall()->Predict(400).GetDistance(player->GetPosition()) > ballDistanceOptimizeThreshold + 10.0f) return;
@@ -309,9 +331,9 @@ void PlayerController::_KeeperDeflectCommand(PlayerCommandQueue &commandQueue,
   if (match->GetBallRetainer() != 0) return;
 
   // can't use hands outside of keeper's 16 yard box (todo: make precise, probably in humanoid.cpp's getbestcheatableanim)
-  if (fabs(match->GetBall()->Predict(160).coords[1]) > 20.05f) return;
+  if (fabs(match->GetBall()->Predict(160).coords[1]) > pitch.Y(20.05f)) return;
   if (match->GetBall()->Predict(160).coords[0] * -team->GetDynamicSide() >
-      -pitchHalfW + 16.4)
+      -pitch.halfW + pitch.X(16.4))
     return;
 
   PlayerCommand command;
@@ -531,6 +553,7 @@ void PlayerController::_SlidingCommand(PlayerCommandQueue &commandQueue) {
 void PlayerController::_MovementCommand(PlayerCommandQueue &commandQueue,
                                          bool forceMagnet, bool extraHaste) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
   if (!match->GetUseMagnet()) {
     PlayerCommand command;
     command.desiredFunctionType = e_FunctionType_Movement;
@@ -692,7 +715,7 @@ void PlayerController::_MovementCommand(PlayerCommandQueue &commandQueue,
       PlayerImage oppImage = _mentalImage->GetPlayerImage(_oppPlayer);
       Vector3 oppPos = oppImage.position + oppImage.movement * 0.14f + oppImage.directionVec * 0.6f;
       Vector3 oppToGoalDirection =
-          (Vector3(pitchHalfW * team->GetDynamicSide(), 0, 0) - oppPos)
+          (Vector3(pitch.halfW * team->GetDynamicSide(), 0, 0) - oppPos)
               .GetNormalized(0);
       float actionRadius = 5.0f;
       Vector3 focusPosition = oppPos + (oppToGoalDirection * actionRadius * 0.7f);

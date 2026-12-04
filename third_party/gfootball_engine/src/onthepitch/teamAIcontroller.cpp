@@ -100,23 +100,24 @@ Player *SelectAttackingRunPlayer(Team *team) {
 
 void TeamAIController::Process() {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   if (match->GetActualTime_ms() % 1000 == 0) UpdateTactics();
 
   CalculateSituation();
 
-  float startDistance = 30.0f + 20.0f * offensivenessBias; // distance from goal where we start holding the opponents (but are likely to fallback somewhat)
-  float forceDistance = 6.0f; // minimum distance from goal - try to 'hold' the opp there
+  float startDistance = pitch.X(30.0f) + pitch.X(20.0f) * offensivenessBias; // distance from goal where we start holding the opponents (but are likely to fallback somewhat)
+  float forceDistance = pitch.X(6.0f); // minimum distance from goal - try to 'hold' the opp there
 
-  float deepestDanger = (pitchHalfW - startDistance) * team->GetDynamicSide();
+  float deepestDanger = (pitch.halfW - startDistance) * team->GetDynamicSide();
 
   // ball as max
   float adaptedBallX = match->GetBall()->Predict(0).coords[0];
   // when far away from our goal (startDistance), drop back more easily. closer to forceDistance, don't buckle.
   adaptedBallX *=
       team->GetDynamicSide();  // > 0 == on our half (easier to work with)
-  float offsetX = 20.0f + 10.0f * (1.0f - offensivenessBias); // when ball is this distance away from startDistance, we start falling back more towards forceDistance.
-  float startToForcedBias = NormalizedClamp(adaptedBallX, pitchHalfW - startDistance - offsetX, pitchHalfW - forceDistance); // where, between startDistance and forceDistance, is the ball? 0 .. 1
+  float offsetX = pitch.X(20.0f) + pitch.X(10.0f) * (1.0f - offensivenessBias); // when ball is this distance away from startDistance, we start falling back more towards forceDistance.
+  float startToForcedBias = NormalizedClamp(adaptedBallX, pitch.halfW - startDistance - offsetX, pitch.halfW - forceDistance); // where, between startDistance and forceDistance, is the ball? 0 .. 1
   adaptedBallX += offsetX * (1.0f - startToForcedBias); // the fall back intensity gradually diminishes when getting closer to forceDistance
   adaptedBallX *= team->GetDynamicSide();  // back to absolute space
   if (adaptedBallX * team->GetDynamicSide() >
@@ -150,7 +151,7 @@ void TeamAIController::Process() {
 
   offsideTrapX = deepestDanger;
   // disable
-  //offsideTrapX = pitchHalfW * team->GetSide();
+  //offsideTrapX = pitch.halfW * team->GetSide();
 
 
   // calculate who's dangerous
@@ -159,7 +160,7 @@ void TeamAIController::Process() {
   match->GetActiveTeamPlayers(abs(team->GetID() - 1), players);
 
   Vector3 mostDangerousPos =
-      Vector3((pitchHalfW - 2.0) * team->GetDynamicSide(), 0, 0);
+      Vector3((pitch.halfW - 2.0) * team->GetDynamicSide(), 0, 0);
   mostDangerousPos = mostDangerousPos * 0.8f + match->GetBall()->Predict(100).Get2D() * 0.2f;
 
   tacticalOpponentInfo.clear();
@@ -169,7 +170,7 @@ void TeamAIController::Process() {
     TacticalOpponentInfo info;
     info.player = players[i];
 
-    info.dangerFactor = 1.0 - NormalizedClamp((players[i]->GetPosition() - mostDangerousPos).GetLength(), 0, pitchHalfW * 2);
+    info.dangerFactor = 1.0 - NormalizedClamp((players[i]->GetPosition() - mostDangerousPos).GetLength(), 0, pitch.halfW * 2);
 
     // player on ball is most dangerous
     info.dangerFactor *= 0.95f;
@@ -191,9 +192,9 @@ void TeamAIController::Process() {
         bool opponentFreeRun = false;
         Player *opp = match->GetTeam(abs(team->GetID() -
     1))->GetDesignatedTeamPossessionPlayer(); Vector3 dangerPos =
-    Vector3(pitchHalfW * team->GetSide(), opp->GetPosition().coords[1] * 0.5,
+    Vector3(pitch.halfW * team->GetSide(), opp->GetPosition().coords[1] * 0.5,
     0); float oppDangerDistance = (opp->GetPosition() - dangerPos).GetLength();
-        Vector3 adaptedGoalPos = Vector3(pitchHalfW * team->GetSide(), 0, 0) *
+        Vector3 adaptedGoalPos = Vector3(pitch.halfW * team->GetSide(), 0, 0) *
     0.5 + opp->GetPosition() * 0.5; float oppGoalDistance = (opp->GetPosition()
     - adaptedGoalPos).GetLength(); Player *p = AI_GetClosestPlayer(team,
     adaptedGoalPos, false); float usGoalDistance = (p->GetPosition() -
@@ -321,6 +322,7 @@ float mixup(float base, const std::string &varname, e_PlayerRole role) {
 Vector3 TeamAIController::GetAdaptedFormationPosition(
     Player *player, bool useDynamicFormationPosition) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   bool toggle_yFocus = true;
   bool toggle_microFocus = true;
@@ -358,7 +360,7 @@ Vector3 TeamAIController::GetAdaptedFormationPosition(
   float possessionAmountBias = NormalizedClamp(fadingTeamPossessionAmount - 0.5f, 0.3f, 0.7f);
   // also take the ball's position as part of the possessionBias equation
   float ballBias =
-      NormalizedClamp(((ballX / pitchHalfW) * -team->GetDynamicSide()), -0.7f,
+      NormalizedClamp(((ballX / pitch.halfW) * -team->GetDynamicSide()), -0.7f,
                       0.7f);  // 0 == own half, 1 == opponent half
   // if possessionBias is unclear (near 0.5), take ballBias more seriously as
   // indicator of possession.
@@ -379,7 +381,7 @@ Vector3 TeamAIController::GetAdaptedFormationPosition(
                                 defense_widthFactor * (1.0f - possessionBias));
 
   float offsetX =
-      pitchHalfW * team->GetDynamicSide() *
+      pitch.halfW * team->GetDynamicSide() *
       ((offense_ownHalfFactor * 2.0f - 1.0f) * possessionBias +
        (defense_ownHalfFactor * 2.0f - 1.0f) * (1.0f - possessionBias));
 
@@ -388,13 +390,13 @@ Vector3 TeamAIController::GetAdaptedFormationPosition(
 
   float sideFocus = possessionBias * 2.0f - 1.0f; // -1 == own side, 1 == opp side
 
-  float sideX = 0.2f * sideFocus * -team->GetDynamicSide() * pitchHalfW +
-                0.8f * -match->GetAveragePossessionSide(6000) * pitchHalfW;
-  // exaggerate: sideX = clamp(sideX * 2.0f, -pitchHalfW, pitchHalfW);
-  float centerX = clamp((ballX * (1.0f - sideFocusStrength) + sideX * sideFocusStrength) + offsetX, -pitchHalfW, pitchHalfW);
+  float sideX = 0.2f * sideFocus * -team->GetDynamicSide() * pitch.halfW +
+                0.8f * -match->GetAveragePossessionSide(6000) * pitch.halfW;
+  // exaggerate: sideX = clamp(sideX * 2.0f, -pitch.halfW, pitch.halfW);
+  float centerX = clamp((ballX * (1.0f - sideFocusStrength) + sideX * sideFocusStrength) + offsetX, -pitch.halfW, pitch.halfW);
 
   // center of width
-  float centerY = clamp(ballY, -pitchHalfH, pitchHalfH);
+  float centerY = clamp(ballY, -pitch.halfH, pitch.halfH);
 
   // leave space for actual depth (50% depth on both sides of center)
   float adaptCenterToFitDepthBias = 0.95f; // the lower this value, the more players will move with the centerX, and be clamped to the edges of the pitch
@@ -403,11 +405,11 @@ Vector3 TeamAIController::GetAdaptedFormationPosition(
   centerY *= ( (1.0f - adaptedWidth) / 1.0f ) * adaptCenterToFitWidthBias + (1.0f - adaptCenterToFitWidthBias);
 
   float backXBound =
-      centerX - adaptedDepth * pitchHalfW * -team->GetDynamicSide();
+      centerX - adaptedDepth * pitch.halfW * -team->GetDynamicSide();
   float frontXBound =
-      centerX + adaptedDepth * pitchHalfW * -team->GetDynamicSide();
-  float lowYBound = centerY - adaptedWidth * pitchHalfH;
-  float highYBound = centerY + adaptedWidth * pitchHalfH;
+      centerX + adaptedDepth * pitch.halfW * -team->GetDynamicSide();
+  float lowYBound = centerY - adaptedWidth * pitch.halfH;
+  float highYBound = centerY + adaptedWidth * pitch.halfH;
 
   // if (player->GetTeam()->GetID() == 0) { DO_VALIDATION;
   //   SetGreenDebugPilon(Vector3(backXBound, 0, 0));
@@ -418,7 +420,7 @@ Vector3 TeamAIController::GetAdaptedFormationPosition(
   // on the other hand, maybe this is a good basic trap setup, and we could apply the trap with the applyoffsidetrap function after the defensive positioning as well. (done from the def/mid strategies code)
   if (backXBound * team->GetDynamicSide() >
       GetOffsideTrapX() * team->GetDynamicSide()) {
-    backXBound = clamp(GetOffsideTrapX(), -pitchHalfW, pitchHalfW);
+    backXBound = clamp(GetOffsideTrapX(), -pitch.halfW, pitch.halfW);
   }
   float xFocus = 0.0f;
   float xFocusStrength = 0.0f;
@@ -430,11 +432,11 @@ Vector3 TeamAIController::GetAdaptedFormationPosition(
   Vector3 microFocus = focalPoint;// * Vector3(1.0f, 0.8f + (1.0f - defendFactor) * 0.2f, 0.0f); // defenders stay in the middle more
   Vector3 defensiveFocusPos =
       Vector3(clamp(microFocus.coords[0] + team->GetDynamicSide() * 2.0f,
-                    -pitchHalfW, backXBound * team->GetDynamicSide()),
+                    -pitch.halfW, backXBound * team->GetDynamicSide()),
               microFocus.coords[1] * 0.9f, 0);
   microFocus =
       (Vector3(clamp(microFocus.coords[0] - team->GetDynamicSide() * 1.0f,
-                     -pitchHalfW, pitchHalfW),
+                     -pitch.halfW, pitch.halfW),
                microFocus.coords[1] * 0.9f, 0)) *
           possessionBias +
       (defensiveFocusPos) * (1.0f - possessionBias);
@@ -443,7 +445,7 @@ Vector3 TeamAIController::GetAdaptedFormationPosition(
 
   // on own half in possession: little microfocus strength. on own half not in possession: lots of microfocus. other half: the other way around.
   float microFocusSideBias =
-      NormalizedClamp((ballX / pitchHalfW) * -team->GetDynamicSide(), -0.7f,
+      NormalizedClamp((ballX / pitch.halfW) * -team->GetDynamicSide(), -0.7f,
                       0.7f);  // ball on own half == lower values
   microFocusSideBias = microFocusSideBias * 0.7f + 0.3f;
   float autoMicroFocusStrength =
@@ -456,7 +458,7 @@ Vector3 TeamAIController::GetAdaptedFormationPosition(
   float manualMidfieldFocus = (offense_midfieldFocus * possessionBias +
                                defense_midfieldFocus * (1.0f - possessionBias));
   float autoMidfieldFocus =
-      NormalizedClamp((ballX / pitchHalfW) * -team->GetDynamicSide(), -0.8f,
+      NormalizedClamp((ballX / pitch.halfW) * -team->GetDynamicSide(), -0.8f,
                       0.8f);  // midfield follows ball
   // autoMidfieldFocus *= 0.5f + 0.5f * possessionBias; // auto defensive stance
   // on no possession (deemed too defensive)
@@ -469,8 +471,8 @@ Vector3 TeamAIController::GetAdaptedFormationPosition(
 
   Vector3 desiredPos = AI_GetAdaptedFormationPosition(team->GetMatch(), player, backXBound, frontXBound, lowYBound, highYBound, xFocus, xFocusStrength, yFocus, yFocusStrength, microFocus, microFocusStrength, midfieldFocus, midfieldFocusStrength, useDynamicFormationPosition);
 
-  desiredPos.coords[0] = clamp(desiredPos.coords[0], -pitchHalfW, pitchHalfW);
-  desiredPos.coords[1] = clamp(desiredPos.coords[1], -pitchHalfH, pitchHalfH);
+  desiredPos.coords[0] = clamp(desiredPos.coords[0], -pitch.halfW, pitch.halfW);
+  desiredPos.coords[1] = clamp(desiredPos.coords[1], -pitch.halfH, pitch.halfH);
 
   return desiredPos;
 }
@@ -597,6 +599,7 @@ void TeamAIController::CalculateDynamicRoles() {
 
 float TeamAIController::CalculateMarkingQuality(Player *player, Player *opp) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
 
 
@@ -606,7 +609,7 @@ float TeamAIController::CalculateMarkingQuality(Player *player, Player *opp) {
   // draw virtual line from 'left' to 'right' of player, perpendicular to the goal. anything 'above' this line he can catch up with. well,
   // not if it's too much to the side of this line / closer to goal; there just isn't enough time then to catch up.
 
-  Vector3 goalPos = Vector3(pitchHalfW * team->GetDynamicSide(), 0, 0);
+  Vector3 goalPos = Vector3(pitch.halfW * team->GetDynamicSide(), 0, 0);
   Vector3 toGoal = goalPos - playerPosition;
   float lineLength = clamp((toGoal).GetLength(), 4.0f, 14.0f);
   Line line;
@@ -639,7 +642,7 @@ float TeamAIController::CalculateMarkingQuality(Player *player, Player *opp) {
   if (!oppIsOnRightSideOfLine) result *= 0.6f;
 
   // now add a bit of good old fashioned distancerating so that there'll still be some definition if result is now 0.0f
-  float oppDistance = 1.0 - NormalizedClamp((playerPosition - oppPosition).GetLength(), 0.0, pitchHalfW * 2.0f);
+  float oppDistance = 1.0 - NormalizedClamp((playerPosition - oppPosition).GetLength(), 0.0, pitch.halfW * 2.0f);
   result = result * 0.8f + oppDistance * 0.2f;
   return result;
 }
@@ -740,6 +743,7 @@ void TeamAIController::PrepareSetPiece(e_GameMode setPiece, Team *other_team,
                                        int kickoffTakerTeamId,
                                        int takerTeamID) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
   setPieceType = setPiece;
 
   if (takerTeamID == -1) assert(setPieceType == e_GameMode_Normal);
@@ -759,7 +763,7 @@ void TeamAIController::PrepareSetPiece(e_GameMode setPiece, Team *other_team,
         focus.coords[1] = 0;
       }
       (*iter)->ResetPosition(
-          Vector3(pitchHalfW * team->GetDynamicSide() * 0.98, 0, 0), focus);
+          Vector3(pitch.halfW * team->GetDynamicSide() * 0.98, 0, 0), focus);
       iter = players.erase(iter);
     } else {
       iter++;
@@ -782,23 +786,23 @@ void TeamAIController::PrepareSetPiece(e_GameMode setPiece, Team *other_team,
                     DO_VALIDATION;
                     Vector3 basePos =
                         players[i]->GetFormationEntry().position *
-                        Vector3(-team->GetDynamicSide() * pitchHalfW * 0.6,
-                                -team->GetDynamicSide() * pitchHalfH * 0.6, 0);
+                        Vector3(-team->GetDynamicSide() * pitch.halfW * 0.6,
+                                -team->GetDynamicSide() * pitch.halfH * 0.6, 0);
                     basePos.coords[1] +=
                         boostrandom(-2.0f,
                                     2.0f);  // to stop people from bumping into
                                             // each other and such
                     basePos.coords[0] *= 0.5;
                     basePos.coords[0] +=
-                        (pitchHalfW * 0.2) * team->GetDynamicSide();
+                        (pitch.halfW * 0.2) * team->GetDynamicSide();
                     if (basePos.coords[0] * team->GetDynamicSide() < 0.5)
                       basePos.coords[0] =
                           0.5 * team->GetDynamicSide();  // not allowed to stand
                                                          // on opp side
-                    if (basePos.GetLength() < 9.4) {
+                    if (basePos.GetLength() < pitch.R(9.4)) {
                       DO_VALIDATION;  // not allowed to stand in center spot
                       basePos.Normalize(Vector3(team->GetDynamicSide(), 0, 0));
-                      basePos *= 9.4;
+                      basePos *= pitch.R(9.4);
                     }
                     players[i]->ResetPosition(
                         basePos, match->GetBall()->Predict(0).Get2D());
@@ -824,14 +828,14 @@ void TeamAIController::PrepareSetPiece(e_GameMode setPiece, Team *other_team,
                     float backXBound, frontXBound, lowYBound, highYBound;
                     if (isTakerTeam) {
                       DO_VALIDATION;
-                      backXBound = team->GetDynamicSide() * pitchHalfW * 0.5;
-                      frontXBound = -team->GetDynamicSide() * pitchHalfW * 0.2;
+                      backXBound = team->GetDynamicSide() * pitch.halfW * 0.5;
+                      frontXBound = -team->GetDynamicSide() * pitch.halfW * 0.2;
                     } else {
-                      backXBound = team->GetDynamicSide() * pitchHalfW * 0.4;
-                      frontXBound = -team->GetDynamicSide() * pitchHalfW * 0.1;
+                      backXBound = team->GetDynamicSide() * pitch.halfW * 0.4;
+                      frontXBound = -team->GetDynamicSide() * pitch.halfW * 0.1;
                     }
-                    lowYBound = -pitchHalfH * 0.7;
-                    highYBound = pitchHalfH * 0.7;
+                    lowYBound = -pitch.halfH * 0.7;
+                    highYBound = pitch.halfH * 0.7;
                     Vector3 basePos = AI_GetAdaptedFormationPosition(
                         match, players[i], backXBound, frontXBound, lowYBound,
                         highYBound, 0, 0, 0, 0, 0, 0, 0, 0, false);
@@ -849,8 +853,8 @@ void TeamAIController::PrepareSetPiece(e_GameMode setPiece, Team *other_team,
                     Vector3 ballPos = match->GetBall()->Predict(0).Get2D();
                     if (isTakerTeam) {
                       DO_VALIDATION;
-                      backXBound = -team->GetDynamicSide() * pitchHalfW * 0.2;
-                      frontXBound = -team->GetDynamicSide() * pitchHalfW * 0.96;
+                      backXBound = -team->GetDynamicSide() * pitch.halfW * 0.2;
+                      frontXBound = -team->GetDynamicSide() * pitch.halfW * 0.96;
                       xFocus = frontXBound * 0.85;
                       xFocusStrength = 0.7f;
                       yFocus = ballPos.coords[1] * 0.1f;
@@ -858,8 +862,8 @@ void TeamAIController::PrepareSetPiece(e_GameMode setPiece, Team *other_team,
                       midfieldFocus = 0.9f;
                       midfieldFocusStrength = 0.5f;
                     } else {
-                      backXBound = team->GetDynamicSide() * pitchHalfW * 0.98;
-                      frontXBound = team->GetDynamicSide() * pitchHalfW * 0.5;
+                      backXBound = team->GetDynamicSide() * pitch.halfW * 0.98;
+                      frontXBound = team->GetDynamicSide() * pitch.halfW * 0.5;
                       xFocus = backXBound * 0.94;
                       xFocusStrength = 0.8f;
                       yFocus = ballPos.coords[1] * 0.1f;
@@ -867,8 +871,8 @@ void TeamAIController::PrepareSetPiece(e_GameMode setPiece, Team *other_team,
                       midfieldFocus = 0.1f;
                       midfieldFocusStrength = 0.7f;
                     }
-                    lowYBound = -pitchHalfH * 0.6;
-                    highYBound = pitchHalfH * 0.6;
+                    lowYBound = -pitch.halfH * 0.6;
+                    highYBound = pitch.halfH * 0.6;
                     Vector3 basePos = AI_GetAdaptedFormationPosition(
                         match, players[i], backXBound, frontXBound, lowYBound,
                         highYBound, xFocus, xFocusStrength, yFocus,
@@ -890,33 +894,33 @@ void TeamAIController::PrepareSetPiece(e_GameMode setPiece, Team *other_team,
                     if (isTakerTeam) {
                       DO_VALIDATION;
                       backXBound =
-                          clamp(ballPos.coords[0] + 30 * team->GetDynamicSide(),
-                                -pitchHalfW, pitchHalfW);
+                          clamp(ballPos.coords[0] + pitch.X(30.0f) * team->GetDynamicSide(),
+                                -pitch.halfW, pitch.halfW);
                       frontXBound = clamp(
-                          ballPos.coords[0] + 20 * -team->GetDynamicSide(),
-                          -pitchHalfW, pitchHalfW);
+                          ballPos.coords[0] + pitch.X(20.0f) * -team->GetDynamicSide(),
+                          -pitch.halfW, pitch.halfW);
                       xFocus =
                           clamp(ballPos.coords[0] + 4 * -team->GetDynamicSide(),
-                                -pitchHalfW, pitchHalfW);
+                                -pitch.halfW, pitch.halfW);
                       xFocusStrength = 0.4;
                       yFocus = ballPos.coords[1] * 0.996;
                       yFocusStrength = 0.6;
                     } else {
                       backXBound =
-                          clamp(ballPos.coords[0] + 30 * team->GetDynamicSide(),
-                                -pitchHalfW, pitchHalfW);
+                          clamp(ballPos.coords[0] + pitch.X(30.0f) * team->GetDynamicSide(),
+                                -pitch.halfW, pitch.halfW);
                       frontXBound = clamp(
-                          ballPos.coords[0] + 15 * -team->GetDynamicSide(),
-                          -pitchHalfW, pitchHalfW);
+                          ballPos.coords[0] + pitch.X(15.0f) * -team->GetDynamicSide(),
+                          -pitch.halfW, pitch.halfW);
                       xFocus =
-                          clamp(ballPos.coords[0] + 16 * team->GetDynamicSide(),
-                                -pitchHalfW, pitchHalfW);
+                          clamp(ballPos.coords[0] + pitch.X(16.0f) * team->GetDynamicSide(),
+                                -pitch.halfW, pitch.halfW);
                       xFocusStrength = 0.2;
                       yFocus = ballPos.coords[1] * 0.95;
                       yFocusStrength = 0.5;
                     }
-                    lowYBound = -pitchHalfH * 0.75f + ballPos.coords[1] * 0.25f;
-                    highYBound = pitchHalfH * 0.75f + ballPos.coords[1] * 0.25f;
+                    lowYBound = -pitch.halfH * 0.75f + ballPos.coords[1] * 0.25f;
+                    highYBound = pitch.halfH * 0.75f + ballPos.coords[1] * 0.25f;
                     Vector3 basePos = AI_GetAdaptedFormationPosition(
                         match, players[i], backXBound, frontXBound, lowYBound,
                         highYBound, xFocus, xFocusStrength, yFocus,
@@ -936,48 +940,48 @@ void TeamAIController::PrepareSetPiece(e_GameMode setPiece, Team *other_team,
                       DO_VALIDATION;
                       float xOffset =
                           clamp((ballPos.coords[0] * -team->GetDynamicSide()) /
-                                    pitchHalfW,
+                                    pitch.halfW,
                                 -1.0, 1.0) *
                               0.5 +
                           0.5;  // 0 == close to our goal, 1 == far from our
                                 // goal
-                      backXBound = clamp(team->GetDynamicSide() * pitchHalfW *
+                      backXBound = clamp(team->GetDynamicSide() * pitch.halfW *
                                              (0.7 - xOffset * 0.7),
-                                         -pitchHalfW, pitchHalfW);
-                      frontXBound = clamp(team->GetDynamicSide() * pitchHalfW *
+                                         -pitch.halfW, pitch.halfW);
+                      frontXBound = clamp(team->GetDynamicSide() * pitch.halfW *
                                               (-0.3 - xOffset * 0.7),
-                                          -pitchHalfW, pitchHalfW);
+                                          -pitch.halfW, pitch.halfW);
                       // printf("fb: %f %f\n", backXBound, frontXBound);
                       xFocus = clamp(
-                          ballPos.coords[0] + 10 * -team->GetDynamicSide(),
-                          -pitchHalfW, pitchHalfW);
+                          ballPos.coords[0] + pitch.X(10.0f) * -team->GetDynamicSide(),
+                          -pitch.halfW, pitch.halfW);
                       xFocusStrength = 0.5 + xOffset * 0.2;
                       yFocus = ballPos.coords[1] * 0.4;
                       yFocusStrength = 0.6 + xOffset * 0.2;
                     } else {
                       float xOffset =
                           clamp((ballPos.coords[0] * -team->GetDynamicSide()) /
-                                    pitchHalfW,
+                                    pitch.halfW,
                                 -1.0, 1.0) *
                               0.5 +
                           0.5;  // 0 == close to our goal, 1 == far from our
                                 // goal
                       // xOffset *= 40.0;
-                      backXBound = clamp(team->GetDynamicSide() * pitchHalfW *
+                      backXBound = clamp(team->GetDynamicSide() * pitch.halfW *
                                              (1.0 - xOffset * 0.6),
-                                         -pitchHalfW, pitchHalfW);
-                      frontXBound = clamp(team->GetDynamicSide() * pitchHalfW *
+                                         -pitch.halfW, pitch.halfW);
+                      frontXBound = clamp(team->GetDynamicSide() * pitch.halfW *
                                               (0.5 - xOffset * 0.8),
-                                          -pitchHalfW, pitchHalfW);
+                                          -pitch.halfW, pitch.halfW);
                       xFocus =
-                          clamp(ballPos.coords[0] + 20 * team->GetDynamicSide(),
-                                -pitchHalfW, pitchHalfW);
+                          clamp(ballPos.coords[0] + pitch.X(20.0f) * team->GetDynamicSide(),
+                                -pitch.halfW, pitch.halfW);
                       xFocusStrength = 0.6 - xOffset * 0.4;
                       yFocus = ballPos.coords[1] * 0.2;
                       yFocusStrength = 0.8 - xOffset * 0.4;
                     }
-                    lowYBound = -pitchHalfH * 0.7;
-                    highYBound = pitchHalfH * 0.7;
+                    lowYBound = -pitch.halfH * 0.7;
+                    highYBound = pitch.halfH * 0.7;
                     Vector3 basePos = AI_GetAdaptedFormationPosition(
                         match, players[i], backXBound, frontXBound, lowYBound,
                         highYBound, xFocus, xFocusStrength, yFocus,
@@ -987,13 +991,13 @@ void TeamAIController::PrepareSetPiece(e_GameMode setPiece, Team *other_team,
                     if (!isTakerTeam) {
                       DO_VALIDATION;
                       if ((basePos - match->GetBall()->Predict(0).Get2D())
-                              .GetLength() < 9.15) {
+                              .GetLength() < pitch.R(9.15)) {
                         DO_VALIDATION;
                         basePos =
                             match->GetBall()->Predict(0).Get2D() +
                             (basePos - match->GetBall()->Predict(0).Get2D())
                                     .GetNormalized() *
-                                9.15;
+                                pitch.R(9.15);
                       }
                     }
 
@@ -1004,7 +1008,7 @@ void TeamAIController::PrepareSetPiece(e_GameMode setPiece, Team *other_team,
                   // wall
                   if (!isTakerTeam &&
                       (match->GetBall()->Predict(0).Get2D() -
-                       Vector3(team->GetDynamicSide() * pitchHalfW, 0, 0))
+                       Vector3(team->GetDynamicSide() * pitch.halfW, 0, 0))
                               .GetLength() < 40.0) {
                     DO_VALIDATION;
                     std::vector<Player *> result;
@@ -1014,13 +1018,13 @@ void TeamAIController::PrepareSetPiece(e_GameMode setPiece, Team *other_team,
                     for (unsigned int i = 0; i < result.size(); i++) {
                       DO_VALIDATION;
                       Vector3 toGoal =
-                          (Vector3(team->GetDynamicSide() * pitchHalfW, 0, 0) -
+                          (Vector3(team->GetDynamicSide() * pitch.halfW, 0, 0) -
                            match->GetBall()->Predict(0).Get2D())
                               .GetNormalized(0);
                       toGoal += Vector3(0, 1.0 - i, 0) * 0.07;
                       toGoal.Normalize();
                       result[i]->ResetPosition(
-                          match->GetBall()->Predict(0).Get2D() + toGoal * 9.15f,
+                          match->GetBall()->Predict(0).Get2D() + toGoal * pitch.R(9.15f),
                           match->GetBall()->Predict(0).Get2D());
                     }
                   }
@@ -1036,29 +1040,29 @@ void TeamAIController::PrepareSetPiece(e_GameMode setPiece, Team *other_team,
                     if (isTakerTeam) {
                       DO_VALIDATION;
                       backXBound =
-                          clamp(ballPos.coords[0] + 50 * team->GetDynamicSide(),
-                                -pitchHalfW, pitchHalfW);
+                          clamp(ballPos.coords[0] + pitch.X(50.0f) * team->GetDynamicSide(),
+                                -pitch.halfW, pitch.halfW);
                       frontXBound = clamp(
-                          ballPos.coords[0] + 10 * -team->GetDynamicSide(),
-                          -pitchHalfW, pitchHalfW);
+                          ballPos.coords[0] + pitch.X(10.0f) * -team->GetDynamicSide(),
+                          -pitch.halfW, pitch.halfW);
                       xFocus = ballPos.coords[0];
                       xFocusStrength = 0.6;
                       yFocus = 0.0;
                       yFocusStrength = 0.8;
                     } else {
                       backXBound =
-                          clamp(ballPos.coords[0] + 11 * team->GetDynamicSide(),
-                                -pitchHalfW, pitchHalfW);
+                          clamp(ballPos.coords[0] + pitch.X(11.0f) * team->GetDynamicSide(),
+                                -pitch.halfW, pitch.halfW);
                       frontXBound = clamp(
-                          ballPos.coords[0] + 20 * -team->GetDynamicSide(),
-                          -pitchHalfW, pitchHalfW);
+                          ballPos.coords[0] + pitch.X(20.0f) * -team->GetDynamicSide(),
+                          -pitch.halfW, pitch.halfW);
                       xFocus = ballPos.coords[0];
                       xFocusStrength = 1.0;
                       yFocus = 0.0;
                       yFocusStrength = 1.0;
                     }
-                    lowYBound = -pitchHalfH * 0.8;
-                    highYBound = pitchHalfH * 0.8;
+                    lowYBound = -pitch.halfH * 0.8;
+                    highYBound = pitch.halfH * 0.8;
                     Vector3 basePos = AI_GetAdaptedFormationPosition(
                         match, players[i], backXBound, frontXBound, lowYBound,
                         highYBound, xFocus, xFocusStrength, yFocus,
@@ -1068,18 +1072,18 @@ void TeamAIController::PrepareSetPiece(e_GameMode setPiece, Team *other_team,
                     signed int penaltySide =
                         (match->GetBall()->Predict(0).coords[0] < 0) ? -1 : 1;
                     if (basePos.coords[0] * penaltySide >
-                        pitchHalfW - 16.5 - 0.5)
+                        pitch.halfW - pitch.X(16.5) - 0.5)
                       basePos.coords[0] =
-                          (pitchHalfW - 16.5 - 0.5) * penaltySide;
+                          (pitch.halfW - pitch.X(16.5) - 0.5) * penaltySide;
 
                     // outside penalty arc as well
                     if ((basePos - match->GetBall()->Predict(0).Get2D())
-                            .GetLength() < 9.15 + 0.5) {
+                            .GetLength() < pitch.R(9.15) + 0.5) {
                       DO_VALIDATION;
                       basePos = match->GetBall()->Predict(0).Get2D() +
                                 (basePos - match->GetBall()->Predict(0).Get2D())
                                         .GetNormalized() *
-                                    (9.15 + 0.5);
+                                    (pitch.R(9.15) + 0.5);
                     }
 
                     players[i]->ResetPosition(
@@ -1092,8 +1096,8 @@ void TeamAIController::PrepareSetPiece(e_GameMode setPiece, Team *other_team,
                     DO_VALIDATION;
                     Vector3 basePos =
                         players[i]->GetFormationEntry().position *
-                        Vector3(-team->GetDynamicSide() * pitchHalfW * 0.7,
-                                -team->GetDynamicSide() * pitchHalfH * 0.7, 0);
+                        Vector3(-team->GetDynamicSide() * pitch.halfW * 0.7,
+                                -team->GetDynamicSide() * pitch.halfH * 0.7, 0);
 
                     players[i]->ResetPosition(
                         basePos, match->GetBall()->Predict(0).Get2D());
@@ -1121,8 +1125,8 @@ void TeamAIController::PrepareSetPiece(e_GameMode setPiece, Team *other_team,
                         formation_players[x]
                             ->GetFormationEntry()
                             .start_position *
-                        Vector3(-team->GetDynamicSide() * pitchHalfW,
-                                -team->GetDynamicSide() * pitchHalfH, 0);
+                        Vector3(-team->GetDynamicSide() * pitch.halfW,
+                                -team->GetDynamicSide() * pitch.halfH, 0);
                     players_to_position[x]->ResetPosition(
                         basePos, match->GetBall()->Predict(0).Get2D());
                   }

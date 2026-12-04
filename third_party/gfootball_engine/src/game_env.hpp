@@ -73,6 +73,8 @@ struct GameEnv {
   int last_step_rendered_frames_ = 1;
  public:
   ScenarioConfig scenario_config;
+  // The pitch of the current episode, from scenario_config at reset.
+  Pitch pitch;
   GameConfig game_config;
   GameContext* context = nullptr;
   GameState state = game_created;

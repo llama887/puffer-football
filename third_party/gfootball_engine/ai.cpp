@@ -79,6 +79,10 @@ class GameEnv_Python : public GameEnv {
 };
 
 BOOST_PYTHON_MODULE(_gameplayfootball) {
+  // The pitch scales a scenario may set (ScenarioConfig.pitch_scale_x/y).
+  bp::scope().attr("PITCH_SCALE_MIN") = pitchScaleMin;
+  bp::scope().attr("PITCH_SCALE_MAX") = pitchScaleMax;
+
   class_<std::vector<float> >("FloatVec")
       .def(vector_indexing_suite<std::vector<float> >());
 
@@ -170,6 +174,8 @@ BOOST_PYTHON_MODULE(_gameplayfootball) {
       .def("make", &ScenarioConfig::make)
       .staticmethod("make")
       .def_readwrite("ball_position", &ScenarioConfig::ball_position)
+      .def_readwrite("pitch_scale_x", &ScenarioConfig::pitch_scale_x)
+      .def_readwrite("pitch_scale_y", &ScenarioConfig::pitch_scale_y)
       .def_readwrite("left_team", &ScenarioConfig::left_team)
       .def_readwrite("right_team", &ScenarioConfig::right_team)
       .def_readwrite("left_agents", &ScenarioConfig::left_agents)
