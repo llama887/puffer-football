@@ -84,6 +84,7 @@ bool _PassFiddlingEnabled() {
 
 void Humanoid::Process() {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
   auto currentMentalImage = match->GetMentalImage(mentalImageTime);
   // this might be the solution to long-term imbalance
   decayingPositionOffset *= 0.95f;
@@ -731,18 +732,18 @@ void Humanoid::Process() {
       CastPlayer()->GetFormationEntry().role == e_PlayerRole_GK &&
       (match->IsInSetPiece() == false && match->IsInPlay() == true)) {
     DO_VALIDATION;
-    if (match->GetBall()->Predict(0).coords[1] > 20.05f) {
+    if (match->GetBall()->Predict(0).coords[1] > pitch.Y(20.05f)) {
       DO_VALIDATION;
-      OffsetPosition(Vector3(0, clamp(20.05f - match->GetBall()->Predict(0).coords[1], -0.5f, 0.5f), 0) * 0.3f);
+      OffsetPosition(Vector3(0, clamp(pitch.Y(20.05f) - match->GetBall()->Predict(0).coords[1], -0.5f, 0.5f), 0) * 0.3f);
     }
-    if (match->GetBall()->Predict(0).coords[1] < -20.05f) {
+    if (match->GetBall()->Predict(0).coords[1] < -pitch.Y(20.05f)) {
       DO_VALIDATION;
-      OffsetPosition(Vector3(0, clamp(-20.05f - match->GetBall()->Predict(0).coords[1], -0.5f, 0.5f), 0) * 0.3f);
+      OffsetPosition(Vector3(0, clamp(-pitch.Y(20.05f) - match->GetBall()->Predict(0).coords[1], -0.5f, 0.5f), 0) * 0.3f);
     }
     if (match->GetBall()->Predict(0).coords[0] * -team->GetDynamicSide() >
-        -pitchHalfW + 16.4f) {
+        -pitch.halfW + pitch.X(16.4f)) {
       DO_VALIDATION;
-      OffsetPosition(Vector3(clamp((-pitchHalfW + 16.4f) -
+      OffsetPosition(Vector3(clamp((-pitch.halfW + pitch.X(16.4f)) -
                                        match->GetBall()->Predict(0).coords[0] *
                                            -team->GetDynamicSide(),
                                    -0.5f, 0.5f),
@@ -750,9 +751,9 @@ void Humanoid::Process() {
                      -team->GetDynamicSide() * 0.3f);
     }
     if (match->GetBall()->Predict(0).coords[0] * -team->GetDynamicSide() <
-        -pitchHalfW + 0.1f) {
+        -pitch.halfW + 0.1f) {
       DO_VALIDATION;
-      OffsetPosition(Vector3(clamp((-pitchHalfW + 0.1f) -
+      OffsetPosition(Vector3(clamp((-pitch.halfW + 0.1f) -
                                        match->GetBall()->Predict(0).coords[0] *
                                            -team->GetDynamicSide(),
                                    -0.5f, 0.5f),
@@ -1789,6 +1790,7 @@ float Humanoid::GetBodyBallDistanceAdvantage(const Animation *anim, e_FunctionTy
 }
 
 signed int Humanoid::GetBestCheatableAnimID(const DataSet &sortedDataSet, bool useDesiredMovement, const Vector3 &desiredDirection, float desiredVelocityFloat, bool useDesiredBodyDirection, const Vector3 &desiredBodyDirectionRel, std::vector<Vector3> &positions_ret, int &animTouchFrame_ret, float &radiusOffset_ret, Vector3 &touchPos_ret, Vector3 &fullActionSmuggle_ret, Vector3 &actionSmuggle_ret, radian &rotationSmuggle_ret, e_InterruptAnim localInterruptAnim, bool preferPassAndShot) const {
+  const Pitch &pitch = GetPitch();
 
   // never allow touchanims when someone else is holding the ball in his/her hands
   if (match->GetBallRetainer() != 0 && match->GetBallRetainer() != player) return -1;
@@ -1880,8 +1882,8 @@ signed int Humanoid::GetBestCheatableAnimID(const DataSet &sortedDataSet, bool u
       if (match->GetBallRetainer() != player) {
         DO_VALIDATION;
         Vector3 absBallPos = match->GetBall()->Predict(animTouchFrame * 10);
-        if (fabs(absBallPos.coords[0]) > pitchHalfW + lineHalfW + 0.11f ||
-            fabs(absBallPos.coords[1]) > pitchHalfH + lineHalfW + 0.11f) {
+        if (fabs(absBallPos.coords[0]) > pitch.halfW + lineHalfW + 0.11f ||
+            fabs(absBallPos.coords[1]) > pitch.halfH + lineHalfW + 0.11f) {
           DO_VALIDATION;
           touchNum++;
           continue;

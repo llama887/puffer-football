@@ -120,13 +120,19 @@ struct ScenarioConfig {
   bool LeftTeamOwnsBall() { DO_VALIDATION;
     float leftDistance = 1000000;
     float rightDistance = 1000000;
+    // The ball as the scenario placed it on the full-size pitch (reset
+    // scales ball_position to the pitch), so the answer does not depend on
+    // the pitch size.
+    Vector3 ball = ball_position;
+    ball.coords[0] = ball.coords[0] / pitch_scale_x;
+    ball.coords[1] = ball.coords[1] / pitch_scale_y;
     for (auto& player : left_team) { DO_VALIDATION;
       leftDistance = std::min(leftDistance,
-          (player.start_position - ball_position).GetLength());
+          (player.start_position - ball).GetLength());
     }
     for (auto& player : right_team) { DO_VALIDATION;
       rightDistance = std::min(rightDistance,
-          (player.start_position - ball_position).GetLength());
+          (player.start_position - ball).GetLength());
     }
     return leftDistance < rightDistance;
   }
@@ -168,6 +174,12 @@ struct ScenarioConfig {
   }
   // Start ball position.
   Vector3 ball_position;
+  // Pitch size as a fraction of the full-size pitch: x is its length, y its
+  // width (pitchScaleMin .. pitchScaleMax, see pitch.hpp).  The positions in
+  // a scenario (ball_position, the players) are relative to the pitch, so
+  // the same scenario shrinks with it.  Read at reset.
+  float pitch_scale_x = 1.0f;
+  float pitch_scale_y = 1.0f;
   // Initial configuration of left team.
   std::vector<FormationEntry> left_team;
   // Initial configuration of right team.
@@ -247,6 +259,9 @@ class GameContext {
   boost::shared_ptr<Scene3D> scene3D;
   boost::intrusive_ptr<Node> fullbodyNode;
   boost::intrusive_ptr<Node> goalsNode;
+  // The x of every vertex of the goals as the model has it (full-size pitch);
+  // filled the first time a match is played on another pitch size.
+  std::vector<float> goalsModelX;
   boost::intrusive_ptr<Node> stadiumRender;
   boost::intrusive_ptr<Node> stadiumNoRender;
   Properties *config = nullptr;

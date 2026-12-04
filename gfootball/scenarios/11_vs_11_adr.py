@@ -462,7 +462,10 @@ def build_scenario(builder):
   racing = fetch > 0.035
   values[adr.LOOSE_BALL] = racing
   values[adr.HELD_DIRECTIONS] = held
-  spaced = _separate([tuple(p) for p in positions])
+  # The scene is relative to the pitch, but two players still need a body's
+  # width between them: on a smaller pitch that is a larger share of it.
+  spaced = _separate([tuple(p) for p in positions],
+                     min_gap=_MIN_GAP / min(builder.PitchScale()))
   if offsides or (ahead and not racing):
     # In a race only offside matters (the race already placed everyone).
     _keep_attackers_ahead(spaced, roles, [] if racing else ahead, ball_x, ball_y,

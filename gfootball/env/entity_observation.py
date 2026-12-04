@@ -46,7 +46,10 @@ STEPS_LEFT_SCALE = 100.0
 _PLAYER_VELOCITY_SCALE = 0.02
 _BALL_VELOCITY_SCALE = 0.05
 # Pitch length and width in observation units (x in [-1, 1], y in
-# [-0.42, 0.42]); offsets are divided by these.
+# [-0.42, 0.42]); offsets are divided by these.  They are the full-size
+# pitch's at every pitch size (gfootball/env/pitch.py): observations keep
+# their units on a smaller pitch, where only the goals and touchlines the
+# context block points at are closer.
 PITCH_SIZE = np.array([2.0, 0.84], dtype=np.float32)
 
 # The engine's actions, with the 16-direction ones (football_action_set.
@@ -182,7 +185,7 @@ def _team_block(view, team, length):
   return positions, velocities, keepers, tired
 
 
-def _build_side(views, sticky, out):
+def _build_side(views, sticky, out, pitch_scale):
   """Rows for the agents of one team, which all share one view of the pitch."""
   view = views[0]
   own_count = len(view['left_team'])
@@ -267,18 +270,19 @@ def _build_side(views, sticky, out):
       sticky[agents])
   out[agents, context['game_mode'] + int(view['game_mode'])] = 1
   out[agents, context['steps_left']] = view['steps_left'] / STEPS_LEFT_SCALE
-  for name, landmark in (('attacked_goal', (1.0, 0.0)),
-                         ('own_goal', (-1.0, 0.0))):
+  length, width = (1.0, 1.0) if pitch_scale is None else pitch_scale
+  for name, landmark in (('attacked_goal', (1.0 * length, 0.0)),
+                         ('own_goal', (-1.0 * length, 0.0))):
     out[agents, context[name]:context[name] + 2] = (
         (np.asarray(landmark, dtype=np.float32) - self_positions) / PITCH_SIZE)
-  half_width = PITCH_SIZE[1] / 2
+  half_width = np.float32(PITCH_SIZE[1] / 2 * width)
   out[agents, context['touchlines']] = (
       (half_width - self_positions[:, 1]) / PITCH_SIZE[1])
   out[agents, context['touchlines'] + 1] = (
       (-half_width - self_positions[:, 1]) / PITCH_SIZE[1])
 
 
-def build(views, sticky, out=None):
+def build(views, sticky, out=None, pitch_scale=None):
   """Entity rows for the 22 agents of one match.
 
   `views` are the engine's raw per-agent observations in agent order (11
@@ -286,6 +290,9 @@ def build(views, sticky, out=None):
   the controlled player, -1 for an agent without one), `sticky` the (22,
   STICKY_ACTIONS) buttons each agent holds (press_buttons).  Writes into
   `out` (22, SIZE) when given; agents without a player get all-zero rows.
+  `pitch_scale` is the pitch's (length, width) as fractions of full size
+  (None: full size): the goals and touchlines of the context block are
+  that pitch's; everything keeps its units.
   """
   if len(views) != PLAYERS:
     raise ValueError('expected 22 agent views, got {}'.format(len(views)))
@@ -294,5 +301,5 @@ def build(views, sticky, out=None):
   else:
     out.fill(0)
   for side in (slice(0, TEAM), slice(TEAM, PLAYERS)):
-    _build_side(views[side], np.asarray(sticky)[side], out[side])
+    _build_side(views[side], np.asarray(sticky)[side], out[side], pitch_scale)
   return out

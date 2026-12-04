@@ -64,10 +64,26 @@ std::string Position::debug() {
 
 void GameEnv::setConfig(ScenarioConfig& scenario_config) {
   DO_VALIDATION;
+  if (!(scenario_config.pitch_scale_x >= pitchScaleMin &&
+        scenario_config.pitch_scale_x <= pitchScaleMax &&
+        scenario_config.pitch_scale_y >= pitchScaleMin &&
+        scenario_config.pitch_scale_y <= pitchScaleMax)) {
+    Log(e_FatalError, "football", "setConfig",
+        "pitch_scale_x and pitch_scale_y have to be in [" +
+            std::to_string(pitchScaleMin) + ", " +
+            std::to_string(pitchScaleMax) + "], got " +
+            std::to_string(scenario_config.pitch_scale_x) + " and " +
+            std::to_string(scenario_config.pitch_scale_y));
+  }
+  pitch = Pitch(scenario_config.pitch_scale_x, scenario_config.pitch_scale_y);
+  // Scenario positions are relative to the pitch: (1, 0) is the middle of
+  // the goal line whatever the size.  The players' start positions are
+  // fractions of the pitch's half length and width already; the ball's is in
+  // full-pitch units and scales here.
   scenario_config.ball_position.coords[0] =
-      scenario_config.ball_position.coords[0] * X_FIELD_SCALE;
+      scenario_config.ball_position.coords[0] * X_FIELD_SCALE * pitch.scaleX;
   scenario_config.ball_position.coords[1] =
-      scenario_config.ball_position.coords[1] * Y_FIELD_SCALE;
+      scenario_config.ball_position.coords[1] * Y_FIELD_SCALE * pitch.scaleY;
   std::vector<SideSelection> setup = GetMenuTask()->GetControllerSetup();
   CHECK(setup.size() == 2 * MAX_PLAYERS);
   int controller = 0;
@@ -402,6 +418,27 @@ void GameEnv::ProcessState(EnvState* state) {
   state->process(waiting_for_game_count);
   context->ProcessState(state);
   context->gameTask->GetMatch()->ProcessState(state);
+  // The pitch size closes the state, and only for a pitch that is not full
+  // size: a full-size state is byte for byte what it was before pitches
+  // could be scaled, and loads in either engine.  A state is only valid on
+  // the pitch it was saved on.
+  if (state->Load()) {
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+    if (!state->eos()) {
+      state->process(scale_x);
+      state->process(scale_y);
+    }
+    if (scale_x != pitch.scaleX || scale_y != pitch.scaleY) {
+      Log(e_FatalError, "football", "set_state",
+          "Current environment pitch size != pitch size in the state.");
+    }
+  } else if (!pitch.IsFullSize()) {
+    float scale_x = pitch.scaleX;
+    float scale_y = pitch.scaleY;
+    state->process(scale_x);
+    state->process(scale_y);
+  }
 }
 
 void GameEnv::render(bool swap_buffer) {

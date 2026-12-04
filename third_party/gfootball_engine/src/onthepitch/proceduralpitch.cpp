@@ -63,6 +63,7 @@ Uint32 GetPitchDiffuseColor(SDL_Surface *pitchSurf, Vector3 *seamlessTex,
                             float *overlay_alphaTex, float xCoord,
                             float yCoord) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   float texMultiplier = 0.3f;
   float texScale = 0.32f;
@@ -118,8 +119,8 @@ Uint32 GetPitchDiffuseColor(SDL_Surface *pitchSurf, Vector3 *seamlessTex,
   // fake ambient occlusion
   Vector3 lightPos = Vector3(0, 0, 0);
   float darkness =
-      1.0f - std::pow(clamp((lightPos - Vector3(xCoord / pitchHalfW,
-                                                yCoord / pitchHalfH, 0))
+      1.0f - std::pow(clamp((lightPos - Vector3(xCoord / pitch.halfW,
+                                                yCoord / pitch.halfH, 0))
                                     .GetLength() *
                                 0.7f,
                             0.0, 1.0),
@@ -129,10 +130,18 @@ Uint32 GetPitchDiffuseColor(SDL_Surface *pitchSurf, Vector3 *seamlessTex,
   g *= darkness;
   b *= darkness;
 
-  float overlayX = ((xCoord / pitchFullHalfW) * 0.5 + 0.5) * overlayTexW;
-  float overlayY = ((yCoord / pitchFullHalfH) * 0.5 + 0.5) * overlayTexH;
+  // The lines are a picture of the full-size pitch (rim included): it is
+  // squeezed onto this pitch, and there are no lines beyond its edge.
+  float linesX = xCoord / pitch.scaleX;
+  float linesY = yCoord / pitch.scaleY;
+  float overlayX = ((linesX / pitchFullHalfW) * 0.5 + 0.5) * overlayTexW;
+  float overlayY = ((linesY / pitchFullHalfH) * 0.5 + 0.5) * overlayTexH;
   Vector3 overlay = BilinearSample(overlayTex, overlayX, overlayY, overlayTexW, overlayTexH);
   float overlay_alpha = BilinearSample(overlay_alphaTex, overlayX, overlayY, overlayTexW, overlayTexH);
+  if (!pitch.IsFullSize() && (fabs(linesX) >= pitchFullHalfW ||
+                              fabs(linesY) >= pitchFullHalfH)) {
+    overlay_alpha = 0.0f;
+  }
   r = clamp(r * (1.0 - overlay_alpha) + overlay.coords[0] * overlay_alpha, 0, 255);
   g = clamp(g * (1.0 - overlay_alpha) + overlay.coords[1] * overlay_alpha, 0, 255);
   b = clamp(b * (1.0 - overlay_alpha) + overlay.coords[2] * overlay_alpha, 0, 255);
@@ -181,11 +190,12 @@ float GetSmoothGrassDirection(float coord, float repeat,
 Uint32 GetPitchNormalColor(SDL_Surface *pitchSurf, float xCoord, float yCoord,
                            float repeatMultiplier) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
   float noisefac = 0.06f;
 
   Vector3 normal = Vector3(0, 0, 1);
 
-  if (fabs(xCoord) < pitchHalfW && fabs(yCoord) < pitchHalfH) {
+  if (fabs(xCoord) < pitch.halfW && fabs(yCoord) < pitch.halfH) {
     DO_VALIDATION;
 
     float xRepeat = 11.0f * repeatMultiplier;

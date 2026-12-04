@@ -588,20 +588,21 @@ void HumanController::Reset() {
 void HumanController::_GetHidInput(Vector3 &rawInputDirection,
                                    float &rawInputVelocityFloat) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
   rawInputDirection = hid->GetDirection();
-  if (CastPlayer()->GetPosition().coords[0] > pitchHalfW) {
+  if (CastPlayer()->GetPosition().coords[0] > pitch.halfW) {
     DO_VALIDATION;
     rawInputDirection.coords[0] = std::min(0.0f, rawInputDirection.coords[0]);
   }
-  if (CastPlayer()->GetPosition().coords[0] < -pitchHalfW) {
+  if (CastPlayer()->GetPosition().coords[0] < -pitch.halfW) {
     DO_VALIDATION;
     rawInputDirection.coords[0] = std::max(0.0f, rawInputDirection.coords[0]);
   }
-  if (CastPlayer()->GetPosition().coords[1] > pitchHalfH) {
+  if (CastPlayer()->GetPosition().coords[1] > pitch.halfH) {
     DO_VALIDATION;
     rawInputDirection.coords[1] = std::min(0.0f, rawInputDirection.coords[1]);
   }
-  if (CastPlayer()->GetPosition().coords[1] < -pitchHalfH) {
+  if (CastPlayer()->GetPosition().coords[1] < -pitch.halfH) {
     DO_VALIDATION;
     rawInputDirection.coords[1] = std::max(0.0f, rawInputDirection.coords[1]);
   }
