@@ -997,6 +997,37 @@ class PufferEnvTest(_PitchTest):
     self.assertEqual(info['pitch_length_scale'], 0.75)
     self.assertEqual(pitch.of(scenario()), (1.0, 1.0))
 
+  def test_env_workers_read_the_shared_scale(self):
+    """The trainer's env workers are separate processes: a scale the
+    trainer writes reaches them, and the episodes they start afterwards
+    are played on it."""
+    shared = multiprocessing.RawValue('d', 0.5)
+    vecenv = puffer_env.make_vector_env(
+        num_workers=2, envs_per_worker=1, seed=3, observation='entities',
+        frame_stack=1, pitch_scale=shared)
+    self.addCleanup(vecenv.close)
+    rng = np.random.RandomState(0)
+    vecenv.reset(seed=3)
+
+    def finished(count):
+      scales = []
+      for _ in range(4000):
+        actions = rng.randint(0, vecenv.single_action_space.n,
+                              size=vecenv.num_agents)
+        infos = vecenv.step(actions)[-1]
+        scales.extend(info['pitch_length_scale'] for info in infos
+                      if 'pitch_length_scale' in info)
+        if len(scales) >= count:
+          return scales
+      self.fail('episodes did not end')
+
+    self.assertEqual(set(finished(2)), {0.5})
+    shared.value = 0.75
+    # Episodes already under way finish on the old size; every worker's
+    # later ones are on the new.
+    later = finished(8)
+    self.assertEqual(set(later[-4:]), {0.75})
+
   def test_without_the_option_nothing_about_the_pitch_is_reported(self):
     env = puffer_env.FootballPufferEnv(seed=1, observation='entities',
                                        frame_stack=1)
