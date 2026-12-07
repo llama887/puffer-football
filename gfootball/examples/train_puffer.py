@@ -1470,6 +1470,10 @@ def build_parser():
                            'policy unchanged (Ng, Harada & Russell 1999); '
                            '0 disables')
   parser.add_argument('--gae-lambda', type=float, default=0.95)
+  parser.add_argument('--possession-potential', type=float, default=0.0,
+                      help='potential-based shaping: +this to the team that '
+                           'owns the ball, -this to the other, 0 when it is '
+                           'loose; added to the ball potential; 0 disables')
   parser.add_argument('--player-potential', type=float, default=0.0,
                       help='potential-based shaping scale for the closest '
                            'teammate to the ball; added to '
@@ -1881,6 +1885,7 @@ def main():
       ball_potential_scale=args.ball_potential,
       player_potential_scale=args.player_potential,
       player_potential_fade_speed=args.player_potential_fade_speed,
+      possession_potential_scale=args.possession_potential,
       potential_gamma=args.gamma,
       adr_shared=adr_shared,
       adr_probe_fraction=args.adr_probe_fraction,
@@ -1925,6 +1930,7 @@ def main():
       'evaluation_episodes': args.evaluation_episodes,
       'ball_potential': args.ball_potential,
       'player_potential': args.player_potential,
+      'possession_potential': args.possession_potential,
       'player_potential_fade_speed': args.player_potential_fade_speed,
       'adr_probe_fraction': args.adr_probe_fraction,
       'adr_buffer_size': args.adr_buffer_size,

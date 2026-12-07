@@ -88,6 +88,9 @@ PLAYER_POTENTIAL=${PLAYER_POTENTIAL:-0}
 # (ball-direction units: dribble <~0.27, struck ball ~1), so kicking costs no
 # potential; 0 keeps the plain distance potential.
 PLAYER_POTENTIAL_FADE_SPEED=${PLAYER_POTENTIAL_FADE_SPEED:-0}
+# POSSESSION_POTENTIAL=r: +r potential to the team owning the ball, -r to the
+# other, so winning or losing the ball pays at once; 0 disables.
+POSSESSION_POTENTIAL=${POSSESSION_POTENTIAL:-0}
 # ADR (gfootball/adr.py): every episode draws its settings from ranges that
 # grow and shrink with probe episodes.  ADR_PROBE_DEFENCE defends the probes:
 # 'bot' (the default: the engine's built-in AI, starting easy; every
@@ -340,6 +343,7 @@ cd "$RUN_ROOT"
   --ball-potential "$BALL_POTENTIAL" \
   --player-potential "$PLAYER_POTENTIAL" \
   --player-potential-fade-speed "$PLAYER_POTENTIAL_FADE_SPEED" \
+  --possession-potential "$POSSESSION_POTENTIAL" \
   "${ADR_ARGS[@]}" \
   "${FETCH_ARGS[@]}" \
   "${TOUCH_ARGS[@]}" \

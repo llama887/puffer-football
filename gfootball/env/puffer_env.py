@@ -383,7 +383,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                lateral_scaling='absolute', kick_hold_steps=1,
                wide_practice_fraction=0.0, power_kicks=False,
                directions=8, dead_ball_touches=0, match_fraction=0.0,
-               match_steps=600, foul_reward=0.0):
+               match_steps=600, foul_reward=0.0,
+               possession_potential_scale=0.0):
     if touch_scale is not None and observation != 'entities':
       raise ValueError('the touch reward needs entity observations')
     if dead_ball_touches < 0:
@@ -594,6 +595,11 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._ball_potential_scale = float(ball_potential_scale)
     self._player_potential_scale = float(player_potential_scale)
     self._player_potential_fade_speed = float(player_potential_fade_speed)
+    # +scale to the team that owns the ball and -scale to the other (0 when
+    # it is loose), so winning the ball pays at once.  The self-play defence
+    # of the 2026-12 foul-fix runs, no longer able to foul, let its own
+    # attack score 0.62-0.88 of easy scenes (analysis/selfplay-gap-20261201).
+    self._possession_potential_scale = float(possession_potential_scale)
     self._potential_gamma = float(potential_gamma)
     self._attack_potential = 0.0
     self._defence_potential = 0.0
@@ -642,7 +648,12 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     right = weight * closest_player_potential(
         frame[44:66], frame[88:90], self._player_potential_scale)
     attack, defence = (left, right) if self._attacking_left else (right, left)
-    return ball + attack, -ball + defence
+    # simple115v2 94:97 is the none/left/right ownership one-hot.
+    owner = int(np.argmax(frame[94:97]))
+    held = 0.0 if owner == 0 else (
+        1.0 if (owner == 1) == self._attacking_left else -1.0)
+    held *= self._possession_potential_scale
+    return ball + attack + held, -ball + defence - held
 
   def _make_env(self, bot):
     """A headless engine: self-play (22 agents) or, with `bot`, agents on
@@ -742,7 +753,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._warmup_actions = held if held.any() else None
     if self._warmup_actions is not None:
       self._active_mask.fill(False)
-    if self._ball_potential_scale or self._player_potential_scale:
+    if (self._ball_potential_scale or self._player_potential_scale or
+        self._possession_potential_scale):
       self._set_potentials(observations)
     if self._fetch_reward in ('team_potential', 'agent_potential'):
       self._fetch_potential = self._fetch_potentials()
@@ -1055,7 +1067,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     # +1 means the ball is on the goal being attacked, -1 the other end.
     advance = float(frame[88] if self._attacking_left else -frame[88])
     self._advance_sum += advance
-    if self._ball_potential_scale or self._player_potential_scale:
+    if (self._ball_potential_scale or self._player_potential_scale or
+        self._possession_potential_scale):
       # Shape each side from its own combined state potential. The terminal
       # state has zero potential even on timeout or a conceded goal, so the
       # discounted shaping return is always exactly -Phi(initial state).
