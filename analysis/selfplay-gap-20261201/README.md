@@ -106,6 +106,26 @@ Push recipe with `HIDDEN_SIZE=512` (round 4's best arm, phid512, is the
 control), seeds 0–2: `h5foul` (`FOUL_REWARD=1`) and `h5foulm` (`FOUL_REWARD=1`,
 `MATCH_FRACTION=0.05`).  Report: `/scratch/wz2445/experiments/round5-score/report.txt`.
 
+Results (scored 2026-12-02, `round5-score/report.txt`; best checkpoint by
+in-training vs_bot, three seeds each):
+
+| | vs bot, start | vs bot, d0.5 | vs itself, start: goal / penalty | full self-play match: ball dead |
+|---|---|---|---|---|
+| phid512 (control) | 0.41 (0.40/0.41/0.42) | 0.25 | 0.36 / 0.42 | 91% |
+| h5foul | 0.54 (0.57/0.52/0.54) | 0.21 | 0.74 / 0.00 | 83% |
+| h5foulm | 0.55 (0.68/0.57/0.39) | 0.22 | 0.72 / 0.00 | 90% |
+
+The foul fix removes the penalties and raises the score against the bot at
+the start scene by 0.13 on every seed, but not at difficulty 0.5, and final
+checkpoints fall back to 0.40-0.43.  Without fouls the self-play defence
+barely defends: its own attack scores 0.72-0.74, near the ~0.8 against no
+defence.  The 5% of matches changed little.
+
+Round 6 (queued 2026-12-07, foul-fix recipe, control h5foul): `h6poss`
+(`POSSESSION_POTENTIAL=0.2`, pays the team winning the ball) and `h6bot`
+(`ADR_PROBE_FRACTION=0.5`, half of training against the bot).  Report:
+`/scratch/wz2445/experiments/round6-score/report.txt`.
+
 What a fully self-playing policy still needs after the foul fix, in order:
 scenes that start with the attack's own set piece (free kick, corner, goal
 kick, throw-in) so the taker learns to take it; scenes with the ball far from
