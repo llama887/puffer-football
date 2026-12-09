@@ -126,6 +126,24 @@ Round 6 (queued 2026-12-07, foul-fix recipe, control h5foul): `h6poss`
 (`ADR_PROBE_FRACTION=0.5`, half of training against the bot).  Report:
 `/scratch/wz2445/experiments/round6-score/report.txt`.
 
+Round 6 results (scored 2026-12-08, `round6-score/report.txt`):
+
+| | vs bot, start | vs bot, d0.5 | vs itself, start: goal | self-play match: ball dead | vs bot match: goal difference |
+|---|---|---|---|---|---|
+| h5foul (control) | 0.54 | 0.21 (0.17/0.27/0.20) | 0.74 | 83% | +0.02 |
+| h6poss | 0.52 | **0.33** (0.33/0.30/0.36) | **0.63** | **59%** | **+0.40** |
+| h6bot | 0.56 | 0.29 (0.36/0.15/0.36) | 0.83 | 79% | +0.03 |
+
+`POSSESSION_POTENTIAL` is the first change that helps beyond the start scene:
++0.12 at difficulty 0.5 on every seed, a defence that concedes less to its own
+attack, much less dead ball in full matches, and final checkpoints that keep
+0.50 at the start scene (h5foul falls to 0.40).  ADR still barely expands
+(ball distance at most 0.23-0.41 of 1.0 in every run).
+
+Round 7 (queued 2026-12-08, h6poss recipe, control h6poss): `h7pb`
+(`POSSESSION_POTENTIAL=0.2`, `ADR_PROBE_FRACTION=0.5`) and `h7poss4`
+(`POSSESSION_POTENTIAL=0.4`).  Report: `/scratch/wz2445/experiments/round7-score/report.txt`.
+
 What a fully self-playing policy still needs after the foul fix, in order:
 scenes that start with the attack's own set piece (free kick, corner, goal
 kick, throw-in) so the taker learns to take it; scenes with the ball far from
