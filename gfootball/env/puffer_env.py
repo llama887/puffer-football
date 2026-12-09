@@ -357,7 +357,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                power_kicks=False,
                directions=8, factored_actions=False,
                keeper_waits=False, keeper_margin=None,
-               adr_probe_opponent='range'):
+               adr_probe_opponent='range', penalty_value=0.0,
+               fsp_defence_fraction=0.0):
     if touch_scale is not None and observation != 'entities':
       raise ValueError('the touch reward needs entity observations')
     self._touch_scale = touch_scale
@@ -376,6 +377,20 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._team_owned = np.zeros(2, dtype=bool)
     self._touch_paid = np.zeros(22, dtype=bool)
     self._touches = 0
+    # penalty_value (PENALTY_VALUE): an episode ending on a penalty awarded
+    # to the attack pays its rows that many goals and the defence's rows
+    # minus that (episode_outcome decides who was awarded it); 0 is off.
+    if not np.isfinite(penalty_value) or penalty_value < 0:
+      raise ValueError('penalty_value must be finite and non-negative')
+    self._penalty_value = float(penalty_value)
+    self._penalty_reward = 0.0
+    # fsp_defence_fraction (FSP_DEFENCE_FRACTION): share of non-probe
+    # training episodes where a historical pool snapshot plays the ATTACK
+    # while the learner plays DEFENCE only (symmetric Fictitious Self-Play
+    # balancing the 20% attack-only ADR probes).  Zero-shaping, 0 disables.
+    if not np.isfinite(fsp_defence_fraction) or not 0.0 <= float(fsp_defence_fraction) <= 1.0:
+      raise ValueError('fsp_defence_fraction must lie in [0, 1]')
+    self._fsp_defence_fraction = float(fsp_defence_fraction)
     # keeper_waits (KEEPER_WAITS): in a race for a loose ball the defending
     # keeper is held idle and its row hidden (never trained on those
     # frames, like other scripted ones) until an outfield player of either
@@ -578,11 +593,14 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     # the bot), and its actions for the next step, computed with each
     # observation.
     self._episode_defence = self._frozen_defence
+    self._episode_attack = None
     self._bot_episode = False
     self._defence_actions = None
-    # How the episode's defence actions reach the engine: its own layout
-    # and kick holds (kick_hold.SideActions), one per layout seen.
+    self._attack_actions = None
+    # How the episode's defence/attack actions reach the engine: each side's
+    # own layout and kick holds (kick_hold.SideActions), one per layout seen.
     self._defence_side = None
+    self._attack_side = None
     self._side_actions_by_layout = {}
     # Entity mode: the engine's raw per-agent views of the latest frame, and
     # the sticky buttons each agent holds (entity_observation.press_buttons).
@@ -752,10 +770,22 @@ class FootballPufferEnv(pufferlib.PufferEnv):
         self._pool_defence(self._adr_values[adr.OPPONENT])
         if probe and self._probe_pool else
         self._probe_defence if probe else self._frozen_defence)
+    self._episode_attack = None
+    if (not probe and self._episode_defence is None and
+        not self._bot_episode and self._probe_pool and
+        self._fsp_defence_fraction > 0 and self._adr_opponents.value > 0 and
+        self._episode_rng.random() < self._fsp_defence_fraction):
+      snap_index = int(self._episode_rng.integers(
+          0, int(self._adr_opponents.value)))
+      self._episode_attack = self._pool_defence(snap_index)
     if self._episode_defence is not None:
       self._episode_defence.start_episode()
       self._defence_side = self._side_actions(self._episode_defence.layout)
       self._defence_side.reset()
+    if self._episode_attack is not None:
+      self._episode_attack.start_episode()
+      self._attack_side = self._side_actions(self._episode_attack.layout)
+      self._attack_side.reset()
     observations = self._from_engine(self._engine.reset())
     self._sticky.fill(0)
     scene = adr.read_scene(config)
@@ -911,12 +941,19 @@ class FootballPufferEnv(pufferlib.PufferEnv):
   def _defending_rows(self):
     return slice(11, 22) if self._attacking_left else slice(0, 11)
 
+  def _attacking_rows(self):
+    return slice(0, 11) if self._attacking_left else slice(11, 22)
+
 
   def _set_active_players(self):
     self._active_mask.fill(True)
     if self._episode_defence is not None or self._bot_episode:
       # The defence is acted by this worker or the bot, never the caller.
       self._active_mask[self._defending_rows()] = False
+    if self._episode_attack is not None:
+      # FSP defence episode: the attack is acted by a historical pool
+      # snapshot, so only the defending rows are trained.
+      self._active_mask[self._attacking_rows()] = False
     if self._keeper_row is not None:
       # A waiting keeper is scripted: hidden like any scripted row.
       self._active_mask[self._keeper_row] = False
@@ -1019,6 +1056,13 @@ class FootballPufferEnv(pufferlib.PufferEnv):
           self.observations[defending],
           np.asarray(observations, dtype=np.float32).reshape(
               self.num_agents, -1)[defending])
+    if self._episode_attack is not None:
+      # Historical pool attack reads its rows before they are hidden below.
+      attacking = self._attacking_rows()
+      self._attack_actions = self._episode_attack.act(
+          self.observations[attacking],
+          np.asarray(observations, dtype=np.float32).reshape(
+              self.num_agents, -1)[attacking])
     self.observations[~self._active_mask] = 0
 
   def reset(self, seed=None):
@@ -1083,6 +1127,12 @@ class FootballPufferEnv(pufferlib.PufferEnv):
         controlled[self._keeper_row - defending.start] = False
       directions[defending], actions[defending] = self._defence_side(
           self._defence_actions, controlled=controlled)
+    if self._episode_attack is not None:
+      attacking = self._attacking_rows()
+      controlled = (self._warmup_actions[attacking] == 0 if warmup
+                    else None)
+      directions[attacking], actions[attacking] = self._attack_side(
+          self._attack_actions, controlled=controlled)
     if warmup:
       pressed = self._warmup_actions > 0
       actions[pressed] = self._warmup_actions[pressed]
@@ -1161,6 +1211,18 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       rewards = rewards + self._touch_rewards(episode_active_mask)
     self._outcome.step(self._outcome_view(observations),
                        paid=self._attack_paid)
+    self._penalty_reward = 0.0
+    if done and self._penalty_value:
+      # A penalty awarded to the attack ends the episode before it is
+      # taken: worth penalty_value of a goal, zero-sum like the score.
+      attack_reward = info['score_reward'] * (
+          1.0 if self._attacking_left else -1.0)
+      if self._outcome.ending(self._outcome_view(observations),
+                              attack_reward) == 'penalty_attack':
+        self._penalty_reward = self._penalty_value
+        rewards = rewards + centralized_score_rewards(
+            self._penalty_value * (1.0 if self._attacking_left else -1.0),
+            episode_active_mask)
     self.rewards[:] = rewards
     self.terminals.fill(done)
     self.truncations.fill(False)
@@ -1195,6 +1257,12 @@ class FootballPufferEnv(pufferlib.PufferEnv):
           info['score_reward'] * (1.0 if self._attacking_left else -1.0)))
       if self._touch_scale is not None:
         infos[0]['touches'] = float(self._touches)
+      if self._penalty_value:
+        # The penalty value paid to the attack's rows (the defence's lost
+        # it); success stays a goal scored.
+        infos[0]['penalty_value_reward'] = float(self._penalty_reward)
+      if self._fsp_defence_fraction > 0:
+        infos[0]['fsp_defence'] = float(self._episode_attack is not None)
       if self._pitch_scale is not None:
         infos[0]['pitch_length_scale'] = float(self._pitch[0])
         infos[0]['pitch_width_scale'] = float(self._pitch[1])

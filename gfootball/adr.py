@@ -269,12 +269,13 @@ class AutomaticDomainRandomization:
   its own private ranges, which is what tests use.
   """
 
-  RULES = ('absolute', 'relative')
+  RULES = ('absolute', 'relative', 'ratio')
 
   def __init__(self, shared=None, buffer_size=64, low_threshold=0.3,
                high_threshold=0.6, rule='absolute', significance=0.05,
                min_improvement=0.15, patience=0, opponents=None,
-               recency=3.0, generations=None, minimums=None):
+               recency=3.0, generations=None, minimums=None,
+               high_ratio=0.85, low_ratio=0.5, max_lead=0.0):
     # minimums: {setting name: raised lower limit}, e.g. a floor on
     # defender_head_start (--adr-head-start-min) so the attack always starts
     # nearer a loose ball.  The setting's low edge never moves below it, its
@@ -305,6 +306,10 @@ class AutomaticDomainRandomization:
       raise ValueError('patience must be non-negative (0: off)')
     if recency <= 0:
       raise ValueError('recency must be positive')
+    if not 0 <= low_ratio < high_ratio <= 2.0:
+      raise ValueError('need 0 <= low_ratio < high_ratio <= 2.0')
+    if not 0 <= max_lead <= 1.0:
+      raise ValueError('max_lead must be in [0, 1] (0: off)')
     self._shared = shared if shared is not None else shared_ranges()
     self._ranges = np.frombuffer(self._shared, dtype=np.float64).reshape(
         len(PARAMETERS), 2)
@@ -320,6 +325,15 @@ class AutomaticDomainRandomization:
     self._low_threshold = float(low_threshold)
     self._high_threshold = float(high_threshold)
     self._rule = rule
+    self._high_ratio = float(high_ratio)
+    self._low_ratio = float(low_ratio)
+    self._max_lead = float(max_lead)
+    # Rolling window of recent feasible non-opponent probe outcomes for the
+    # 'ratio' rule: estimates the current probe-defence solvability rate on the
+    # active ranges so harder defence or scene settings do not freeze lagging
+    # parameters like ball_lateral below a fixed global threshold.
+    self._baseline_window = collections.deque(
+        maxlen=max(4 * self._buffer_size, 128))
     # One-sided z a difference must exceed to count as significant.
     self._critical_z = statistics.NormalDist().inv_cdf(1.0 - significance)
     self._min_improvement = float(min_improvement)
@@ -525,6 +539,8 @@ class AutomaticDomainRandomization:
       self._infeasible[index][edge] += 1
       return False
     self._recorded += 1
+    if PARAMETERS[index].name != OPPONENT:
+      self._baseline_window.append(float(success))
     buffer = self._buffers[index][edge]
     buffer.append(float(success))
     if len(buffer) < self._buffer_size:
@@ -534,6 +550,8 @@ class AutomaticDomainRandomization:
     self._last_rates[index][edge] = successes / count
     if self._rule == 'absolute':
       outward = self._absolute_decision(successes / count)
+    elif self._rule == 'ratio':
+      outward = self._ratio_decision(successes / count)
     else:
       outward = self._relative_decision(index, edge, successes, count)
     if outward is None:
@@ -552,6 +570,33 @@ class AutomaticDomainRandomization:
     if average <= self._low_threshold:
       return False
     return None
+
+  def _ratio_decision(self, average):
+    """True (outward), False (inward) or None, scaling thresholds with the
+    current rolling baseline probe solvability rate."""
+    if len(self._baseline_window) < self._buffer_size:
+      return self._absolute_decision(average)
+    base = sum(self._baseline_window) / len(self._baseline_window)
+    expand = max(self._low_threshold,
+                 min(self._high_threshold, self._high_ratio * base))
+    shrink = min(self._low_threshold, self._low_ratio * base)
+    if average >= expand:
+      return True
+    if average <= shrink:
+      return False
+    return None
+
+  def _progress(self, index):
+    """Normalized expansion progress in [0, 1] for setting `index`, or None
+    if the setting has no room beyond its start range."""
+    start_low, start_high = self._start_range(index)
+    max_extra = ((self._maximum(index) - self._minimum(index)) -
+                 (start_high - start_low))
+    if max_extra <= 1e-9:
+      return None
+    low, high = self._ranges[index]
+    return max(0.0, min(1.0, ((high - low) - (start_high - start_low)) /
+                        max_extra))
 
   def _relative_decision(self, index, edge, successes, count):
     """True (outward), False (inward) or None: this tally against the
@@ -591,6 +636,15 @@ class AutomaticDomainRandomization:
     starts the edge's next generation (after the range is written, so a
     worker that reads the new generation also reads the new range)."""
     parameter = PARAMETERS[index]
+    if outward and self._max_lead > 0 and parameter.name != OPPONENT:
+      own = self._progress(index)
+      progresses = [
+          p for i, param in enumerate(PARAMETERS)
+          if param.name != OPPONENT
+          for p in (self._progress(i),) if p is not None]
+      if own is not None and progresses and (
+          own - min(progresses) >= self._max_lead - 1e-9):
+        return False
     start_low, start_high = self._start_range(index)
     low, high = self._ranges[index]
     # Moving in stops at the start range; an edge already inside it (set by
@@ -621,6 +675,7 @@ class AutomaticDomainRandomization:
     for edges in self._buffers:
       for buffer in edges:
         buffer.clear()
+    self._baseline_window.clear()
     self._reference = [[None, None] for _ in PARAMETERS]
     self._stale = [[0, 0] for _ in PARAMETERS]
 
@@ -644,6 +699,10 @@ class AutomaticDomainRandomization:
                'adr/probes_recorded': float(self._recorded),
                'adr/probes_dropped_stale': float(self._outdated),
                'adr/probes_infeasible': float(sum(map(sum, self._infeasible)))}
+    if self._rule == 'ratio':
+      metrics['adr/baseline_rate'] = (
+          sum(self._baseline_window) / len(self._baseline_window)
+          if self._baseline_window else math.nan)
     if self._opponents is not None:
       metrics['adr/opponent_snapshots'] = float(self._opponents.value)
     for i, (parameter, (low, high)) in enumerate(zip(PARAMETERS,

@@ -2207,5 +2207,80 @@ class PufferEnvTest(absltest.TestCase):
       env.close()
 
 
+  def test_penalty_value_pays_zero_sum_on_penalty_attack_without_changing_success(self):
+    """PENALTY_VALUE pays +p/-p on penalty_attack termination in training only
+    while keeping success strictly goals-only for ADR and evaluation."""
+    with self.assertRaises(ValueError):
+      puffer_env.FootballPufferEnv(penalty_value=-0.1)
+    with self.assertRaises(ValueError):
+      puffer_env.FootballPufferEnv(penalty_value=float('nan'))
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=0, observation='entities', penalty_value=0.75,
+        attacking_team='left')
+    try:
+      self.assertEqual(env._penalty_value, 0.75)
+      env.reset()
+      orig_step = env._env.step
+      def fake_penalty_step(actions):
+        obs, reward, _done, info = orig_step(actions)
+        info = dict(info, score_reward=0.0)
+        return obs, 0.0, True, info
+      env._env.step = fake_penalty_step
+      env._outcome.ending = lambda *args, **kwargs: 'penalty_attack'
+      _, rewards, terminals, _, infos = env.step(np.zeros(22, dtype=np.int64))
+      self.assertTrue(terminals.all())
+      self.assertEqual(len(infos), 1)
+      self.assertAlmostEqual(infos[0]['penalty_value_reward'], 0.75)
+      self.assertEqual(infos[0]['success'], 0.0)
+      # Active attacking rows got +0.75, active defending rows got -0.75.
+      self.assertTrue(np.any(np.isclose(rewards[:11], 0.75)))
+      self.assertTrue(np.any(np.isclose(rewards[11:], -0.75)))
+      self.assertTrue(np.all(np.isclose(rewards[:11], 0.75) |
+                             np.isclose(rewards[:11], 0.0)))
+      self.assertTrue(np.all(np.isclose(rewards[11:], -0.75) |
+                             np.isclose(rewards[11:], 0.0)))
+    finally:
+      env.close()
+
+  def test_fsp_defence_fraction_hides_attack_and_plays_pool_snapshot(self):
+    """fsp_defence_fraction=1.0 plays a pool snapshot on attacking rows and
+    exposes only defending rows to the learner (zero-sum symmetric FSP)."""
+    import os
+    from gfootball.env import defence
+    with self.assertRaises(ValueError):
+      puffer_env.FootballPufferEnv(fsp_defence_fraction=-0.1)
+    with self.assertRaises(ValueError):
+      puffer_env.FootballPufferEnv(fsp_defence_fraction=1.5)
+    pool_dir = self.create_tempdir('fsp_pool').full_path
+    spaces = SimpleNamespace(
+        single_observation_space=gymnasium.spaces.Box(
+            -np.inf, np.inf, (entity_observation.SIZE,), np.float32),
+        single_action_space=gymnasium.spaces.Discrete(19))
+    snap = os.path.join(pool_dir, puffer_env.opponent_file(0))
+    save_policy_snapshot(
+        FootballPolicy(spaces, hidden_size=16, network='entity',
+                       entity_width=16, carry_memory=True), snap)
+    opponents = adr.shared_opponent_count()
+    opponents.value = 1
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=2, observation='entities',
+        adr_probe_fraction=0.0, adr_probe_defence=defence.POOL,
+        opponent_dir=pool_dir, adr_opponents=opponents,
+        attacking_team='left', fsp_defence_fraction=1.0)
+    try:
+      obs, _ = env.reset()
+      self.assertIsNotNone(env._episode_attack)
+      self.assertIsNone(env._episode_defence)
+      # Attacking rows (left = 0:11) are hidden/zeroed; defending (11:22) active.
+      np.testing.assert_array_equal(obs[:11], 0.0)
+      self.assertGreater(np.abs(obs[11:]).sum(), 0.0)
+      # Stepping sends pool attack actions on left rows without crashing.
+      next_obs, rewards, _, _, _ = env.step(np.zeros(22, dtype=np.int64))
+      self.assertEqual(next_obs.shape, obs.shape)
+      self.assertTrue(np.isfinite(rewards).all())
+    finally:
+      env.close()
+
+
 if __name__ == '__main__':
   absltest.main()

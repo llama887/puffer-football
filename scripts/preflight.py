@@ -134,7 +134,9 @@ def _resume(args):
       single_action_space=gymnasium.spaces.Discrete(layout.size))
   policy = train_puffer.FootballPolicy(
       spaces, hidden_size=args.hidden_size, network=args.network,
-      direction_harmonics=args.direction_harmonics)
+      direction_harmonics=args.direction_harmonics,
+      entity_width=args.entity_width,
+      carry_memory=args.carry_lstm_memory)
   policy.load_state_dict(torch.load(state['checkpoint'], map_location='cpu'))
   detail = 'epoch {} checkpoint {} loads'.format(state['epoch'],
                                                  state['checkpoint'])

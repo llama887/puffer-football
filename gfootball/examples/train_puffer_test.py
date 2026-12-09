@@ -2100,6 +2100,215 @@ def test_newest_opponent_probes_are_opt_in_and_need_the_pool():
   assert take() == {}
 
 
+def test_entity_encoder_v2_invariance_roles_and_normalizer_bypass():
+  """EntityEncoderV2 is permutation-invariant over teammates and opponents,
+  distinguishes goalkeeper vs outfield roles, and ignores RunningNormalizer."""
+  from gfootball.env import entity_observation
+  from gfootball.env.puffer_policy import (
+      load_frozen_policy, snapshot_memory_window)
+  import tempfile, os
+  torch.manual_seed(0)
+  spaces = _env(entity_observation.SIZE)
+  policy = FootballPolicy(spaces, hidden_size=32, network='entity',
+                          entity_width=32, carry_memory=True).eval()
+  obs = torch.randn(4, entity_observation.SIZE) * 0.2
+  # Set valid discrete flags using PLAYER_FEATURE_INDEX:
+  # self at slot 0, teammates 1..10 (slot 10 absent), opps 11..21 (slot 21 absent).
+  ps = entity_observation.PLAYERS_START
+  pf = entity_observation.PLAYER_FEATURES
+  p_idx = entity_observation.PLAYER_FEATURE_INDEX
+  players = obs[:, ps:].view(4, 22, pf)
+  players[:, :, p_idx['present']] = 1.0
+  players[:, 10, :] = 0.0  # absent teammate slot
+  players[:, 21, :] = 0.0  # absent opponent slot
+  players[:, :, p_idx['is_self']] = 0.0
+  players[:, :, p_idx['teammate']] = 0.0
+  players[:, :, p_idx['goalkeeper']] = 0.0
+  players[:, 0, p_idx['is_self']] = 1.0
+  players[:, :10, p_idx['teammate']] = 1.0
+  players[:, 1, p_idx['goalkeeper']] = 1.0   # teammate GK
+  players[:, 11, p_idx['goalkeeper']] = 1.0  # opponent GK
+  with torch.no_grad():
+    logits0, val0 = policy.forward_eval(obs, {})
+    # Permute teammates (slots 1..10) and opponents (slots 11..21).
+    obs_perm = obs.clone()
+    p_perm = obs_perm[:, ps:].view(4, 22, pf)
+    t_idx = torch.tensor([10, 5, 2, 9, 3, 7, 4, 8, 6, 1])
+    o_idx = torch.tensor([21, 15, 11, 18, 12, 20, 13, 19, 14, 16, 17])
+    p_perm[:, 1:11] = p_perm[:, t_idx]
+    p_perm[:, 11:22] = p_perm[:, o_idx]
+    logits1, val1 = policy.forward_eval(obs_perm, {})
+    assert torch.allclose(logits0, logits1, atol=1e-5)
+    assert torch.allclose(val0, val1, atol=1e-5)
+    # Bypass RunningNormalizer: corrupting normalizer stats must not alter output.
+    policy.normalizer.mean.fill_(123.0)
+    policy.normalizer.var.fill_(0.001)
+    logits2, val2 = policy.forward_eval(obs, {})
+    assert torch.allclose(logits0, logits2, atol=1e-6)
+    assert torch.allclose(val0, val2, atol=1e-6)
+    # Role discrimination: toggling opponent GK flag changes encoder & value output.
+    obs_role = obs.clone()
+    obs_role[:, ps:].view(4, 22, pf)[:, 11, p_idx['goalkeeper']] = 0.0
+    logits3, val3 = policy.forward_eval(obs_role, {})
+    assert not torch.allclose(val0, val3, atol=1e-4)
+    assert not torch.allclose(logits0, logits3, atol=1e-5)
+  # Snapshot save / load + snapshot_memory_window roundtrip.
+  with tempfile.TemporaryDirectory() as tmp:
+    path = os.path.join(tmp, 'entity_carry.pt')
+    save_policy_snapshot(policy, path)
+    assert snapshot_memory_window(path, default=32) is None
+    loaded = load_frozen_policy(path, spaces)
+    with torch.no_grad():
+      l_load, v_load = loaded.forward_eval(obs, {})
+    assert torch.allclose(logits0, l_load, atol=1e-6)
+    assert torch.allclose(val0, v_load, atol=1e-6)
+    # Non-carried entity checkpoint reports default memory window.
+    p_reset = FootballPolicy(spaces, hidden_size=32, network='entity',
+                             entity_width=32, carry_memory=False).eval()
+    path2 = os.path.join(tmp, 'entity_reset.pt')
+    save_policy_snapshot(p_reset, path2)
+    assert snapshot_memory_window(path2, default=32) == 32
+
+
+def test_entity_bptt_matches_forward_eval_across_warmup_and_resets():
+  """With network='entity' (freeze_inactive_rnn=True), packed BPTT forward
+  using reset_flags matches stepwise forward_eval across zeroed warmup rows,
+  episode resets, and carried starting memory."""
+  from gfootball.env import entity_observation
+  torch.manual_seed(3)
+  spaces = _env(entity_observation.SIZE)
+  policy = FootballPolicy(spaces, hidden_size=16, network='entity',
+                          entity_width=32, carry_memory=True).eval()
+  segments, horizon = 4, 6
+  obs = torch.randn(segments, horizon, entity_observation.SIZE) * 0.2
+  done = torch.zeros(segments, horizon)
+  # Row 0: episode starts at step 0 with zeroed warmup, active from step 1.
+  done[0, 0] = 1
+  obs[0, 0] = 0
+  # Row 1: mid-segment episode reset with held-direction zero row at step 3.
+  done[1, 3] = 1
+  obs[1, 3] = 0
+  # Row 2: waiting keeper zeroed for steps 0..2, becomes active at step 3.
+  done[2, 0] = 1
+  obs[2, :3] = 0
+  # Row 3: continuous active episode with carried starting memory.
+  h0 = torch.randn(segments, 16)
+  c0 = torch.randn(segments, 16)
+
+  with torch.no_grad():
+    logits_bptt, values_bptt = policy(
+        obs, {'done': done, 'lstm_h': h0.clone(), 'lstm_c': c0.clone()})
+    logits_bptt = logits_bptt.view(segments, horizon, -1)
+    state = {'lstm_h': h0.clone(), 'lstm_c': c0.clone(), 'done': None}
+    step_logits, step_values = [], []
+    for t in range(horizon):
+      state['done'] = done[:, t]
+      l_t, v_t = policy.forward_eval(obs[:, t], state)
+      step_logits.append(l_t)
+      step_values.append(v_t)
+    step_logits = torch.stack(step_logits, dim=1)
+    step_values = torch.stack(step_values, dim=1)
+  active = obs.abs().sum(dim=-1) > 0
+  assert torch.allclose(logits_bptt[active], step_logits[active], atol=1e-5)
+  assert torch.allclose(values_bptt[active], step_values[active], atol=1e-5)
+
+
+def test_boundary_bootstrap_preserves_horizon_step_goals():
+  """SegmentCollector captures step-horizon reward/terminal/value into
+  bootstrap_* buffers so generalized_advantages keeps step horizon-1 goals."""
+  values = torch.tensor([[0.1, 0.2, 0.3, 0.4]])
+  rewards = torch.zeros(1, 4)
+  terminals = torch.zeros(1, 4)
+  next_values = torch.tensor([0.9])
+  next_rewards = torch.tensor([1.0])
+  next_terminals = torch.tensor([1.0])
+  adv, ret, valid = generalized_advantages(
+      values, rewards, terminals, gamma=0.5, gae_lambda=1.0,
+      next_values=next_values, next_rewards=next_rewards,
+      next_terminals=next_terminals)
+  assert valid.all()
+  assert torch.allclose(ret, torch.tensor([[0.125, 0.25, 0.5, 1.0]]))
+  # Non-terminal boundary bootstraps gamma * next_values.
+  adv_nt, ret_nt, valid_nt = generalized_advantages(
+      values, rewards, terminals, gamma=0.5, gae_lambda=1.0,
+      next_values=next_values, next_rewards=torch.tensor([0.0]),
+      next_terminals=torch.tensor([0.0]))
+  assert valid_nt.all()
+  assert torch.isclose(ret_nt[0, -1], torch.tensor(0.45))
+
+  # End-to-end SegmentCollector pending_block test: goal lands on step horizon.
+  class BoundaryVecEnv:
+    num_agents = 2
+    driver_env = SimpleNamespace(num_agents=2)
+    def __init__(self):
+      self.step = 0
+    def recv(self):
+      o = np.ones((2, 115), dtype=np.float32) * (self.step + 1)
+      # Goal arrives on step 4 (the step right after horizon-1 = 3).
+      r = np.array([1.0, -1.0], dtype=np.float32) if self.step == 4 else np.zeros(2, dtype=np.float32)
+      d = np.array([1.0, 1.0], dtype=np.float32) if self.step == 4 else np.zeros(2, dtype=np.float32)
+      return o, r, d, np.zeros(2), [], np.array([0, 1]), np.ones(2, dtype=bool)
+    def send(self, actions):
+      self.step += 1
+
+  torch.manual_seed(0)
+  policy = FootballPolicy(_env(115), hidden_size=8).eval()
+  segments, horizon = 4, 4
+  rollout = SimpleNamespace(
+      observations=torch.zeros(segments, horizon, 115),
+      actions=torch.zeros(segments, horizon, dtype=torch.long),
+      logprobs=torch.zeros(segments, horizon),
+      acting_log_probabilities=torch.zeros(segments, horizon, len(ACTION_NAMES)),
+      rewards=torch.zeros(segments, horizon),
+      terminals=torch.zeros(segments, horizon),
+      values=torch.zeros(segments, horizon),
+      bootstrap_values=torch.zeros(segments),
+      bootstrap_rewards=torch.zeros(segments),
+      bootstrap_terminals=torch.zeros(segments))
+  collector = SegmentCollector(BoundaryVecEnv(), policy, rollout, horizon, 'cpu')
+  collector.collect_epoch()
+  rows, _ = collector.claim_training_rows()
+  assert rollout.bootstrap_rewards[rows].tolist() == [1.0, -1.0]
+  assert rollout.bootstrap_terminals[rows].tolist() == [1.0, 1.0]
+
+
+def test_ppo_update_multi_minibatch_steps_and_entity_reset():
+  """PpoUpdate with num_minibatches=4 and update_epochs=2 takes 8 optimizer
+  steps on EntityEncoderV2 with finite losses and gradients."""
+  from gfootball.env import entity_observation
+  torch.manual_seed(1)
+  spaces = _env(entity_observation.SIZE)
+  policy = FootballPolicy(spaces, hidden_size=16, network='entity',
+                          entity_width=32, carry_memory=True)
+  optimizer = torch.optim.Adam(policy.parameters(), lr=1e-3)
+  segments, horizon = 8, 4
+  obs = torch.randn(segments, horizon, entity_observation.SIZE) * 0.2
+  obs[0, 0] = 0.0  # warmup inactive row
+  terminals = torch.zeros(segments, horizon)
+  terminals[0, 0] = 1.0
+  rollout = SimpleNamespace(
+      observations=obs,
+      actions=torch.randint(0, len(ACTION_NAMES), (segments, horizon)),
+      logprobs=torch.full((segments, horizon), -math.log(len(ACTION_NAMES))),
+      acting_log_probabilities=torch.full(
+          (segments, horizon, len(ACTION_NAMES)), -math.log(len(ACTION_NAMES))),
+      rewards=torch.zeros(segments, horizon),
+      terminals=terminals,
+      values=torch.zeros(segments, horizon))
+  config = dict(
+      update_epochs=2, num_minibatches=4, clip_coef=0.2, vf_clip_coef=0.2,
+      vf_coef=0.5, ent_coef=0.0, max_grad_norm=0.5, **KL_CONFIG)
+  ppo = PpoUpdate(policy, optimizer, rollout, config, graph=False)
+  rows = torch.arange(segments)
+  trainable = obs.abs().sum(dim=-1) > 0
+  totals = ppo.update(rows, torch.zeros(segments, horizon),
+                      torch.randn(segments, horizon),
+                      torch.randn(segments, horizon), trainable)
+  assert ppo.optimizer_steps == 8
+  assert ppo.last_minibatches == 4
+  assert torch.isfinite(totals).all()
+
+
 if __name__ == '__main__':
   # At the end of the module so every test above is defined when it runs.
   for name, test in sorted(dict(globals()).items()):

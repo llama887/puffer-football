@@ -179,6 +179,11 @@ ADR_ARGS=("${POWER_KICK_ARGS[@]}" "${FACTORED_ARGS[@]}"
           --adr-low-threshold "${ADR_LOW_THRESHOLD:-0.3}"
           --adr-high-threshold "${ADR_HIGH_THRESHOLD:-0.6}"
           --adr-rule "${ADR_RULE:-relative}"
+          --adr-high-ratio "${ADR_HIGH_RATIO:-0.85}"
+          --adr-low-ratio "${ADR_LOW_RATIO:-0.50}"
+          --adr-max-lead "${ADR_MAX_LEAD:-0}"
+          --penalty-value "${PENALTY_VALUE:-0}"
+          --fsp-defence-fraction "${FSP_DEFENCE_FRACTION:-0}"
           --adr-significance "${ADR_SIGNIFICANCE:-0.05}"
           --adr-min-improvement "${ADR_MIN_IMPROVEMENT:-0.15}"
           --adr-patience "${ADR_PATIENCE:-0}"
@@ -276,16 +281,18 @@ EVALUATION_PLAY_INTERVAL=${EVALUATION_PLAY_INTERVAL:-0}
 EVALUATION_DIFFICULTIES=${EVALUATION_DIFFICULTIES-0.25,0.5,1.0}
 EVALUATION_EPISODES=${EVALUATION_EPISODES:-64}
 EVALUATION_WORKERS=${EVALUATION_WORKERS:-$NUM_WORKERS}
-# Optimizer steps per rollout.  Each step trains on the whole rollout (one
-# segment per agent, ~0.6 GB on the GPU at 46 matches), so there is no
-# minibatch size to set.
+# Optimizer passes and minibatches per rollout (UPDATE_EPOCHS * NUM_MINIBATCHES
+# optimizer steps per rollout).
 UPDATE_EPOCHS=${UPDATE_EPOCHS:-3}
+NUM_MINIBATCHES=${NUM_MINIBATCHES:-1}
 BPTT_HORIZON=${BPTT_HORIZON:-32}
 HIDDEN_SIZE=${HIDDEN_SIZE:-256}
+ENTITY_WIDTH=${ENTITY_WIDTH:-64}
 # OBSERVATION=entities: egocentric offsets to players, ball, goals and
 # touchlines, ball owner, keepers, offside, sticky buttons and steps left
 # (gfootball/env/entity_observation.py);
-# NETWORK=transformer runs attention over its players and ball (needs it).
+# NETWORK=transformer runs legacy attention; NETWORK=entity runs
+# EntityEncoderV2 (raw bearings, role embeddings, pooled teammate/opponent).
 OBSERVATION=${OBSERVATION:-entities}
 NETWORK=${NETWORK:-transformer}
 FRAME_STACK=${FRAME_STACK:-1}
@@ -367,6 +374,7 @@ TRAIN_ARGS=(
   --log-interval-seconds "$LOG_INTERVAL_SECONDS"
   --frame-stack "$FRAME_STACK"
   --hidden-size "$HIDDEN_SIZE"
+  --entity-width "$ENTITY_WIDTH"
   --observation "$OBSERVATION"
   --network "$NETWORK"
   --learning-rate "$LEARNING_RATE"
@@ -393,6 +401,7 @@ TRAIN_ARGS=(
   --evaluation-workers "$EVALUATION_WORKERS"
   --gae-lambda "$GAE_LAMBDA"
   --update-epochs "$UPDATE_EPOCHS"
+  --num-minibatches "$NUM_MINIBATCHES"
   --bptt-horizon "$BPTT_HORIZON"
   "${MEMORY_ARGS[@]}"
   --seed "$SEED"

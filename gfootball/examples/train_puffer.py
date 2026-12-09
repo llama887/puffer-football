@@ -50,10 +50,26 @@ SHOT_ACTION = ACTION_NAMES.index('shot')
 # --adr-probe-defence: the probe defence starts as the learner's own weights.
 SELF_PROBE_DEFENCE = 'self'
 
-def generalized_advantages(values, rewards, terminals, gamma, gae_lambda):
-  """Standard GAE for Puffer's next-step reward storage convention."""
+def generalized_advantages(values, rewards, terminals, gamma, gae_lambda,
+                           next_values=None, next_rewards=None,
+                           next_terminals=None):
+  """Standard GAE for Puffer's next-step reward storage convention.
+
+  When `next_values`, `next_rewards` and `next_terminals` supply the step
+  immediately after each segment's last stored action (horizon - 1), every
+  step in [0, horizon) has a valid transition and no boundary goals are
+  dropped.  Without them, step horizon - 1 has no next-step reward/terminal
+  and is masked out (`valid[:, -1] = False`).
+  """
   advantages = torch.zeros_like(rewards)
   running = torch.zeros(rewards.shape[0], device=rewards.device)
+  has_bootstrap = next_values is not None
+  if has_bootstrap:
+    next_active = ~next_terminals.bool()
+    delta = (next_rewards + gamma * next_values * next_active -
+             values[:, -1])
+    running = delta
+    advantages[:, -1] = running
   for timestep in range(rewards.shape[1] - 2, -1, -1):
     next_timestep = timestep + 1
     next_active = ~terminals[:, next_timestep].bool()
@@ -63,7 +79,8 @@ def generalized_advantages(values, rewards, terminals, gamma, gae_lambda):
     running = delta + gamma * gae_lambda * next_active * running
     advantages[:, timestep] = running
   valid = torch.ones_like(terminals, dtype=torch.bool)
-  valid[:, -1] = False
+  if not has_bootstrap:
+    valid[:, -1] = False
   return advantages, advantages + values, valid
 
 
@@ -373,6 +390,10 @@ class SegmentCollector:
     self.training_blocks = []
     self.match_block = np.full(self.num_matches, -1, dtype=np.int64)
     self.match_step = np.zeros(self.num_matches, dtype=np.int64)
+    self._has_bootstrap = hasattr(rollout, 'bootstrap_values')
+    # Block that finished step horizon-1 and awaits the next recv() for its
+    # step-horizon reward, terminal and value before entering complete_blocks.
+    self.pending_block = np.full(self.num_matches, -1, dtype=np.int64)
     hidden = policy.hidden_size
     self.agent_h = torch.zeros(total_agents, hidden, device=device)
     self.agent_c = torch.zeros(total_agents, hidden, device=device)
@@ -500,6 +521,8 @@ class SegmentCollector:
     profile('eval_misc')
     agent_ids = np.asarray(agent_ids)
     matches = agent_ids[::per_env] // per_env
+    pending = (self.pending_block[matches] >= 0 if self._has_bootstrap
+               else np.zeros(len(matches), dtype=bool))
     starting = matches[self.match_block[matches] < 0]
     fresh_matches = []
     for match in starting:
@@ -563,6 +586,20 @@ class SegmentCollector:
       with torch.no_grad():
         self.agent_h[agent_index] = new_hidden
         self.agent_c[agent_index] = new_cell
+        if pending.any():
+          # Complete the boundary transition for segments that ended at
+          # step horizon - 1 on the previous recv() for these matches.
+          p_keep = np.repeat(pending, per_env)
+          p_keep_rows = torch.as_tensor(np.flatnonzero(p_keep), device=device)
+          p_rows = torch.as_tensor(
+              (self.pending_block[matches[pending]][:, None] * per_env +
+               self.agent_offsets).ravel(), device=device)
+          rollout.bootstrap_rewards[p_rows] = r[p_keep_rows].to(
+              rollout.bootstrap_rewards.dtype)
+          rollout.bootstrap_terminals[p_rows] = d[p_keep_rows].to(
+              rollout.bootstrap_terminals.dtype)
+          rollout.bootstrap_values[p_rows] = value.flatten()[p_keep_rows].to(
+              rollout.bootstrap_values.dtype)
         if recording.any():
           # Only matches holding a block are stored; the rest (no free block
           # while an update runs) act, and start a fresh segment later.
@@ -589,10 +626,18 @@ class SegmentCollector:
               rollout.values.dtype)
         action = action.cpu().numpy()
 
+    if pending.any():
+      for match in matches[pending]:
+        self.complete_blocks.append(int(self.pending_block[match]))
+        self.pending_block[match] = -1
+
     recorded = matches[recording]
     self.match_step[recorded] += 1
     for match in recorded[self.match_step[recorded] >= horizon]:
-      self.complete_blocks.append(int(self.match_block[match]))
+      if self._has_bootstrap:
+        self.pending_block[match] = int(self.match_block[match])
+      else:
+        self.complete_blocks.append(int(self.match_block[match]))
       self.match_block[match] = -1
 
     profile('eval_misc')
@@ -660,6 +705,7 @@ class PpoUpdate:
     self._capture_policy = capture_policy or policy
     self.optimizer_steps = 0
     self.captures = 0
+    self.last_minibatches = 1
     # Updates so far (the KL anneal's t) and the uniform-KL weight they set.
     self.updates = 0
     self.uniform_kl_weight = 0.0
@@ -671,36 +717,84 @@ class PpoUpdate:
 
   def update(self, rows, values, advantages, returns, trainable):
     """Train on buffer rows `rows`; returns the loss totals (LOSS_NAMES),
-    summed over the update epochs.  Each call is one training iteration of
-    the uniform-KL anneal."""
+    summed over all update_epochs * num_minibatches optimizer steps.  Each
+    call is one training iteration of the uniform-KL anneal."""
     self.updates += 1
     self.uniform_kl_weight = (
         self.config['uniform_kl_base_coef'] /
         self.updates ** self.config['uniform_kl_power'])
     self._stage(values, advantages, returns, trainable)
-    done = self.rollout.terminals[rows]
-    epochs = self.config['update_epochs']
-    if not self.graph:
-      pieces = episode_pieces(done)
-      for _ in range(epochs):
-        self._step(self.policy, rows, pieces)
+    epochs = int(self.config['update_epochs'])
+    requested_mb = max(1, int(self.config.get('num_minibatches', 1)))
+    num_rows = int(rows.numel())
+    mb_count = min(requested_mb, max(1, num_rows))
+    self.last_minibatches = mb_count
+    if mb_count == 1:
+      reset = self._capture_policy.reset_flags(
+          self.rollout.observations[rows], self.rollout.terminals[rows])
+      if not self.graph:
+        pieces = episode_pieces(reset)
+        for _ in range(epochs):
+          self._step(self.policy, rows, pieces)
+        return self.totals.clone()
+      needed = episode_batch_sizes(reset)
+      capacity = self._update_capacity
+      if (self._update_graph is None or
+          rows.numel() != self._update_rows.numel() or
+          bool((needed > capacity).any()) or
+          2 * int(needed.sum()) < int(capacity.sum())):
+        capacity = (torch.ceil(needed * 1.25 / 64) * 64).long().clamp_min(64)
+        self._capture(rows, episode_pieces(reset, capacity))
+        first = self._warmup_steps
+      else:
+        order, inverse, _ = episode_pieces(reset, capacity)
+        self._update_rows.copy_(rows)
+        self._update_order.copy_(order)
+        self._update_inverse.copy_(inverse)
+        first = 0
+      for _ in range(first, epochs):
+        self._update_graph.replay()
+        self.optimizer_steps += 1
       return self.totals.clone()
-    needed = episode_batch_sizes(done)
+
+    # Shuffled minibatches of segments per epoch.
+    mb_size = num_rows // mb_count
+    usable = mb_size * mb_count
+    schedule = []
+    for _ in range(epochs):
+      perm = rows[torch.randperm(num_rows, device=rows.device)]
+      if self.graph or num_rows % mb_count == 0:
+        chunks = perm[:usable].view(mb_count, mb_size)
+      else:
+        chunks = torch.tensor_split(perm, mb_count)
+      for mb_rows in chunks:
+        reset = self._capture_policy.reset_flags(
+            self.rollout.observations[mb_rows],
+            self.rollout.terminals[mb_rows])
+        schedule.append((mb_rows, reset))
+    if not self.graph:
+      for mb_rows, reset in schedule:
+        self._step(self.policy, mb_rows, episode_pieces(reset))
+      return self.totals.clone()
+    peak_needed = torch.stack(
+        [episode_batch_sizes(reset) for _, reset in schedule]).max(dim=0).values
     capacity = self._update_capacity
+    first_rows, first_reset = schedule[0]
     if (self._update_graph is None or
-        rows.numel() != self._update_rows.numel() or
-        bool((needed > capacity).any()) or
-        2 * int(needed.sum()) < int(capacity.sum())):
-      capacity = (torch.ceil(needed * 1.25 / 64) * 64).long().clamp_min(64)
-      self._capture(rows, episode_pieces(done, capacity))
+        first_rows.numel() != self._update_rows.numel() or
+        bool((peak_needed > capacity).any()) or
+        2 * int(peak_needed.sum()) < int(capacity.sum())):
+      capacity = (torch.ceil(peak_needed * 1.25 / 64) * 64).long().clamp_min(64)
+      self._capture(first_rows, episode_pieces(first_reset, capacity))
       first = self._warmup_steps
     else:
-      order, inverse, _ = episode_pieces(done, capacity)
-      self._update_rows.copy_(rows)
+      first = 0
+    for index in range(first, len(schedule)):
+      mb_rows, reset = schedule[index]
+      order, inverse, _ = episode_pieces(reset, capacity)
+      self._update_rows.copy_(mb_rows)
       self._update_order.copy_(order)
       self._update_inverse.copy_(inverse)
-      first = 0
-    for _ in range(first, epochs):
       self._update_graph.replay()
       self.optimizer_steps += 1
     return self.totals.clone()
@@ -878,12 +972,24 @@ class FootballPuffeRL(pufferl.PuffeRL):
     self.acting_log_probabilities = torch.zeros(
         *self.logprobs.shape, vecenv.single_action_space.n,
         device=self.logprobs.device)
+    # One-step boundary bootstrap buffers: reward, terminal and value from
+    # the step immediately after each segment's horizon - 1 action.
+    segments = self.values.shape[0]
+    self.bootstrap_values = torch.zeros(
+        segments, dtype=self.values.dtype, device=self.values.device)
+    self.bootstrap_rewards = torch.zeros(
+        segments, dtype=self.rewards.dtype, device=self.rewards.device)
+    self.bootstrap_terminals = torch.zeros(
+        segments, dtype=self.terminals.dtype, device=self.terminals.device)
     # PuffeRL's rollout buffers, all the collector and the update share.
     rollout = SimpleNamespace(
         observations=self.observations, actions=self.actions,
         logprobs=self.logprobs,
         acting_log_probabilities=self.acting_log_probabilities,
-        rewards=self.rewards, terminals=self.terminals, values=self.values)
+        rewards=self.rewards, terminals=self.terminals, values=self.values,
+        bootstrap_values=self.bootstrap_values,
+        bootstrap_rewards=self.bootstrap_rewards,
+        bootstrap_terminals=self.bootstrap_terminals)
     self.collector = SegmentCollector(
         vecenv, self.uncompiled_policy, rollout, config['bptt_horizon'],
         config['device'], carry_memory=carry_memory,
@@ -973,7 +1079,10 @@ class FootballPuffeRL(pufferl.PuffeRL):
     rollout_values = self.values.clone()
     advantages, returns, valid = generalized_advantages(
         rollout_values, self.rewards, self.terminals,
-        config['gamma'], config['gae_lambda'])
+        config['gamma'], config['gae_lambda'],
+        next_values=self.bootstrap_values.clone(),
+        next_rewards=self.bootstrap_rewards.clone(),
+        next_terminals=self.bootstrap_terminals.clone())
     active = self.observations.flatten(2).abs().sum(dim=-1) > 0
     # Only this epoch's completed segments; the rest carry over.
     trainable = active & valid & training_rows[:, None]
@@ -981,7 +1090,6 @@ class FootballPuffeRL(pufferl.PuffeRL):
     num_segments = int(segment_index.numel())
     if num_segments == 0:
       raise RuntimeError('rollout contains no controlled agents')
-    num_minibatches = config['update_epochs']
 
     # Statistics come only from training rollouts, never from the held-out
     # evaluation, so evaluation stays a clean measurement.
@@ -996,12 +1104,12 @@ class FootballPuffeRL(pufferl.PuffeRL):
       set_learning_rate(self.optimizer, cosine_learning_rate(
           config['learning_rate'], self.global_step,
           config['total_timesteps']))
-    # Every loss is a masked mean over the (segment, step) grid of the
-    # epoch's whole set of rows (a fixed count, so a captured update keeps
-    # its shapes), the same number as indexing out the trainable rows first
+    # Every loss is a masked mean over the (segment, step) grid of each
+    # minibatch (a fixed count, so a captured update keeps its shapes),
     # without the data-dependent shapes that force a GPU sync on every step.
     totals = self.ppo.update(rows, rollout_values, advantages, returns,
                              trainable)
+    num_minibatches = config['update_epochs'] * self.ppo.last_minibatches
 
     collector.collect_during_update()
 
@@ -1520,6 +1628,10 @@ class OutcomeStats:
     if waited:
       # KEEPER_WAITS: steps the defending keeper was held per loose start.
       metrics['outcome/keeper_waited_steps'] = mean(waited)
+    penalty = [float(row['penalty_value_reward']) for row in rows
+               if 'penalty_value_reward' in row]
+    if penalty:
+      metrics['outcome/penalty_value_per_episode'] = mean(penalty)
     return metrics
 
 
@@ -1903,7 +2015,7 @@ def build_parser():
   parser.add_argument('--adr-high-threshold', type=float, default=0.6,
                       help='probe success at or above this grows the edge')
   parser.add_argument('--adr-rule', default='relative',
-                      choices=('relative', 'absolute'),
+                      choices=adr.AutomaticDomainRandomization.RULES,
                       help='when an edge moves: relative (the default) '
                            "compares each tally with the edge's reference "
                            '(its first tally since it last moved; '
@@ -1913,7 +2025,30 @@ def build_parser():
                            'significant decline (or after --adr-patience '
                            'tallies without a significant gain); absolute '
                            'moves it when it crosses --adr-low-threshold / '
-                           '--adr-high-threshold')
+                           '--adr-high-threshold; ratio scales thresholds '
+                           'against the rolling feasible probe baseline '
+                           '(--adr-high-ratio / --adr-low-ratio)')
+  parser.add_argument('--adr-high-ratio', type=float, default=0.85,
+                      help='ratio rule: expand an edge when its tally reaches '
+                           'max(low_threshold, min(high_threshold, '
+                           'high_ratio * baseline))')
+  parser.add_argument('--adr-low-ratio', type=float, default=0.50,
+                      help='ratio rule: shrink an edge when its tally falls '
+                           'to min(low_threshold, low_ratio * baseline)')
+  parser.add_argument('--adr-max-lead', type=float, default=0.0,
+                      help='frontier pacing: cap how far ahead in normalized '
+                           'progress [0, 1] any scene parameter may expand '
+                           'above the lagging scene parameter; 0 disables')
+  parser.add_argument('--penalty-value', type=float, default=0.0,
+                      help='zero-sum terminal reward paid on penalty_attack '
+                           '(+p attack / -p defence) in training only; '
+                           'evaluation and ADR still count goals only; '
+                           '0 disables')
+  parser.add_argument('--fsp-defence-fraction', type=float, default=0.0,
+                      help='share of non-probe training episodes where a '
+                           'historical pool snapshot plays ATTACK while the '
+                           'learner plays DEFENCE only (symmetric FSP); '
+                           'requires --adr-probe-defence pool; 0 disables')
   parser.add_argument('--adr-significance', type=float, default=0.05,
                       help='one-sided significance level of the relative '
                            'rule')
@@ -1968,8 +2103,11 @@ def build_parser():
                            'opponent range for probes of every other setting '
                            '(the opponent setting is still probed)')
   parser.add_argument('--update-epochs', type=int, default=4,
-                      help='optimizer steps per rollout; each step trains on '
-                           'the whole rollout (the minibatch is the rollout)')
+                      help='passes over each rollout; with --num-minibatches '
+                           'M this performs update_epochs * M optimizer steps')
+  parser.add_argument('--num-minibatches', type=int, default=1,
+                      help='shuffled segment minibatches per update epoch; '
+                           '1 trains on the whole rollout per step')
   parser.add_argument('--bptt-horizon', type=int, default=32)
   parser.add_argument('--carry-lstm-memory',
                       action=argparse.BooleanOptionalAction, default=False,
@@ -1992,10 +2130,14 @@ def build_parser():
                            'sticky buttons and steps left '
                            '(gfootball/env/entity_observation.py)')
   parser.add_argument('--network', default='mlp',
-                      choices=('mlp', 'transformer'),
+                      choices=('mlp', 'transformer', 'entity'),
                       help='trunk before the LSTM: a dense MLP over the '
-                           'whole row, or attention over the players and '
-                           'ball (needs --observation entities)')
+                           'whole row, legacy transformer, or entity '
+                           '(EntityEncoderV2 with raw bearings, role '
+                           'embeddings and pooled teammate/opponent tokens; '
+                           'needs --observation entities)')
+  parser.add_argument('--entity-width', type=int, default=64,
+                      help='token width for --network entity')
   parser.add_argument('--frame-stack', type=int, default=1, choices=(1, 4))
   parser.add_argument('--sort-players',
                       action=argparse.BooleanOptionalAction, default=True,
@@ -2093,9 +2235,11 @@ def build_config(args, num_agents):
       'gamma': args.gamma,
       'learning_rate': args.learning_rate,
       'max_grad_norm': 0.5,
-      # The minibatch is the whole epoch: one segment per agent.
+      # PuffeRL's buffer sizing uses whole-epoch minibatch_size; PpoUpdate
+      # splits segments across num_minibatches per epoch.
       'minibatch_size': num_agents * horizon,
       'max_minibatch_size': num_agents * horizon,
+      'num_minibatches': getattr(args, 'num_minibatches', 1),
       'optimizer': 'adam',
       'past_kl_coef': args.past_kl_coef,
       'uniform_kl_base_coef': args.uniform_kl_base_coef,
@@ -2161,6 +2305,18 @@ def main():
   args = build_parser().parse_args()
   if args.device == 'cuda' and not torch.cuda.is_available():
     raise RuntimeError('CUDA training requested but no GPU is visible')
+  if args.num_minibatches < 1:
+    raise ValueError('--num-minibatches must be >= 1')
+  if args.entity_width < 8 or args.entity_width % 4 != 0:
+    raise ValueError('--entity-width must be a multiple of 4 (>= 8)')
+  if not math.isfinite(args.penalty_value) or args.penalty_value < 0:
+    raise ValueError('--penalty-value must be finite and non-negative')
+  if (not math.isfinite(args.fsp_defence_fraction) or
+      not 0.0 <= args.fsp_defence_fraction <= 1.0):
+    raise ValueError('--fsp-defence-fraction must lie in [0, 1]')
+  if (args.fsp_defence_fraction > 0 and
+      args.adr_probe_defence != POOL_DEFENCE):
+    raise ValueError('--fsp-defence-fraction needs --adr-probe-defence pool')
   os.makedirs(args.data_dir, exist_ok=True)
   torch.manual_seed(args.seed)
   np.random.seed(args.seed)
@@ -2208,9 +2364,16 @@ def main():
                      "run's opponents directory in --resume-state")
   if args.keeper_waits and args.observation != 'entities':
     raise ValueError('--keeper-waits needs --observation entities')
-  # Checks --adr-head-start-min and --keeper-margin before any env worker
-  # starts.
-  adr.AutomaticDomainRandomization(minimums=adr_range_minimums(args))
+  # Checks ADR arguments, --adr-head-start-min and --keeper-margin before
+  # any env worker starts.
+  adr.AutomaticDomainRandomization(
+      low_threshold=args.adr_low_threshold,
+      high_threshold=args.adr_high_threshold,
+      rule=args.adr_rule,
+      high_ratio=args.adr_high_ratio,
+      low_ratio=args.adr_low_ratio,
+      max_lead=args.adr_max_lead,
+      minimums=adr_range_minimums(args))
   if args.keeper_margin is not None and not 0 <= args.keeper_margin <= 1:
     raise ValueError('--keeper-margin must lie in [0, 1]')
   touch_scale = None
@@ -2249,6 +2412,8 @@ def main():
       player_potential_scale=args.player_potential,
       player_potential_fade_speed=args.player_potential_fade_speed,
       potential_gamma=args.gamma,
+      penalty_value=args.penalty_value,
+      fsp_defence_fraction=args.fsp_defence_fraction,
       adr_shared=adr_shared,
       adr_probe_fraction=args.adr_probe_fraction,
       adr_generations=adr_generations,
@@ -2286,6 +2451,8 @@ def main():
       'config': config,
       'frame_stack': args.frame_stack,
       'hidden_size': args.hidden_size,
+      'entity_width': args.entity_width,
+      'num_minibatches': args.num_minibatches,
       'observation': args.observation,
       'network': args.network,
       'num_workers': args.num_workers,
@@ -2299,10 +2466,15 @@ def main():
       'ball_potential': args.ball_potential,
       'player_potential': args.player_potential,
       'player_potential_fade_speed': args.player_potential_fade_speed,
+      'penalty_value': args.penalty_value,
+      'fsp_defence_fraction': args.fsp_defence_fraction,
       'adr_probe_fraction': args.adr_probe_fraction,
       'adr_buffer_size': args.adr_buffer_size,
       'adr_thresholds': [args.adr_low_threshold, args.adr_high_threshold],
       'adr_rule': args.adr_rule,
+      'adr_high_ratio': args.adr_high_ratio,
+      'adr_low_ratio': args.adr_low_ratio,
+      'adr_max_lead': args.adr_max_lead,
       'adr_significance': args.adr_significance,
       'adr_min_improvement': args.adr_min_improvement,
       'adr_patience': args.adr_patience,
@@ -2345,7 +2517,9 @@ def main():
 
   policy = FootballPolicy(env, hidden_size=args.hidden_size,
                           network=args.network,
-                          direction_harmonics=args.direction_harmonics).to(
+                          direction_harmonics=args.direction_harmonics,
+                          entity_width=args.entity_width,
+                          carry_memory=args.carry_lstm_memory).to(
                               args.device)
   # Before the trainer: building it resets the env workers.
   if resume is not None:
@@ -2396,7 +2570,9 @@ def main():
       shared=adr_shared, buffer_size=args.adr_buffer_size,
       low_threshold=args.adr_low_threshold,
       high_threshold=args.adr_high_threshold,
-      rule=args.adr_rule, significance=args.adr_significance,
+      rule=args.adr_rule, high_ratio=args.adr_high_ratio,
+      low_ratio=args.adr_low_ratio, max_lead=args.adr_max_lead,
+      significance=args.adr_significance,
       min_improvement=args.adr_min_improvement, patience=args.adr_patience,
       opponents=opponent_pool and opponent_pool.count,
       recency=args.opponent_recency, generations=adr_generations,

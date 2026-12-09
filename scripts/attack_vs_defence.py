@@ -324,6 +324,10 @@ def main():
                       help='raise defender_head_start\'s lower limit in the '
                            'scene ranges to this, as training with '
                            'ADR_HEAD_START_MIN does')
+  parser.add_argument('--memory-window', default='auto',
+                      help='recurrent memory window per side: auto (default, '
+                           'honors checkpoint memory_carried else 32), 0 '
+                           '(whole episodes), or a positive integer')
   parser.add_argument('--output', required=True)
   args = parser.parse_args()
   ranges = scene_ranges(args.scene, args.adr_log, args.head_start_min)
@@ -356,11 +360,21 @@ def main():
   # Both sides are fixed policies ('self' defends with the attacking
   # checkpoint); separate seeds keep their sampling noise independent.
   # MatchActions turns their actions into what the training env would send.
+  from gfootball.env.puffer_policy import snapshot_memory_window
+
+  def resolve_window(spec):
+    if args.memory_window == 'auto':
+      return snapshot_memory_window(spec, default=HORIZON)
+    value = int(args.memory_window)
+    return None if value == 0 else value
+
+  defence_spec = args.checkpoint if args.defence == 'self' else args.defence
   attacking_side = defence.Defence(args.checkpoint, len(ACTION_NAMES),
-                                   args.seed, memory_window=HORIZON)
+                                   args.seed,
+                                   memory_window=resolve_window(args.checkpoint))
   defending_side = None if bot is not None else defence.Defence(
-      args.checkpoint if args.defence == 'self' else args.defence,
-      len(ACTION_NAMES), args.seed + 1, memory_window=HORIZON)
+      defence_spec, len(ACTION_NAMES), args.seed + 1,
+      memory_window=resolve_window(defence_spec))
   match = MatchActions(
       attacking_side.layout,
       None if defending_side is None else defending_side.layout,

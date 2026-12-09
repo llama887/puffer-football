@@ -721,6 +721,68 @@ def test_probes_can_leave_settings_out():
           randomizer.sample_probe(again)[1:])
 
 
+def test_ratio_rule_scales_with_baseline_rate():
+  """rule='ratio' scales expand/shrink thresholds against the rolling feasible
+  probe baseline so ball_lateral still expands when global scoring sits at
+  ~35% (below a fixed 0.40 absolute threshold)."""
+  randomizer = _fresh(buffer_size=4, rule='ratio', low_threshold=0.20,
+                      high_threshold=0.50, high_ratio=0.85, low_ratio=0.50)
+  lateral = adr.PARAMETER_INDEX['ball_lateral']
+  dist = adr.PARAMETER_INDEX['ball_distance']
+  step = adr.PARAMETERS[lateral].step
+  # Establish a ~0.35 baseline across other parameters.
+  for i in range(40):
+    randomizer.record(dist, adr.UPPER, 1 if i % 3 == 0 else 0)
+  base = randomizer.metrics()['adr/baseline_rate']
+  assert 0.30 <= base <= 0.40, base
+  # 3/4 = 0.75 or 2/4 = 0.50; test 0.35-ish threshold via buffer_size=10
+  r2 = _fresh(buffer_size=10, rule='ratio', low_threshold=0.15,
+              high_threshold=0.50, high_ratio=0.85, low_ratio=0.50)
+  for i in range(100):
+    r2.record(dist, adr.UPPER, 1 if i % 10 < 3 else 0)  # 0.30 baseline
+  start_high = r2.ranges()[lateral][1]
+  # 3/10 = 0.30 >= max(0.15, min(0.50, 0.85 * 0.30 = 0.255)) => expands!
+  for i in range(10):
+    r2.record(lateral, adr.UPPER, 1 if i < 3 else 0)
+  np.testing.assert_allclose(r2.ranges()[lateral][1], start_high + step)
+  # 1/10 = 0.10 <= min(0.15, 0.50 * 0.30 = 0.15) => shrinks back!
+  for i in range(10):
+    r2.record(lateral, adr.UPPER, 1 if i == 0 else 0)
+  np.testing.assert_allclose(r2.ranges()[lateral][1], start_high)
+
+
+def test_max_lead_prevents_first_mover_race():
+  """max_lead caps how far any scene parameter can expand ahead of the
+  lagging scene parameter in normalized progress, while excluding opponent."""
+  count = adr.shared_opponent_count()
+  count.value = 5
+  randomizer = _fresh(buffer_size=1, rule='absolute', low_threshold=0.2,
+                      high_threshold=0.4, max_lead=0.35, opponents=count)
+  formation = adr.PARAMETER_INDEX['formation']
+  opponent = adr.PARAMETER_INDEX[adr.OPPONENT]
+  # Try to expand formation 20 times while all other params stay at start.
+  for _ in range(20):
+    randomizer.record(formation, adr.UPPER, 1)
+  form_p = adr.PARAMETERS[formation]
+  form_span = form_p.maximum - form_p.minimum
+  form_prog = (randomizer.ranges()[formation][1] - randomizer.ranges()[formation][0]) / form_span
+  # Must stop once normalized progress exceeds min_progress + 0.35 (<= 0.35 + one step).
+  assert form_prog <= 0.35 + form_p.step / form_span + 1e-9, form_prog
+  # Opponent is excluded from scene frontier pacing and can expand freely.
+  for _ in range(10):
+    randomizer.record(opponent, adr.UPPER, 1)
+  assert randomizer.ranges()[opponent][1] >= 4.0
+  # Advancing all lagging scene parameters unlocks formation again.
+  for idx, p in enumerate(adr.PARAMETERS):
+    if p.name != adr.OPPONENT and idx != formation:
+      for _ in range(20):
+        randomizer.record(idx, adr.LOWER, 1)
+        randomizer.record(idx, adr.UPPER, 1)
+  before = randomizer.ranges()[formation][1]
+  randomizer.record(formation, adr.UPPER, 1)
+  assert randomizer.ranges()[formation][1] > before
+
+
 if __name__ == '__main__':
   for test_name, test in sorted(globals().items()):
     if test_name.startswith('test_'):
