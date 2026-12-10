@@ -720,7 +720,8 @@ class PpoUpdate:
     summed over all update_epochs * num_minibatches optimizer steps.  Each
     call is one training iteration of the uniform-KL anneal."""
     self.updates += 1
-    self.uniform_kl_weight = (
+    self.uniform_kl_weight = max(
+        float(self.config.get('uniform_kl_min_coef', 0.0)),
         self.config['uniform_kl_base_coef'] /
         self.updates ** self.config['uniform_kl_power'])
     self._stage(values, advantages, returns, trainable)
@@ -1837,6 +1838,9 @@ def build_parser():
   parser.add_argument('--uniform-kl-power', type=float, default=0.3,
                       help='anneal power of the uniform-KL weight; 0 keeps '
                            'it constant')
+  parser.add_argument('--uniform-kl-min-coef', type=float, default=0.0,
+                      help='minimum floor on the annealed uniform-KL weight '
+                           'max(min_coef, base / t**power); 0 disables')
   parser.add_argument('--vf-coef', type=float, default=0.5)
   parser.add_argument('--clip-coef', type=float, default=0.2)
   parser.add_argument('--gamma', type=float, default=0.99)
@@ -2049,6 +2053,13 @@ def build_parser():
                            'historical pool snapshot plays ATTACK while the '
                            'learner plays DEFENCE only (symmetric FSP); '
                            'requires --adr-probe-defence pool; 0 disables')
+  parser.add_argument('--fsp-defence-recency', type=float, default=1.0,
+                      help='power-law recency bias for FSP attacker snapshot '
+                           'sampling (u ** (1/recency)): 1.0 is uniform, 3.0 '
+                           'draws ~70%% from the newest third')
+  parser.add_argument('--fsp-defence-min-snapshots', type=int, default=1,
+                      help='minimum opponent pool snapshots before FSP defence '
+                           'episodes activate (e.g. 5 delays until ~ep 5k)')
   parser.add_argument('--adr-significance', type=float, default=0.05,
                       help='one-sided significance level of the relative '
                            'rule')
@@ -2244,6 +2255,7 @@ def build_config(args, num_agents):
       'past_kl_coef': args.past_kl_coef,
       'uniform_kl_base_coef': args.uniform_kl_base_coef,
       'uniform_kl_power': args.uniform_kl_power,
+      'uniform_kl_min_coef': getattr(args, 'uniform_kl_min_coef', 0.0),
       'precision': 'float32',
       'seed': args.seed,
       'torch_deterministic': False,
@@ -2311,9 +2323,15 @@ def main():
     raise ValueError('--entity-width must be a multiple of 4 (>= 8)')
   if not math.isfinite(args.penalty_value) or args.penalty_value < 0:
     raise ValueError('--penalty-value must be finite and non-negative')
+  if not math.isfinite(args.uniform_kl_min_coef) or args.uniform_kl_min_coef < 0:
+    raise ValueError('--uniform-kl-min-coef must be finite and non-negative')
   if (not math.isfinite(args.fsp_defence_fraction) or
       not 0.0 <= args.fsp_defence_fraction <= 1.0):
     raise ValueError('--fsp-defence-fraction must lie in [0, 1]')
+  if not math.isfinite(args.fsp_defence_recency) or args.fsp_defence_recency <= 0:
+    raise ValueError('--fsp-defence-recency must be finite and positive')
+  if args.fsp_defence_min_snapshots < 1:
+    raise ValueError('--fsp-defence-min-snapshots must be >= 1')
   if (args.fsp_defence_fraction > 0 and
       args.adr_probe_defence != POOL_DEFENCE):
     raise ValueError('--fsp-defence-fraction needs --adr-probe-defence pool')
@@ -2414,6 +2432,8 @@ def main():
       potential_gamma=args.gamma,
       penalty_value=args.penalty_value,
       fsp_defence_fraction=args.fsp_defence_fraction,
+      fsp_defence_recency=args.fsp_defence_recency,
+      fsp_defence_min_snapshots=args.fsp_defence_min_snapshots,
       adr_shared=adr_shared,
       adr_probe_fraction=args.adr_probe_fraction,
       adr_generations=adr_generations,
@@ -2468,6 +2488,9 @@ def main():
       'player_potential_fade_speed': args.player_potential_fade_speed,
       'penalty_value': args.penalty_value,
       'fsp_defence_fraction': args.fsp_defence_fraction,
+      'fsp_defence_recency': args.fsp_defence_recency,
+      'fsp_defence_min_snapshots': args.fsp_defence_min_snapshots,
+      'uniform_kl_min_coef': args.uniform_kl_min_coef,
       'adr_probe_fraction': args.adr_probe_fraction,
       'adr_buffer_size': args.adr_buffer_size,
       'adr_thresholds': [args.adr_low_threshold, args.adr_high_threshold],

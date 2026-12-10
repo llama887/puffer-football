@@ -2282,5 +2282,49 @@ class PufferEnvTest(absltest.TestCase):
       env.close()
 
 
+  def test_fsp_defence_min_snapshots_and_recency_bias(self):
+    """min_snapshots gates FSP activation; recency > 1 favors newer snapshots."""
+    import os
+    from gfootball.env import defence
+    with self.assertRaises(ValueError):
+      puffer_env.FootballPufferEnv(fsp_defence_recency=0.0)
+    with self.assertRaises(ValueError):
+      puffer_env.FootballPufferEnv(fsp_defence_min_snapshots=0)
+    pool_dir = self.create_tempdir('fsp_recency_pool').full_path
+    spaces = SimpleNamespace(
+        single_observation_space=gymnasium.spaces.Box(
+            -np.inf, np.inf, (entity_observation.SIZE,), np.float32),
+        single_action_space=gymnasium.spaces.Discrete(19))
+    pol = FootballPolicy(spaces, hidden_size=16, network='entity',
+                         entity_width=16, carry_memory=True)
+    for i in range(6):
+      save_policy_snapshot(pol, os.path.join(pool_dir, puffer_env.opponent_file(i)))
+    opponents = adr.shared_opponent_count()
+    opponents.value = 3
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=7, observation='entities',
+        adr_probe_fraction=0.0, adr_probe_defence=defence.POOL,
+        opponent_dir=pool_dir, adr_opponents=opponents,
+        attacking_team='left', fsp_defence_fraction=1.0,
+        fsp_defence_recency=3.0, fsp_defence_min_snapshots=5)
+    try:
+      # Below min_snapshots=5, FSP must stay off.
+      env.reset()
+      self.assertIsNone(env._episode_attack)
+      # Once >= 5 snapshots exist, FSP activates and biases toward newest indices.
+      opponents.value = 6
+      picks = []
+      orig_pool = env._pool_defence
+      def record_pool(idx):
+        picks.append(int(idx))
+        return orig_pool(idx)
+      env._pool_defence = record_pool
+      for _ in range(40):
+        env.reset()
+        self.assertIsNotNone(env._episode_attack)
+      self.assertGreater(sum(1 for i in picks if i >= 4) / len(picks), 0.5)
+    finally:
+      env.close()
+
 if __name__ == '__main__':
   absltest.main()

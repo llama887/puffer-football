@@ -358,7 +358,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                directions=8, factored_actions=False,
                keeper_waits=False, keeper_margin=None,
                adr_probe_opponent='range', penalty_value=0.0,
-               fsp_defence_fraction=0.0):
+               fsp_defence_fraction=0.0, fsp_defence_recency=1.0,
+               fsp_defence_min_snapshots=1):
     if touch_scale is not None and observation != 'entities':
       raise ValueError('the touch reward needs entity observations')
     self._touch_scale = touch_scale
@@ -390,7 +391,13 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     # balancing the 20% attack-only ADR probes).  Zero-shaping, 0 disables.
     if not np.isfinite(fsp_defence_fraction) or not 0.0 <= float(fsp_defence_fraction) <= 1.0:
       raise ValueError('fsp_defence_fraction must lie in [0, 1]')
+    if not np.isfinite(fsp_defence_recency) or float(fsp_defence_recency) <= 0.0:
+      raise ValueError('fsp_defence_recency must be finite and positive')
+    if int(fsp_defence_min_snapshots) < 1:
+      raise ValueError('fsp_defence_min_snapshots must be >= 1')
     self._fsp_defence_fraction = float(fsp_defence_fraction)
+    self._fsp_defence_recency = float(fsp_defence_recency)
+    self._fsp_defence_min_snapshots = int(fsp_defence_min_snapshots)
     # keeper_waits (KEEPER_WAITS): in a race for a loose ball the defending
     # keeper is held idle and its row hidden (never trained on those
     # frames, like other scripted ones) until an outfield player of either
@@ -773,10 +780,15 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._episode_attack = None
     if (not probe and self._episode_defence is None and
         not self._bot_episode and self._probe_pool and
-        self._fsp_defence_fraction > 0 and self._adr_opponents.value > 0 and
+        self._fsp_defence_fraction > 0 and
+        int(self._adr_opponents.value) >= self._fsp_defence_min_snapshots and
         self._episode_rng.random() < self._fsp_defence_fraction):
-      snap_index = int(self._episode_rng.integers(
-          0, int(self._adr_opponents.value)))
+      count = int(self._adr_opponents.value)
+      if self._fsp_defence_recency == 1.0:
+        snap_index = int(self._episode_rng.integers(0, count))
+      else:
+        snap_index = min(count - 1, int(
+            self._episode_rng.random() ** (1.0 / self._fsp_defence_recency) * count))
       self._episode_attack = self._pool_defence(snap_index)
     if self._episode_defence is not None:
       self._episode_defence.start_episode()

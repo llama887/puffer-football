@@ -2309,6 +2309,32 @@ def test_ppo_update_multi_minibatch_steps_and_entity_reset():
   assert torch.isfinite(totals).all()
 
 
+
+def test_uniform_kl_min_coef_floors_late_anneal():
+  """uniform_kl_min_coef holds alpha_t = max(min_coef, base / t**power)."""
+  torch.manual_seed(0)
+  segments, horizon, actions = 4, 4, len(ACTION_NAMES)
+  config = dict(clip_coef=0.2, vf_clip_coef=0.2, vf_coef=0.0, ent_coef=0.0,
+                max_grad_norm=1e9, device='cpu', update_epochs=1,
+                past_kl_coef=0.0, uniform_kl_base_coef=0.02,
+                uniform_kl_power=0.5, uniform_kl_min_coef=0.015)
+  rollout = SimpleNamespace(
+      observations=torch.randn(segments, horizon, 115),
+      terminals=torch.zeros(segments, horizon),
+      actions=torch.randint(0, actions, (segments, horizon)),
+      logprobs=-2 * torch.rand(segments, horizon),
+      acting_log_probabilities=_acting_log_probabilities(segments, horizon))
+  policy = FootballPolicy(_env(), hidden_size=16)
+  ppo = PpoUpdate(policy, torch.optim.SGD(policy.parameters(), lr=0.0),
+                  rollout, config, graph=False)
+  rows = torch.arange(segments)
+  z = torch.zeros(segments, horizon)
+  tr = torch.ones(segments, horizon, dtype=torch.bool)
+  ppo.update(rows, z, z, z, tr)  # t=1: 0.02 > 0.015
+  assert abs(ppo.uniform_kl_weight - 0.02) < 1e-9
+  ppo.update(rows, z, z, z, tr)  # t=2: 0.02/sqrt(2)=0.01414 -> floored at 0.015
+  assert abs(ppo.uniform_kl_weight - 0.015) < 1e-9
+
 if __name__ == '__main__':
   # At the end of the module so every test above is defined when it runs.
   for name, test in sorted(dict(globals()).items()):

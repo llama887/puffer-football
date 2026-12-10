@@ -84,6 +84,7 @@ LEARNING_RATE=${LEARNING_RATE:-0.000543}
 PAST_KL_COEF=${PAST_KL_COEF:-0.1}
 UNIFORM_KL_BASE_COEF=${UNIFORM_KL_BASE_COEF:-0.05}
 UNIFORM_KL_POWER=${UNIFORM_KL_POWER:-0.3}
+UNIFORM_KL_MIN_COEF=${UNIFORM_KL_MIN_COEF:-0}
 ENT_COEF=${ENT_COEF:-0}
 VF_COEF=${VF_COEF:-0.428}
 CLIP_COEF=${CLIP_COEF:-0.132}
@@ -184,6 +185,8 @@ ADR_ARGS=("${POWER_KICK_ARGS[@]}" "${FACTORED_ARGS[@]}"
           --adr-max-lead "${ADR_MAX_LEAD:-0}"
           --penalty-value "${PENALTY_VALUE:-0}"
           --fsp-defence-fraction "${FSP_DEFENCE_FRACTION:-0}"
+          --fsp-defence-recency "${FSP_DEFENCE_RECENCY:-1.0}"
+          --fsp-defence-min-snapshots "${FSP_DEFENCE_MIN_SNAPSHOTS:-1}"
           --adr-significance "${ADR_SIGNIFICANCE:-0.05}"
           --adr-min-improvement "${ADR_MIN_IMPROVEMENT:-0.15}"
           --adr-patience "${ADR_PATIENCE:-0}"
@@ -382,6 +385,7 @@ TRAIN_ARGS=(
   --past-kl-coef "$PAST_KL_COEF"
   --uniform-kl-base-coef "$UNIFORM_KL_BASE_COEF"
   --uniform-kl-power "$UNIFORM_KL_POWER"
+  --uniform-kl-min-coef "$UNIFORM_KL_MIN_COEF"
   --vf-coef "$VF_COEF"
   --clip-coef "$CLIP_COEF"
   --gamma "$GAMMA"
