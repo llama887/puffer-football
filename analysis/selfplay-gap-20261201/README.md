@@ -144,6 +144,29 @@ Round 7 (queued 2026-12-08, h6poss recipe, control h6poss): `h7pb`
 (`POSSESSION_POTENTIAL=0.2`, `ADR_PROBE_FRACTION=0.5`) and `h7poss4`
 (`POSSESSION_POTENTIAL=0.4`).  Report: `/scratch/wz2445/experiments/round7-score/report.txt`.
 
+Round 7 results (scored 2026-12-09, `round7-score/report.txt`): neither arm
+beats h6poss at the best checkpoint (vs bot start / d0.5: h7pb 0.43 / 0.27,
+h7poss4 0.48 / 0.29, h6poss 0.52 / 0.33).  Adding bot training (h7pb) again
+left one weak seed.  h7poss4 (`POSSESSION_POTENTIAL=0.4`) has the best final
+checkpoints (0.57 at the start) and the widest ADR ranges.
+
+ADR ranges at the end of training, as the share of each setting's full range
+(mean over the eight scene settings and the seeds; 0.03 at the start):
+
+| | push | phid512 | h5foul | h6poss | h7poss4 |
+|---|---|---|---|---|---|
+| mean coverage | 0.18 | 0.22 | 0.20 | 0.26 | **0.32** |
+| ball distance | 0.14 | 0.10 | 0.10 | 0.18 | 0.22 |
+| attackers ahead | 0.10 | 0.17 | 0.14 | 0.22 | 0.47 |
+| held share | 0.13 | 0.27 | 0.20 | 0.37 | 0.50 |
+
+Push stops widening by epoch ~15k (0.16 then 0.18 at 30k); h7poss4 is still
+widening at 30k (0.27, 0.31, 0.33 at 20k, 25k, 30k).
+
+Round 8 (queued 2026-12-11, control h7poss4 and h6poss): `h8p4x2`
+(`POSSESSION_POTENTIAL=0.4`, 2B steps) and `h8poss6` (`POSSESSION_POTENTIAL=0.6`).
+Report: `/scratch/wz2445/experiments/round8-score/report.txt`.
+
 What a fully self-playing policy still needs after the foul fix, in order:
 scenes that start with the attack's own set piece (free kick, corner, goal
 kick, throw-in) so the taker learns to take it; scenes with the ball far from
