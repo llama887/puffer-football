@@ -96,6 +96,10 @@ GameConfig& GetGameConfig() {
   return game->game_config;
 }
 
+const Pitch& GetPitch() {
+  return game->pitch;
+}
+
 const std::vector<AIControlledKeyboard*>& GetControllers() {
   return game->context->controllers;
 }

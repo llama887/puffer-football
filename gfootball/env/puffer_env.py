@@ -13,9 +13,12 @@ import pufferlib.vector
 import gfootball.env as football_env
 from gfootball import adr
 from gfootball.env import defence
+from gfootball.env import episode_outcome
 from gfootball.env import kick_hold
 from gfootball.env import entity_observation
 from gfootball.env import football_action_set
+from gfootball.env import observation_rotation
+from gfootball.env import pitch
 from gfootball.env import wrappers
 
 
@@ -101,7 +104,7 @@ def sort_players_by_distance(observations):
   return observations
 
 
-def ball_potential(advance, lateral, scale):
+def ball_potential(advance, lateral, scale, goal=1.0):
   """Potential of a state for the side attacking the goal at advance +1.
 
   Ng, Harada and Russell (1999) shape with an estimate of V*; here it is
@@ -123,8 +126,12 @@ def ball_potential(advance, lateral, scale):
   -scale * (1 - advance), differed per team only by a constant but summed to
   -2 * scale, which paid both teams together 2 * scale * (1 - gamma) per
   step and 2 * scale at every episode end.
+
+  `goal` is the attacked goal's x: 1 on the full-size pitch, the pitch's
+  length scale on a smaller one (gfootball/env/pitch.py), where the goal is
+  that much closer in the same units.
   """
-  distance = np.hypot(1.0 - float(advance),
+  distance = np.hypot(float(goal) - float(advance),
                       float(lateral) * _Y_TO_X_DISTANCE)
   return float(scale) * float(1.0 - distance)
 
@@ -311,9 +318,43 @@ def fetch_drill_values(rng):
   return values
 
 
+# Which pool snapshot defends a probe (FootballPufferEnv adr_probe_opponent).
+PROBE_OPPONENTS = ('range', 'newest', 'oldest')
+
 # How many pool snapshots a worker keeps loaded; recency keeps probes on the
 # newest few, so older ones are reloaded only now and then.
 _POOL_CACHE_SIZE = 8
+
+
+def press_engine_directions(engine, directions):
+  """Press each agent's direction (an engine action index; 0 presses
+  nothing) on a gfootball `engine` ahead of its next step(), so a factored
+  action's direction and button act in the same step
+  (kick_hold.ActionLayout.split).
+
+  `directions` has one entry per agent the caller controls, in step()'s
+  order: the left team's 11, then (in a self-play engine) the right team's,
+  which are turned the way FootballEnv turns every action it sends for
+  that team.  step() itself sends only one action per agent, so this is the
+  only way to press two in one step; FootballPufferEnv and the scoring
+  scripts both use it.  An angle code (kick_hold.ANGLE_CODES on, a
+  direction between the 16 named ones) is held at its angle, half a turn
+  round for the right team.
+  """
+  football = engine.unwrapped
+  action_set = football_action_set.get_action_set(football._config)
+  for row in np.flatnonzero(directions):
+    code = int(directions[row])
+    if code >= kick_hold.ANGLE_CODES:
+      action = football_action_set.direction_angle_action(
+          kick_hold.angle_code_turns(code) + (0.5 if row >= 11 else 0.0))
+    else:
+      action = action_set[code]
+      if row >= 11:
+        action = observation_rotation.flip_single_action(action,
+                                                         football._config)
+      action = action._backend_action
+    football._env._env.perform_action(action, bool(row < 11), int(row % 11))
 
 
 def opponent_file(index):
@@ -348,14 +389,17 @@ class FootballPufferEnv(pufferlib.PufferEnv):
   `touch_scale` (shared_touch_scale, entity observations only) pays an agent
   that many reward when it gains the ball from a loose ball or the other
   team, at most once per agent per episode, so kicking the ball to regain it
-  cannot farm the reward.  Learners on either team are paid; hidden rows are
-  not.  It is not potential-based: it changes what is optimal while it
-  lasts, which is why the trainer anneals it to 0 (--touch-reward).  It
-  never counts as a goal.  `dead_ball_touches` pays an agent up to that many
-  more times per episode, each for gaining a dead ball (loose and still for
-  DEAD_BALL_STEPS steps), at the same scale: once every agent has had its
-  first touch, nothing else pays for fetching a ball everyone has left.  A
-  kicked ball moves, so kicking it away and regaining it cannot farm this.
+  cannot farm the reward.  Learners on either team are paid, or with
+  `touch_attack_only` the attacking team's only (paying defenders for
+  winning the ball also pays them for the tackles that give away fouls, and
+  a foul ends the episode at no cost); hidden rows never are.  It is not
+  potential-based: it changes what is optimal while it lasts, which is why
+  the trainer anneals it (--touch-reward).  It never counts as a goal.
+  `dead_ball_touches` pays an agent up to that many more times per episode,
+  each for gaining a dead ball (loose and still for DEAD_BALL_STEPS steps),
+  at the same scale: once every agent has had its first touch, nothing else
+  pays for fetching a ball everyone has left.  A kicked ball moves, so
+  kicking it away and regaining it cannot farm this.
 
   `fetch_reward` (FETCH_REWARDS, entity observations only) turns every
   episode into the fetch drill: a still ball (fetch_drill_values), the left
@@ -370,19 +414,36 @@ class FootballPufferEnv(pufferlib.PufferEnv):
   so every defence plays the same scenes as the bot); None alternates.
   """
 
+  # The pitch-size option and the (length, width) scales of the current
+  # episode (see __init__); full size unless the option says otherwise.
+  _pitch_scale = None
+  _pitch = pitch.FULL_SIZE
+  # Likewise off unless __init__ says otherwise: a full match instead of a
+  # scene (match_fraction), and the possession potential.
+  _match = False
+  _possession_potential_scale = 0.0
+
   def __init__(self, env_name=adr.SCENARIO, buf=None, seed=0,
                frame_stack=4, sort_players=True, frozen_defence_path=None,
                frozen_defence_horizon=32, ball_potential_scale=0.0,
                potential_gamma=0.99, player_potential_scale=0.0,
                observation='simple115', player_potential_fade_speed=0.0,
-               adr_shared=None, adr_probe_fraction=0.0,
+               adr_shared=None, adr_probe_fraction=0.0, adr_generations=None,
+               adr_minimums=None,
                adr_probe_defence=defence.RANDOM, bot_difficulty=None,
                attacking_team=None, opponent_dir=None,
                adr_opponents=None, adr_opponent_recency=3.0,
-               fetch_reward=None, touch_scale=None,
+               fetch_reward=None, touch_scale=None, touch_attack_only=False,
+               pitch_scale=None,
                lateral_scaling='absolute', kick_hold_steps=1,
-               wide_practice_fraction=0.0, power_kicks=False,
-               directions=8, dead_ball_touches=0, match_fraction=0.0,
+               wide_practice_fraction=0.0, wide_practice_width=0.0,
+               power_kicks=False,
+               directions=8, factored_actions=False,
+               keeper_waits=False, keeper_margin=None,
+               adr_probe_opponent='range', penalty_value=0.0,
+               fsp_defence_fraction=0.0, fsp_defence_recency=1.0,
+               fsp_defence_min_snapshots=1,
+               dead_ball_touches=0, match_fraction=0.0,
                match_steps=600, foul_reward=0.0,
                possession_potential_scale=0.0):
     if touch_scale is not None and observation != 'entities':
@@ -394,6 +455,16 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                        'so it needs touch_scale')
     self._touch_scale = touch_scale
     self._dead_ball_touches = int(dead_ball_touches)
+    self._touch_attack_only = bool(touch_attack_only)
+    # pitch_scale: the size of the pitch as a fraction of full size (gfootball/
+    # env/pitch.py): None plays full size exactly as before; a number or a
+    # (length, width) pair fixes it; anything with a `.value` (shared
+    # memory the trainer writes, like touch_scale) is read at every reset,
+    # so the pitch can grow over training.  Scenes are relative to the
+    # pitch and shrink with it; observations keep their units.
+    self._pitch_scale = pitch_scale
+    if pitch_scale is not None:
+      pitch.scales(self._read_pitch_scale())
     # Per team (0: rows 0-10, 1: rows 11-21): whether it held the ball last
     # step; per row: whether it has been paid this episode, and how many
     # dead-ball payments it has had; steps the ball has been dead so far.
@@ -403,6 +474,49 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._dead_steps = 0
     self._touches = 0
     self._dead_touches = 0
+    # penalty_value (PENALTY_VALUE): an episode ending on a penalty awarded
+    # to the attack pays its rows that many goals and the defence's rows
+    # minus that (episode_outcome decides who was awarded it); 0 is off.
+    if not np.isfinite(penalty_value) or penalty_value < 0:
+      raise ValueError('penalty_value must be finite and non-negative')
+    self._penalty_value = float(penalty_value)
+    self._penalty_reward = 0.0
+    # fsp_defence_fraction (FSP_DEFENCE_FRACTION): share of non-probe
+    # training episodes where a historical pool snapshot plays the ATTACK
+    # while the learner plays DEFENCE only (symmetric Fictitious Self-Play
+    # balancing the 20% attack-only ADR probes).  Zero-shaping, 0 disables.
+    if not np.isfinite(fsp_defence_fraction) or not 0.0 <= float(fsp_defence_fraction) <= 1.0:
+      raise ValueError('fsp_defence_fraction must lie in [0, 1]')
+    if not np.isfinite(fsp_defence_recency) or float(fsp_defence_recency) <= 0.0:
+      raise ValueError('fsp_defence_recency must be finite and positive')
+    if int(fsp_defence_min_snapshots) < 1:
+      raise ValueError('fsp_defence_min_snapshots must be >= 1')
+    self._fsp_defence_fraction = float(fsp_defence_fraction)
+    self._fsp_defence_recency = float(fsp_defence_recency)
+    self._fsp_defence_min_snapshots = int(fsp_defence_min_snapshots)
+    # keeper_waits (KEEPER_WAITS): in a race for a loose ball the defending
+    # keeper is held idle and its row hidden (never trained on those
+    # frames, like other scripted ones) until an outfield player of either
+    # side first has the ball.  Needs entity observations (the raw views
+    # say which row is the keeper); a bot defence is never held.
+    if keeper_waits and observation != 'entities':
+      raise ValueError('keeper_waits needs entity observations')
+    self._keeper_waits = bool(keeper_waits)
+    # keeper_margin (KEEPER_MARGIN): the scenario counts the defending keeper
+    # in the race for a loose ball (adr.KEEPER_MARGIN), so the attack starts
+    # at least that much nearer the ball than the keeper, and the keeper
+    # plays every step.  None leaves the keeper out.  Training envs only:
+    # evaluation pools keep the scenes every earlier run was scored on.
+    if keeper_margin is not None and not 0 <= float(keeper_margin) <= 1:
+      raise ValueError('keeper_margin must lie in [0, 1]')
+    self._keeper_margin = (None if keeper_margin is None
+                           else float(keeper_margin))
+    self._keeper_row = None
+    self._keeper_waited = 0
+    # Whether the touch reward paid an attacking row this step.
+    self._attack_paid = False
+    # What happened in the episode, for its info (no behaviour).
+    self._outcome = episode_outcome.EpisodeOutcome()
     if fetch_reward is not None:
       if fetch_reward not in FETCH_REWARDS:
         raise ValueError('fetch_reward must be one of {}'.format(FETCH_REWARDS))
@@ -438,23 +552,45 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     # actions: a power kick holds its kick for full power, the default kicks
     # stay quick single presses.  directions 16 adds the 8 in-between
     # directions (football_action_set.DIRECTION16_NAMES) to the engine's
-    # actions, which needs an engine built with them.
+    # actions, which needs an engine built with them; more than 16 (factored
+    # only) puts more between those, held by angle, which needs an engine
+    # built with direction angles too.
     if directions not in kick_hold.DIRECTIONS:
       raise ValueError('directions must be one of {}'.format(
           kick_hold.DIRECTIONS))
-    if directions == 16 and not football_action_set.DIRECTION16_SUPPORTED:
-      raise ValueError('directions=16 needs an engine built with the 16 '
-                       'directions first on the path (ENGINE_DIR)')
+    if directions > kick_hold.NAMED_DIRECTIONS and not factored_actions:
+      raise ValueError('more than {} directions need factored '
+                       'actions'.format(kick_hold.NAMED_DIRECTIONS))
+    if (directions >= kick_hold.NAMED_DIRECTIONS and
+        not football_action_set.DIRECTION16_SUPPORTED):
+      raise ValueError('directions={} needs an engine built with the 16 '
+                       'directions first on the path (ENGINE_DIR)'.format(
+                           directions))
+    if (directions > kick_hold.NAMED_DIRECTIONS and
+        not football_action_set.DIRECTION_ANGLES_SUPPORTED):
+      raise ValueError('directions={} needs an engine built with direction '
+                       'angles first on the path (ENGINE_DIR)'.format(
+                           directions))
     self._directions = directions
     self._power_kicks = bool(power_kicks)
+    # factored_actions: each action is a (direction, button) pair pressed in
+    # one step (kick_hold.ActionLayout); the direction goes to the engine
+    # first, then the button as a flat action.
+    self._layout = kick_hold.ActionLayout(directions, self._power_kicks,
+                                          bool(factored_actions))
     self._kick_hold = kick_hold.KickHold(22, kick_hold_steps, power_kicks,
                                          directions)
     # Training (non-probe) episodes with ball_lateral drawn over
     # +- adr.WIDE_PRACTICE_REACHES one-kick reaches, so the policy practises
-    # balls a single kick cannot score from.
+    # balls a single kick cannot score from; or, with wide_practice_width
+    # above 0, over +- that width (clamped to ball_lateral's limits), so it
+    # practises past the ADR edge out to the touchline-side limit.
     if not 0 <= wide_practice_fraction <= 1:
       raise ValueError('wide_practice_fraction must be in [0, 1]')
+    if wide_practice_width < 0:
+      raise ValueError('wide_practice_width must not be negative')
     self._wide_practice_fraction = float(wide_practice_fraction)
+    self._wide_practice_width = float(wide_practice_width)
     self._wide_practice = False
     # Training (non-probe) episodes played as a full match from the kick-off
     # (adr.MATCH) instead of an ADR scene: both teams the learner, or the
@@ -471,6 +607,9 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     # each team last pressed sliding attribute free kicks.
     if foul_reward < 0:
       raise ValueError('foul_reward must be non-negative')
+    if foul_reward and penalty_value:
+      raise ValueError('foul_reward already pays the attack for a penalty; '
+                       'set it or penalty_value, not both')
     self._foul_reward = float(foul_reward)
     self._last_owner = None
     self._last_slide = [None, None]
@@ -478,12 +617,20 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._warmup_actions = None
     if not 0 <= adr_probe_fraction <= 1:
       raise ValueError('adr_probe_fraction must be in [0, 1]')
+    # adr_generations (adr.shared_generations): the trainer's edge
+    # generations, carried by every probe so a result from an edge that has
+    # moved since is dropped.  adr_minimums: the trainer's raised lower
+    # limits (--adr-head-start-min), so probes skip an edge held at one.
     self._adr = adr.AutomaticDomainRandomization(
         shared=adr_shared, opponents=adr_opponents,
-        recency=adr_opponent_recency)
+        recency=adr_opponent_recency, generations=adr_generations,
+        minimums=adr_minimums)
     self._adr_probe_fraction = float(adr_probe_fraction)
     self._adr_values = None
     self._adr_probe = None
+    # The probed edge's generation when it was sampled (-1: no probe, or no
+    # shared generations).
+    self._adr_generation = -1
     for name, scale in (('ball_potential_scale', ball_potential_scale),
                         ('player_potential_scale', player_potential_scale),
                         ('player_potential_fade_speed',
@@ -502,8 +649,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     else:
       self.single_observation_space = gymnasium.spaces.Box(
           low=-1, high=1, shape=(115 * frame_stack,), dtype=np.float32)
-    self.single_action_space = gymnasium.spaces.Discrete(
-        len(kick_hold.action_names(self._power_kicks, self._directions)))
+    self.single_action_space = gymnasium.spaces.Discrete(self._layout.size)
     super().__init__(buf)
 
     self._env_name = env_name
@@ -514,6 +660,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._frame_stack = frame_stack
     self._sort_players = bool(sort_players)
     self._episode_loose_ball = False
+    # The race for the ball as requested and as built (adr.RACE).
+    self._race = None
     self._attacking_left = True
     self._active_mask = np.ones(self.num_agents, dtype=bool)
     # Scratch buffers reused by step(), so a transition allocates nothing.
@@ -540,6 +688,21 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     # Pool probes: one Defence per loaded snapshot, by index (insertion
     # order, so the oldest-loaded goes first when the cache is full).
     self._probe_pool = adr_probe_defence == defence.POOL
+    # adr_probe_opponent (ADR_PROBE_OPPONENT): which pool snapshot defends
+    # a probe, 'range' the one its ADR opponent value names (drawn from
+    # the opponent range like the other settings) or 'newest' always the
+    # newest saved (adr_opponents - 1); then the opponent setting is never
+    # probed itself.  'oldest': a probe of any other setting is defended by
+    # the oldest snapshot in the opponent range (its lower edge), so the
+    # scene settings are judged against a fixed weak defence and the
+    # opponent setting alone (still probed at its edges) tracks how strong a
+    # defence the attack beats.
+    if adr_probe_opponent not in PROBE_OPPONENTS:
+      raise ValueError('adr_probe_opponent must be one of {}'.format(
+          PROBE_OPPONENTS))
+    self._probe_newest = adr_probe_opponent == 'newest'
+    self._probe_oldest = adr_probe_opponent == 'oldest'
+    self._adr_opponents = adr_opponents
     if self._probe_pool and (opponent_dir is None or adr_opponents is None):
       raise ValueError("the 'pool' probe defence needs opponent_dir and "
                        'adr_opponents')
@@ -556,8 +719,15 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     # the bot), and its actions for the next step, computed with each
     # observation.
     self._episode_defence = self._frozen_defence
+    self._episode_attack = None
     self._bot_episode = False
     self._defence_actions = None
+    self._attack_actions = None
+    # How the episode's defence/attack actions reach the engine: each side's
+    # own layout and kick holds (kick_hold.SideActions), one per layout seen.
+    self._defence_side = None
+    self._attack_side = None
+    self._side_actions_by_layout = {}
     # Entity mode: the engine's raw per-agent views of the latest frame, and
     # the sticky buttons each agent holds (entity_observation.press_buttons).
     self._raw_views = None
@@ -633,13 +803,15 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     frame = np.asarray(raw_observations, dtype=np.float32).reshape(
         22, -1)[0, -115:]
     advance = self._ball_advance(raw_observations, self._attacking_left)
-    ball = ball_potential(advance, frame[89], self._ball_potential_scale)
+    ball = ball_potential(advance, frame[89], self._ball_potential_scale,
+                          goal=self._pitch[0])
     if self._match:
       # Both teams attack in a match: the left team's potential is the
       # mean of its own attacking potential and minus the right team's, so
       # it is zero on the halfway line and the game stays zero-sum.
       ball = 0.5 * (ball - ball_potential(-advance, frame[89],
-                                          self._ball_potential_scale))
+                                          self._ball_potential_scale,
+                                          goal=self._pitch[0]))
     weight = settled_ball_weight(
         np.hypot(frame[91], frame[92] * _Y_TO_X_DISTANCE),
         self._player_potential_fade_speed)
@@ -670,6 +842,8 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     }
     if self._lateral_scaling != 'absolute':
       options[adr.LATERAL_SCALING] = self._lateral_scaling
+    if self._keeper_margin is not None:
+      options[adr.KEEPER_MARGIN] = self._keeper_margin
     if bot:
       options[adr.ATTACKING_TEAM] = 'left'
     elif self._attacking_team is not None:
@@ -699,10 +873,21 @@ class FootballPufferEnv(pufferlib.PufferEnv):
 
   def _reset_match(self):
     self._adr_probe = None
+    self._adr_generation = -1
     if self._episode_rng.random() < self._adr_probe_fraction:
-      self._adr_values, index, edge = self._adr.sample_probe(
-          self._episode_rng)
-      self._adr_probe = (index, edge)
+      probe = self._adr.probe(self._episode_rng,
+                             exclude=((adr.OPPONENT,) if self._probe_newest
+                                      else ()))
+      self._adr_values = probe.values
+      self._adr_probe = (probe.index, probe.edge)
+      self._adr_generation = probe.generation
+      if self._probe_newest and self._probe_pool:
+        self._adr_values[adr.OPPONENT] = float(
+            max(0, self._adr_opponents.value - 1))
+      elif (self._probe_oldest and self._probe_pool and
+            probe.index != adr.PARAMETER_INDEX[adr.OPPONENT]):
+        self._adr_values[adr.OPPONENT] = float(
+            self._adr.ranges()[adr.PARAMETER_INDEX[adr.OPPONENT]][adr.LOWER])
     else:
       self._adr_values = self._adr.sample(self._episode_rng)
     if self._fetch_reward:
@@ -719,8 +904,11 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     if (self._adr_probe is None and not self._match and
         self._wide_practice_fraction > 0 and
         self._episode_rng.random() < self._wide_practice_fraction):
-      width = adr.WIDE_PRACTICE_REACHES * adr.one_kick_reach(
-          adr.REACH_REFERENCE_DISTANCE)
+      width = (min(self._wide_practice_width,
+                   adr.PARAMETERS[adr.PARAMETER_INDEX['ball_lateral']].maximum)
+               if self._wide_practice_width > 0 else
+               adr.WIDE_PRACTICE_REACHES * adr.one_kick_reach(
+                   adr.REACH_REFERENCE_DISTANCE))
       self._adr_values['ball_lateral'] = float(
           self._episode_rng.uniform(-width, width))
       self._wide_practice = True
@@ -730,6 +918,9 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._engine = self._bot_engine() if self._bot_episode else self._env
     config = self._engine.unwrapped._config
     config[adr.VALUES] = self._adr_values
+    if self._pitch_scale is not None:
+      self._pitch = pitch.scales(self._read_pitch_scale())
+      config[pitch.PITCH_SCALE] = self._pitch
     if self._bot_episode:
       config[adr.BOT_DIFFICULTY] = float(self._bot_difficulty.value)
     self._episode_defence = (
@@ -737,13 +928,39 @@ class FootballPufferEnv(pufferlib.PufferEnv):
         self._pool_defence(self._adr_values[adr.OPPONENT])
         if probe and self._probe_pool else
         self._probe_defence if probe else self._frozen_defence)
+    self._episode_attack = None
+    if (not probe and not self._match and self._episode_defence is None and
+        not self._bot_episode and self._probe_pool and
+        self._fsp_defence_fraction > 0 and
+        int(self._adr_opponents.value) >= self._fsp_defence_min_snapshots and
+        self._episode_rng.random() < self._fsp_defence_fraction):
+      count = int(self._adr_opponents.value)
+      if self._fsp_defence_recency == 1.0:
+        snap_index = int(self._episode_rng.integers(0, count))
+      else:
+        snap_index = min(count - 1, int(
+            self._episode_rng.random() ** (1.0 / self._fsp_defence_recency) * count))
+      self._episode_attack = self._pool_defence(snap_index)
     if self._episode_defence is not None:
       self._episode_defence.start_episode()
+      self._defence_side = self._side_actions(self._episode_defence.layout)
+      self._defence_side.reset()
+    if self._episode_attack is not None:
+      self._episode_attack.start_episode()
+      self._attack_side = self._side_actions(self._episode_attack.layout)
+      self._attack_side.reset()
     observations = self._from_engine(self._engine.reset())
     self._sticky.fill(0)
     scene = adr.read_scene(config)
     self._attacking_left = scene.attacking_left
     self._episode_loose_ball = scene.loose_ball
+    self._race = scene.race
+    # keeper_waits: in a race for a loose ball the defending keeper stands
+    # idle, its row hidden, until an outfield player first has the ball.
+    self._keeper_row = None
+    self._keeper_waited = 0
+    if self._keeper_waits and scene.loose_ball and not self._bot_episode:
+      self._keeper_row = self._defending_keeper_row()
     self._set_active_players()
     # A scene with held players (ADR held_share) presses their directions on
     # the first step.  Every row is hidden for that step, so the trainer
@@ -764,6 +981,9 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     if self._touch_scale is not None:
       self._reset_touches()
       self._read_touches()
+    self._outcome.start(self._outcome_view(observations),
+                        self._attacking_left, scene.loose_ball,
+                        bool(config.ScenarioConfig().offsides))
     return observations
 
   def _reset_touches(self):
@@ -774,6 +994,11 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._dead_steps = 0
     self._touches = 0
     self._dead_touches = 0
+
+  def _read_pitch_scale(self):
+    """The pitch scale asked for now: the option itself, or its `.value`
+    when it is shared memory."""
+    return getattr(self._pitch_scale, 'value', self._pitch_scale)
 
   def _read_touches(self):
     """The rows that just gained the ball for their team (none or one), as
@@ -794,9 +1019,10 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     """This step's touch pay for all 22 rows: the current scale to any
     visible row that just gained the ball and has not been paid this
     episode, or (dead_ball_touches) gained a dead ball and has payments
-    left."""
+    left; with touch_attack_only, attacking rows only."""
     rewards = np.zeros(self.num_agents, dtype=np.float32)
     scale = float(self._touch_scale.value)
+    attack = self._attacking_rows()
     # Whether the ball was dead before this step's gain.
     dead = self._dead_steps >= DEAD_BALL_STEPS
     gained = self._read_touches()
@@ -806,6 +1032,9 @@ class FootballPufferEnv(pufferlib.PufferEnv):
           *np.asarray(view['ball_direction'])[:2])) < DEAD_BALL_SPEED)
       self._dead_steps = self._dead_steps + 1 if still else 0
     for row in gained:
+      attacking = attack.start <= row < attack.stop
+      if self._touch_attack_only and not attacking:
+        continue
       if not active_mask[row] or scale <= 0:
         continue
       if not self._touch_paid[row]:
@@ -817,6 +1046,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
         continue
       self._touches += 1
       rewards[row] = scale
+      self._attack_paid |= attacking
     return rewards
 
   def _fetch_offsets(self):
@@ -877,24 +1107,95 @@ class FootballPufferEnv(pufferlib.PufferEnv):
           os.path.join(self._opponent_dir, opponent_file(index)))
     return self._pool_defences[index]
 
+  def _outcome_view(self, observations):
+    """The left team's raw view of the latest frame (absolute
+    coordinates) for the episode outcome, or in a simple115 match its
+    stand-in built from `observations` (episode_outcome.frame_view)."""
+    if self._observation == 'entities':
+      return self._raw_views[0]
+    return episode_outcome.frame_view(np.asarray(
+        observations, dtype=np.float32).reshape(self.num_agents, -1)[0, -115:])
+
+  def _side_actions(self, layout):
+    """The kick_hold.SideActions that plays a defence of `layout` in this
+    match (holding default kicks kick_hold_steps like the learner's and
+    power kicks at full power), built once per layout; refuses a layout
+    this match's engine cannot play."""
+    if layout not in self._side_actions_by_layout:
+      self._side_actions_by_layout[layout] = kick_hold.SideActions(
+          layout, 11, self._kick_hold.steps, self._directions)
+    return self._side_actions_by_layout[layout]
+
   def _defending_rows(self):
     return slice(11, 22) if self._attacking_left else slice(0, 11)
+
+  def _attacking_rows(self):
+    return slice(0, 11) if self._attacking_left else slice(11, 22)
+
 
   def _set_active_players(self):
     self._active_mask.fill(True)
     if self._episode_defence is not None or self._bot_episode:
       # The defence is acted by this worker or the bot, never the caller.
       self._active_mask[self._defending_rows()] = False
+    if self._episode_attack is not None:
+      # FSP defence episode: the attack is acted by a historical pool
+      # snapshot, so only the defending rows are trained.
+      self._active_mask[self._attacking_rows()] = False
+    if self._keeper_row is not None:
+      # A waiting keeper is scripted: hidden like any scripted row.
+      self._active_mask[self._keeper_row] = False
+
+  def _defending_keeper_row(self):
+    """The defending row that controls its team's keeper (each team's own
+    views list its players as left_team), or None."""
+    defending = self._defending_rows()
+    for row in range(defending.start, defending.stop):
+      view = self._raw_views[row]
+      player = int(view['active'])
+      if player >= 0 and int(view['left_team_roles'][player]) == 0:
+        return row
+    return None
+
+  @staticmethod
+  def _outfield_touched(view):
+    """Whether an outfield player of either side has the ball in `view`
+    (the left team's raw view)."""
+    team = int(view['ball_owned_team'])
+    if team < 0:
+      return False
+    roles = view['left_team_roles' if team == 0 else 'right_team_roles']
+    return int(roles[int(view['ball_owned_player'])]) != 0
 
   def _adr_info(self):
     """Episode-end ADR fields: whether it was a probe, which setting and
-    edge it tested (-1 if none) and every setting it was played with."""
+    edge it tested (-1 if none) and that edge's generation when it was
+    sampled (-1 if none or not shared), every setting it was played with
+    and its race for the ball as requested and as built (adr.RACE:
+    race_feasible, race_<attacker|defender>_distance and
+    race_requested_<attacker|defender>, race_keeper_distance and
+    race_fetch_capped, whether the keeper shortened fetch_distance:
+    adr.KEEPER_MARGIN)."""
     index, edge = self._adr_probe if self._adr_probe else (-1, -1)
     info = {'adr_probe': float(self._adr_probe is not None),
             'adr_parameter': float(index), 'adr_edge': float(edge),
+            'adr_generation': float(self._adr_generation),
             'wide_practice': float(self._wide_practice)}
     for name, value in self._adr_values.items():
       info['adr_' + name] = float(value)
+    if ((self._probe_newest or self._probe_oldest) and self._adr_probe and
+        self._probe_pool):
+      # The pool snapshot that defended this probe (the newest saved).
+      info['probe_opponent'] = float(self._adr_values[adr.OPPONENT])
+    if self._race:
+      info['race_feasible'] = float(self._race['feasible'])
+      for name in ('attacker', 'defender'):
+        info['race_{}_distance'.format(name)] = float(self._race[name])
+        info['race_requested_' + name] = float(
+            self._race['requested_' + name])
+      info['race_keeper_distance'] = float(self._race['keeper'])
+      info['race_fetch_capped'] = float(
+          self._race.get('fetch_capped', False))
     return info
 
   def _from_engine(self, observations):
@@ -924,8 +1225,9 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     in entity mode the rows come from the raw views kept by _from_engine.
     """
     if self._observation == 'entities':
-      entity_observation.build(self._raw_views, self._sticky,
-                               out=self.observations)
+      entity_observation.build(
+          self._raw_views, self._sticky, out=self.observations,
+          pitch_scale=None if self._pitch_scale is None else self._pitch)
     else:
       observations = np.asarray(observations, dtype=np.float32)
       if observations.shape != self.observations.shape:
@@ -942,6 +1244,13 @@ class FootballPufferEnv(pufferlib.PufferEnv):
           self.observations[defending],
           np.asarray(observations, dtype=np.float32).reshape(
               self.num_agents, -1)[defending])
+    if self._episode_attack is not None:
+      # Historical pool attack reads its rows before they are hidden below.
+      attacking = self._attacking_rows()
+      self._attack_actions = self._episode_attack.act(
+          self.observations[attacking],
+          np.asarray(observations, dtype=np.float32).reshape(
+              self.num_agents, -1)[attacking])
     self.observations[~self._active_mask] = 0
 
   def reset(self, seed=None):
@@ -990,25 +1299,63 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     np.copyto(episode_active_mask, self._active_mask)
     np.copyto(self._step_actions, np.asarray(actions).reshape(self.num_agents),
               casting='unsafe')
-    actions = self._step_actions
+    # Each row's direction to press first (a factored action's; idle
+    # otherwise) and the flat action sent after it.
+    directions, actions = self._layout.split(self._step_actions)
     actions[~episode_active_mask] = 0
-    self._kick_hold.apply(actions, controlled=episode_active_mask)
-    if self._episode_defence is not None:
-      actions[self._defending_rows()] = self._defence_actions
-      kick_hold.to_base(actions, self._directions)
+    directions[~episode_active_mask] = 0
+    # A held kick keeps the held direction too.
+    held = self._kick_hold.apply(actions, controlled=episode_active_mask)
+    directions[held] = 0
     warmup = self._warmup_actions is not None
+    if self._episode_defence is not None:
+      # Read with the defence's own layout and kick holds (it may have been
+      # trained with other directions or power kicks than this match); on
+      # an opening step its rows holding a scripted direction start none.
+      defending = self._defending_rows()
+      controlled = (self._warmup_actions[defending] == 0 if warmup
+                    else None)
+      if self._keeper_row is not None:
+        # A waiting keeper starts no kick hold either.
+        controlled = (np.ones(11, dtype=bool) if controlled is None
+                      else controlled.copy())
+        controlled[self._keeper_row - defending.start] = False
+      directions[defending], actions[defending] = self._defence_side(
+          self._defence_actions, controlled=controlled)
+    if self._episode_attack is not None:
+      attacking = self._attacking_rows()
+      controlled = (self._warmup_actions[attacking] == 0 if warmup
+                    else None)
+      directions[attacking], actions[attacking] = self._attack_side(
+          self._attack_actions, controlled=controlled)
     if warmup:
       pressed = self._warmup_actions > 0
       actions[pressed] = self._warmup_actions[pressed]
+      directions[pressed] = 0
       self._warmup_actions = None
+    if self._keeper_row is not None:
+      # The defending keeper waits: no button, no direction.
+      actions[self._keeper_row] = 0
+      directions[self._keeper_row] = 0
+      self._keeper_waited += 1
     if self._observation == 'entities':
+      entity_observation.press_buttons(self._sticky, directions)
       entity_observation.press_buttons(self._sticky, actions)
+    if directions.any():
+      press_engine_directions(
+          self._engine, directions[:11] if self._bot_episode else directions)
     if self._fetch_reward:
-      self._record_fetch_behaviour(actions)
+      self._record_fetch_behaviour(np.where(directions > 0, directions, actions))
     # The bot engine takes the left team's 11 actions only.
     observations, _, done, info = self._engine.step(
         actions[:11] if self._bot_episode else actions)
     observations = self._from_engine(observations)
+    if (self._keeper_row is not None and
+        self._outfield_touched(self._raw_views[0])):
+      # An outfield player has the ball: the keeper plays from the next
+      # step (and its row is visible from this observation).
+      self._keeper_row = None
+      self._set_active_players()
     rewards = centralized_score_rewards(
         info['score_reward'], episode_active_mask, out=self._step_rewards)
     for team, team_slice in enumerate((slice(0, 11), slice(11, 22))):
@@ -1092,8 +1439,23 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       if not done:
         self._attack_potential = current_attack
         self._defence_potential = current_defence
+    self._attack_paid = False
     if self._touch_scale is not None:
       rewards = rewards + self._touch_rewards(episode_active_mask)
+    self._outcome.step(self._outcome_view(observations),
+                       paid=self._attack_paid)
+    self._penalty_reward = 0.0
+    if done and self._penalty_value and not self._match:
+      # A penalty awarded to the attack ends the episode before it is
+      # taken: worth penalty_value of a goal, zero-sum like the score.
+      attack_reward = info['score_reward'] * (
+          1.0 if self._attacking_left else -1.0)
+      if self._outcome.ending(self._outcome_view(observations),
+                              attack_reward) == 'penalty_attack':
+        self._penalty_reward = self._penalty_value
+        rewards = rewards + centralized_score_rewards(
+            self._penalty_value * (1.0 if self._attacking_left else -1.0),
+            episode_active_mask)
     self.rewards[:] = rewards
     self.terminals.fill(done)
     self.truncations.fill(False)
@@ -1133,6 +1495,13 @@ class FootballPufferEnv(pufferlib.PufferEnv):
                 fouled == attacking and
                 int(np.argmax(frame[108:115])) == PENALTY_MODE),
         })
+      if not self._match:
+        # First owner, loose-ball recoveries and how the episode ended (a
+        # scene's: a match is kept out of the outcome/ shares like the
+        # scenes' other averages).
+        infos[0].update(self._outcome.finish(
+            self._outcome_view(observations),
+            info['score_reward'] * (1.0 if self._attacking_left else -1.0)))
       if self._match:
         # A match is not a scene: 'success' (an attack's goal) would mix
         # wins into the scenes' goal rate, so it reports its own keys.
@@ -1159,6 +1528,18 @@ class FootballPufferEnv(pufferlib.PufferEnv):
         infos[0]['touches'] = float(self._touches)
         if self._dead_ball_touches:
           infos[0]['dead_ball_touches'] = float(self._dead_touches)
+      if self._penalty_value:
+        # The penalty value paid to the attack's rows (the defence's lost
+        # it); success stays a goal scored.
+        infos[0]['penalty_value_reward'] = float(self._penalty_reward)
+      if self._fsp_defence_fraction > 0:
+        infos[0]['fsp_defence'] = float(self._episode_attack is not None)
+      if self._pitch_scale is not None:
+        infos[0]['pitch_length_scale'] = float(self._pitch[0])
+        infos[0]['pitch_width_scale'] = float(self._pitch[1])
+      if self._keeper_waits:
+        # Steps the defending keeper was held idle this episode.
+        infos[0]['keeper_waited_steps'] = float(self._keeper_waited)
       if self._fetch_reward:
         infos[0].update({
             'success': float(touched),

@@ -26,15 +26,16 @@ void GoalieDefaultStrategy::RequestInput(ElizaController *controller,
                                          const MentalImage *mentalImage,
                                          Vector3 &direction, float &velocity) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   // base position
-  float lineDistance = 10.0f; // default distance keeper stays in front of goal line
+  float lineDistance = pitch.X(10.0f); // default distance keeper stays in front of goal line
   Vector3 ballPos = mentalImage->GetBallPrediction(600 + static_cast<Player*>(controller->GetPlayer())->GetTimeNeededToGetToBall_ms() * 0.2f).Get2D();
   Vector3 targetPos = Vector3(
-      (pitchHalfW - lineDistance) * controller->GetTeam()->GetDynamicSide(), 0,
+      (pitch.halfW - lineDistance) * controller->GetTeam()->GetDynamicSide(), 0,
       0);
   Vector3 goalPos =
-      Vector3(pitchHalfW * controller->GetTeam()->GetDynamicSide(), 0, 0);
+      Vector3(pitch.halfW * controller->GetTeam()->GetDynamicSide(), 0, 0);
 
   float maxVelocity = sprintVelocity;
 
@@ -54,11 +55,11 @@ void GoalieDefaultStrategy::RequestInput(ElizaController *controller,
       // first, make line from ballPos to one post, then one to the other post, then calculate the line in between.
       // this line is the line we want our goalie to be on: it splits the goal in to equal halves (in the 'ball view projection', that is)
       Vector3 toPost1 =
-          Vector3(pitchHalfW * controller->GetTeam()->GetDynamicSide(), 3.7f,
+          Vector3(pitch.halfW * controller->GetTeam()->GetDynamicSide(), 3.7f,
                   0) -
           ballPos;
       Vector3 toPost2 =
-          Vector3(pitchHalfW * controller->GetTeam()->GetDynamicSide(), -3.7f,
+          Vector3(pitch.halfW * controller->GetTeam()->GetDynamicSide(), -3.7f,
                   0) -
           ballPos;
       radian angle = toPost2.GetAngle2D(toPost1);
@@ -72,12 +73,12 @@ void GoalieDefaultStrategy::RequestInput(ElizaController *controller,
       // this line is now arbitrary length - make it so long that v2 is on the backline
       // (or rather, near the backline - keeping ON the backline is dangerous; some anims may only touch the ball when it's already behind the line, which is pretty useless :p)
       Line backLine;
-      backLine.SetVertex(0, Vector3((pitchHalfW - 0.7f) *
+      backLine.SetVertex(0, Vector3((pitch.halfW - 0.7f) *
                                         controller->GetTeam()->GetDynamicSide(),
-                                    -pitchHalfH, 0));
-      backLine.SetVertex(1, Vector3((pitchHalfW - 0.7f) *
+                                    -pitch.halfH, 0));
+      backLine.SetVertex(1, Vector3((pitch.halfW - 0.7f) *
                                         controller->GetTeam()->GetDynamicSide(),
-                                    pitchHalfH, 0));
+                                    pitch.halfH, 0));
       Vector3 intersect = ballToGoal.GetIntersectionPoint(backLine).Get2D();
       intersect.coords[1] = clamp(intersect.coords[1], -3.7f, 3.7f);
       ballToGoal.SetVertex(1, intersect);
@@ -106,7 +107,7 @@ void GoalieDefaultStrategy::RequestInput(ElizaController *controller,
         // first, calculate how close the opponent on the ball is to the goal/shooting treshold
         float shootThreshold = 20.0f; // average/base value; this distance is dynamic
         float oppToGoalDistance = (goalPos - oppPos).GetLength();
-        float oppToThresholdDistance = clamp(oppToGoalDistance - shootThreshold * NormalizedClamp(oppToGoalDistance, 0.0f, shootThreshold * 2.0f), 0.0f, pitchHalfW); // variable threshold distance
+        float oppToThresholdDistance = clamp(oppToGoalDistance - shootThreshold * NormalizedClamp(oppToGoalDistance, 0.0f, shootThreshold * 2.0f), 0.0f, pitch.halfW); // variable threshold distance
         Vector3 shootingPoint = oppPos + (goalPos - oppPos).GetNormalized(0) * oppToThresholdDistance;
         //SetGreenDebugPilon(shootingPoint);
 
@@ -135,7 +136,7 @@ void GoalieDefaultStrategy::RequestInput(ElizaController *controller,
             // first, calculate how close the opponent helper is to the goal/shooting treshold
             float helperShootThreshold = 24.0f; // average/base value; this distance is dynamic
             float oppHelperToGoalDistance = (goalPos - oppHelperPosition).GetLength();
-            float oppHelperToThresholdDistance = clamp(oppHelperToGoalDistance - helperShootThreshold * NormalizedClamp(oppHelperToGoalDistance, 0.0f, helperShootThreshold * 2.0f), 0.0f, pitchHalfW); // variable threshold distance
+            float oppHelperToThresholdDistance = clamp(oppHelperToGoalDistance - helperShootThreshold * NormalizedClamp(oppHelperToGoalDistance, 0.0f, helperShootThreshold * 2.0f), 0.0f, pitch.halfW); // variable threshold distance
             Vector3 helperShootingPoint = oppHelperPosition + (goalPos - oppHelperPosition).GetNormalized(0) * oppHelperToThresholdDistance;
             //SetYellowDebugPilon(helperShootingPoint);
 
@@ -163,7 +164,7 @@ void GoalieDefaultStrategy::RequestInput(ElizaController *controller,
       if (applyRushOut) awayFromGoalBias = 1.0f;
 
       float distance = std::max(ballToGoal.GetLength() - 0.5f, 0.0f); // keep distance from target, we don't want to overshoot
-      awayFromGoalOffset_m = clamp(distance * awayFromGoalBias, awayFromGoalOffset_m, pitchHalfW); // when ball is farther away, goalie stays farther away from goal (to make runs when necessary)
+      awayFromGoalOffset_m = clamp(distance * awayFromGoalBias, awayFromGoalOffset_m, pitch.halfW); // when ball is farther away, goalie stays farther away from goal (to make runs when necessary)
 
       // offset from goal line
       targetPos = ballToGoal.GetVertex(1) + (ballToGoal.GetVertex(0) - ballToGoal.GetVertex(1)).GetNormalized(0) * awayFromGoalOffset_m;
@@ -185,7 +186,7 @@ void GoalieDefaultStrategy::RequestInput(ElizaController *controller,
       if ((targetPos - goalPos).GetLength() < (controller->GetPlayer()->GetPosition() - goalPos).GetLength() &&
           distanceToBallToGoalLine < 1.0f && u > 0.0f) maxVelocity = walkVelocity;
 
-      targetPos.coords[0] = clamp(targetPos.coords[0], -pitchHalfW + 0.2f, pitchHalfW - 0.2f); // not very useful to stand behind backline
+      targetPos.coords[0] = clamp(targetPos.coords[0], -pitch.halfW + 0.2f, pitch.halfW - 0.2f); // not very useful to stand behind backline
 
     } else {
       // intercept ball
@@ -195,7 +196,7 @@ void GoalieDefaultStrategy::RequestInput(ElizaController *controller,
       ballToGoal.SetVertex(0, mentalImage->GetBallPrediction(10).Get2D());
       float minGoalLineDist = 0.4f;
       Vector3 ballOverGoalLinePos =
-          Vector3(pitchHalfW * controller->GetTeam()->GetDynamicSide(),
+          Vector3(pitch.halfW * controller->GetTeam()->GetDynamicSide(),
                   ballBoundForGoal_ycoord, 0);
       ballOverGoalLinePos += (ballToGoal.GetVertex(0) - ballOverGoalLinePos).GetNormalized(0) * minGoalLineDist;
       ballToGoal.SetVertex(1, ballOverGoalLinePos);
@@ -224,7 +225,7 @@ void GoalieDefaultStrategy::RequestInput(ElizaController *controller,
       } else {
         targetPos = ballToGoal.GetVertex(0) + (ballToGoal.GetVertex(1) - ballToGoal.GetVertex(0)) * u;
         targetPos.coords[2] = 0.0;
-        targetPos.coords[0] = clamp(targetPos.coords[0], -pitchHalfW + 0.2f, pitchHalfW - 0.2f); // not very useful to stand behind line
+        targetPos.coords[0] = clamp(targetPos.coords[0], -pitch.halfW + 0.2f, pitch.halfW - 0.2f); // not very useful to stand behind line
       }
     }
   }
@@ -237,6 +238,7 @@ void GoalieDefaultStrategy::RequestInput(ElizaController *controller,
 void GoalieDefaultStrategy::CalculateIfBallIsBoundForGoal(
     ElizaController *controller, const MentalImage *mentalImage) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   ballBoundForGoal = false;
   bool intersect = false;
@@ -245,7 +247,7 @@ void GoalieDefaultStrategy::CalculateIfBallIsBoundForGoal(
   int side = controller->GetTeam()->GetDynamicSide();
 
   float panic = 1.02f + (1.0f - (controller->GetPlayer()->GetStat(mental_defensivepositioning) * 0.6f + controller->GetPlayer()->GetStat(mental_vision) * 0.4f)) * 0.5f;
-  if (mentalImage->GetBallPrediction(4000).coords[0] * side > pitchHalfW &&
+  if (mentalImage->GetBallPrediction(4000).coords[0] * side > pitch.halfW &&
       (controller->GetPlayer()->GetPosition() -
        mentalImage->GetBallPrediction(250))
               .GetLength() < 32.0f) {
@@ -257,13 +259,13 @@ void GoalieDefaultStrategy::CalculateIfBallIsBoundForGoal(
         line.SetVertex(1, mentalImage->GetBallPrediction(4000));
         //line.SetVertex(1, mentalImage->GetBallPrediction(0) +
        match->GetBall()->GetMovement() * 800); Triangle goal1;
-        goal1.SetVertex(0, Vector3((pitchHalfW - 0.0) * side,  3.7 * panic, 0));
-        goal1.SetVertex(1, Vector3((pitchHalfW - 0.0) * side, -3.7 * panic, 0));
-        goal1.SetVertex(2, Vector3((pitchHalfW - 0.0) * side,  3.7 * panic, 2.5
+        goal1.SetVertex(0, Vector3((pitch.halfW - 0.0) * side,  3.7 * panic, 0));
+        goal1.SetVertex(1, Vector3((pitch.halfW - 0.0) * side, -3.7 * panic, 0));
+        goal1.SetVertex(2, Vector3((pitch.halfW - 0.0) * side,  3.7 * panic, 2.5
        * panic)); goal1.SetNormals(Vector3(-side, 0, 0)); Triangle goal2;
-        goal2.SetVertex(0, Vector3((pitchHalfW - 0.0) * side, -3.7 * panic, 0));
-        goal2.SetVertex(1, Vector3((pitchHalfW - 0.0) * side, -3.7 * panic, 2.5
-       * panic)); goal2.SetVertex(2, Vector3((pitchHalfW - 0.0) * side,  3.7 *
+        goal2.SetVertex(0, Vector3((pitch.halfW - 0.0) * side, -3.7 * panic, 0));
+        goal2.SetVertex(1, Vector3((pitch.halfW - 0.0) * side, -3.7 * panic, 2.5
+       * panic)); goal2.SetVertex(2, Vector3((pitch.halfW - 0.0) * side,  3.7 *
        panic, 2.5 * panic)); goal2.SetNormals(Vector3(-side, 0, 0));
 
         //match->SetDebugPilon(Vector3(55 * side, 3.66, 2.44));
@@ -282,8 +284,8 @@ void GoalieDefaultStrategy::CalculateIfBallIsBoundForGoal(
     ballToGoal.SetVertex(0, mentalImage->GetBallPrediction(0).Get2D());
     ballToGoal.SetVertex(1, mentalImage->GetBallPrediction(800).Get2D());
     Line goalLine;
-    goalLine.SetVertex(0, Vector3(pitchHalfW * side, -pitchHalfH, 0));
-    goalLine.SetVertex(1, Vector3(pitchHalfW * side,  pitchHalfH, 0));
+    goalLine.SetVertex(0, Vector3(pitch.halfW * side, -pitch.halfH, 0));
+    goalLine.SetVertex(1, Vector3(pitch.halfW * side,  pitch.halfH, 0));
 
     Vector3 intersectPoint = ballToGoal.GetIntersectionPoint(goalLine).Get2D();
     if (fabs(intersectPoint.coords[1]) > 3.7 * panic) intersect = false; else intersect = true;

@@ -349,7 +349,7 @@ def test_evaluation_scores_on_fixed_adr_difficulty_scenes():
   seen = []
 
   def fake_evaluate(policy, pool, episodes, seed, device, recurrent_horizon,
-                    directions=8):
+                    directions=8, factored_actions=False, power_kicks=False):
     ranges = adr.AutomaticDomainRandomization(
         shared=pool.kwargs['adr_shared']).ranges()
     seen.append((pool.kwargs, seed, episodes))
@@ -540,6 +540,88 @@ def test_touch_reward_anneals_linearly_to_zero():
   assert schedule(0, 1000, 0.0, 0.8) == 0.0
 
 
+def test_touch_reward_floor_and_team():
+  """--touch-reward-floor is where the anneal settles instead of 0, and
+  --touch-reward-team attack pays the attacking team only; by default the
+  floor is 0 and both teams are paid."""
+  from gfootball.examples import train_puffer
+  defaults = build_parser().parse_args([])
+  assert defaults.touch_reward_floor == 0.0
+  assert defaults.touch_reward_team == 'both'
+  schedule = train_puffer.touch_reward_scale
+  assert schedule(0, 1000, 1.0, 0.8, 0.2) == 1.0
+  assert math.isclose(schedule(400, 1000, 1.0, 0.8, 0.2), 0.6)
+  assert math.isclose(schedule(800, 1000, 1.0, 0.8, 0.2), 0.2)
+  assert math.isclose(schedule(1000, 1000, 1.0, 0.8, 0.2), 0.2)
+  args = build_parser().parse_args(['--touch-reward-team', 'attack'])
+  assert args.touch_reward_team == 'attack'
+
+
+def test_resume_state_restores_counts_ranges_and_the_pool():
+  """A --resume-state file names a checkpoint, its epoch and agent steps,
+  the earlier pool and an ADR log line.  The pool takes the snapshots saved
+  before that epoch (the one at it is saved again on the first due epoch),
+  the ADR line restores every range, and the trainer carries on from the
+  epoch, step and update counts."""
+  import json
+  import os
+  import tempfile
+  from gfootball import adr
+  from gfootball.env import puffer_env
+  from gfootball.examples import train_puffer
+  with tempfile.TemporaryDirectory() as earlier, \
+      tempfile.TemporaryDirectory() as directory:
+    for index in range(5):
+      with open(os.path.join(earlier, puffer_env.opponent_file(index)),
+                'w') as f:
+        f.write(str(index))
+    path = os.path.join(directory, 'resume.json')
+    with open(path, 'w') as f:
+      json.dump({'checkpoint': 'model_000030.pt', 'epoch': 30,
+                 'global_step': 123456, 'optimizer_steps': 60,
+                 'opponents': earlier,
+                 'adr': {'adr/ball_lateral/low': -0.2,
+                         'adr/ball_lateral/high': 0.24,
+                         'adr/opponent/low': 0.0,
+                         'adr/opponent/high': 2.0}}, f)
+    state = train_puffer.load_resume_state(path)
+
+    args = build_parser().parse_args([
+        '--adr-probe-defence', 'pool', '--data-dir', directory,
+        '--opponent-snapshot-interval', '10'])
+    pool = train_puffer.OpponentPool(args)
+    pool.copy_from(state['opponents'], state['epoch'])
+    assert sorted(os.listdir(pool.directory)) == [
+        puffer_env.opponent_file(i) for i in range(3)]
+    pool.start(FootballPolicy(_env(), hidden_size=16))
+    assert pool.count.value == 3
+    # A requeued resume keeps the snapshots it has, its own included.
+    with open(os.path.join(pool.directory, puffer_env.opponent_file(3)),
+              'w') as f:
+      f.write('saved by the resumed run')
+    assert pool.copy_from(state['opponents'], state['epoch']) == 0
+    assert len(os.listdir(pool.directory)) == 4
+    with open(os.path.join(pool.directory, puffer_env.opponent_file(3))) as f:
+      assert f.read() == 'saved by the resumed run'
+
+    randomizer = adr.AutomaticDomainRandomization(opponents=pool.count)
+    randomizer.load_metrics(state['adr'])
+    ranges = randomizer.ranges()
+    lateral = ranges[adr.PARAMETER_INDEX['ball_lateral']]
+    assert tuple(lateral) == (-0.2, 0.24)
+    assert tuple(ranges[adr.PARAMETER_INDEX['opponent']]) == (0.0, 2.0)
+    assert tuple(ranges[adr.PARAMETER_INDEX['blockers']]) == (
+        adr.PARAMETERS[adr.PARAMETER_INDEX['blockers']].start_range)
+
+    trainer = SimpleNamespace(epoch=0, global_step=0, last_log_step=0,
+                              ppo=SimpleNamespace(updates=0,
+                                                  optimizer_steps=0))
+    train_puffer.resume_trainer(trainer, state)
+    assert (trainer.epoch, trainer.global_step, trainer.last_log_step) == (
+        30, 123456, 123456)
+    assert (trainer.ppo.updates, trainer.ppo.optimizer_steps) == (30, 60)
+
+
 def test_bot_probes_and_the_bot_check_are_the_default():
   """The built-in bot defends the ADR probes by default; the bot check runs
   every 1000 epochs on 128 episodes, raising the bot after two checks in a
@@ -647,7 +729,7 @@ def test_evaluation_pools_attack_from_the_left_and_read_the_bot_difficulty():
   seen = []
 
   def fake_evaluate(policy, pool, episodes, seed, device, recurrent_horizon,
-                    directions=8):
+                    directions=8, factored_actions=False, power_kicks=False):
     played = adr.AutomaticDomainRandomization(
         shared=pool.kwargs['adr_shared']).ranges()
     seen.append((pool.kwargs['frozen_defence_path'], played, seed, episodes))
@@ -1565,6 +1647,699 @@ def test_evaluation_can_carry_memory_through_whole_episodes():
     if name != 'recurrent_horizon':
       assert math.isclose(carried[name], value, rel_tol=1e-6), name
 
+
+def _factored_env(directions=16, power_kicks=False):
+  from gfootball.env import kick_hold
+  layout = kick_hold.ActionLayout(directions, power_kicks, factored=True)
+  env = _env()
+  env.single_action_space = gymnasium.spaces.Discrete(layout.size)
+  return env, layout
+
+
+def test_factored_policy_scores_direction_and_button_separately():
+  """A factored head's joint logits are a direction score plus a button
+  score, so the joint softmax is the product of two independent choices;
+  with direction harmonics the angle scores are a low-order Fourier series
+  over the direction angles (keep and release scored on their own)."""
+  from gfootball.env import kick_hold
+  env, layout = _factored_env()
+  directions = len(kick_hold.direction_choice_names(16))
+  buttons = len(kick_hold.button_choice_names(False))
+  torch.manual_seed(0)
+  observations = torch.randn(5, 115)
+  for harmonics in (0, 1, 3):
+    policy = FootballPolicy(env, hidden_size=16, direction_harmonics=harmonics)
+    with torch.no_grad():
+      for parameter in policy.parameters():
+        parameter.normal_()
+      logits, _ = policy.forward_eval(observations, {})
+    assert policy.action_count == layout.size
+    assert logits.shape == (5, layout.size)
+    joint = logits.view(5, directions, buttons)
+    # Button differences do not depend on the direction, and vice versa.
+    by_button = joint - joint[:, :, :1]
+    by_direction = joint - joint[:, :1]
+    torch.testing.assert_close(by_button, by_button[:, :1].expand_as(joint),
+                               rtol=0, atol=1e-4)
+    torch.testing.assert_close(
+        by_direction, by_direction[:, :, :1].expand_as(joint),
+        rtol=0, atol=1e-4)
+    angle_scores = joint[:, 2:, 0].double()
+    if harmonics:
+      angles = torch.as_tensor(kick_hold.direction_angles(16))
+      basis = [torch.ones_like(angles)] + [
+          f(m * angles) for m in range(1, harmonics + 1)
+          for f in (torch.cos, torch.sin)]
+      basis = torch.stack(basis, -1)
+      fit = torch.linalg.lstsq(basis, angle_scores.T).solution
+      residual = (basis @ fit - angle_scores.T).abs().max()
+      assert residual < 1e-4, (harmonics, residual)
+  for bad in (lambda: FootballPolicy(_env(), hidden_size=16,
+                                     direction_harmonics=1),
+              lambda: FootballPolicy(env, hidden_size=16,
+                                     direction_harmonics=8)):
+    try:
+      bad()
+    except ValueError:
+      continue
+    raise AssertionError('must be refused')
+
+
+def test_more_than_sixteen_directions_add_the_sector_order():
+  """Above 16 directions the harmonic angle scores also carry the order-16
+  term, so the policy can pick one direction between two of the 16 (each
+  sector alike) while the low orders stay smooth; free scores (harmonics
+  0) and 16 directions are unchanged, and the snapshot loads as itself."""
+  import tempfile
+  from gfootball.env import kick_hold
+  from gfootball.env.puffer_policy import SECTOR_ORDER, load_frozen_policy
+  env, layout = _factored_env(directions=48)
+  directions = len(kick_hold.direction_choice_names(48))
+  buttons = len(kick_hold.button_choice_names(False))
+  angles = torch.as_tensor(kick_hold.direction_angles(48))
+  torch.manual_seed(0)
+  observations = torch.randn(4, 115)
+  for harmonics, orders in ((0, None), (2, (1, 2, SECTOR_ORDER))):
+    policy = FootballPolicy(env, hidden_size=16, direction_harmonics=harmonics)
+    assert policy.actor_direction.out_features == 2 + (
+        48 if orders is None else 1 + 2 * len(orders))
+    with torch.no_grad():
+      for parameter in policy.parameters():
+        parameter.normal_()
+      logits, _ = policy.forward_eval(observations, {})
+    assert logits.shape == (4, layout.size)
+    if orders is None:
+      continue
+    angle_scores = logits.view(4, directions, buttons)[:, 2:, 0].double()
+    basis = torch.stack([torch.ones_like(angles)] + [
+        f(m * angles) for m in orders for f in (torch.cos, torch.sin)], -1)
+    fit = torch.linalg.lstsq(basis, angle_scores.T).solution
+    assert (basis @ fit - angle_scores.T).abs().max() < 1e-4
+    # Without the order-16 term the scores would not fit.
+    low = basis[:, :5]
+    low_fit = torch.linalg.lstsq(low, angle_scores.T).solution
+    assert (low @ low_fit - angle_scores.T).abs().max() > 1e-2
+    with tempfile.TemporaryDirectory() as directory:
+      path = directory + '/fine.pt'
+      save_policy_snapshot(policy, path)
+      loaded = load_frozen_policy(path, _env())
+      with torch.no_grad():
+        expected, _ = policy.eval().forward_eval(observations, {})
+        actual, _ = loaded.forward_eval(observations, {})
+      torch.testing.assert_close(actual, expected)
+  sixteen, _ = _factored_env(directions=16)
+  assert FootballPolicy(sixteen, hidden_size=16, direction_harmonics=2
+                        ).actor_direction.out_features == 2 + 5
+
+
+def test_factored_snapshots_load_with_their_head():
+  """A factored snapshot (harmonics included) loads as itself whatever the
+  match it is loaded for, and reports its layout."""
+  import tempfile
+  from gfootball.env import kick_hold
+  from gfootball.env.puffer_policy import (
+      load_frozen_policy, snapshot_action_layout)
+  env, layout = _factored_env(power_kicks=True)
+  torch.manual_seed(0)
+  policy = FootballPolicy(env, hidden_size=16, direction_harmonics=2)
+  observations = torch.randn(3, 115)
+  with tempfile.TemporaryDirectory() as directory:
+    path = directory + '/factored.pt'
+    save_policy_snapshot(policy, path)
+    assert snapshot_action_layout(path) == layout
+    loaded = load_frozen_policy(path, _env())
+    assert loaded.action_count == layout.size
+    with torch.no_grad():
+      expected, _ = policy.eval().forward_eval(observations, {})
+      actual, _ = loaded.forward_eval(observations, {})
+    torch.testing.assert_close(actual, expected)
+    flat_path = directory + '/flat.pt'
+    save_policy_snapshot(FootballPolicy(_env(), hidden_size=16), flat_path)
+    assert snapshot_action_layout(flat_path) == kick_hold.ActionLayout(
+        8, False)
+
+
+def test_factored_actions_reach_evaluation_and_its_action_counts():
+  """--factored-actions reaches every evaluation pool, and evaluation counts
+  a factored policy's direction and button choices separately."""
+  from gfootball import adr
+  from gfootball.env import kick_hold
+  from gfootball.examples import train_puffer
+  assert build_parser().parse_args([]).factored_actions is False
+  assert build_parser().parse_args([]).direction_harmonics == 0
+  args = build_parser().parse_args(['--factored-actions',
+                                    '--evaluation-difficulties', '0.5'])
+  pools = _RecordingPools()
+  evaluator = Evaluator(args, make_pool=pools)
+  calls = []
+  with patch.object(train_puffer, 'evaluate_episodes',
+                    lambda *a, **k: calls.append(k) or {'success_rate': 0.5}):
+    evaluator.score(None, 0.5, 'idle')
+  assert all(kwargs['factored_actions'] is True for kwargs in pools.built)
+  assert all(kwargs['factored_actions'] is True for kwargs in calls)
+
+  layout = kick_hold.ActionLayout(8, False, factored=True)
+  directions = kick_hold.direction_choice_names(8)
+  buttons = kick_hold.button_choice_names(False)
+  played = [directions.index('top_right') * len(buttons) +
+            buttons.index('shot'),
+            directions.index('keep') * len(buttons) + buttons.index('none')]
+
+  class ScriptedPlayer:
+    def __init__(self, *args, **kwargs):
+      self.step = 0
+
+    def act(self, observations, match_ids, terminals):
+      action = played[self.step % len(played)]
+      self.step += 1
+      return (torch.tensor([action]), torch.zeros(1, layout.size))
+
+  class OneMatch:
+    num_agents = 1
+    driver_env = SimpleNamespace(num_agents=1)
+
+    def async_reset(self, seed):
+      self.seed, self.steps = seed, 0
+
+    def recv(self):
+      infos = []
+      if self.steps == len(played):
+        infos.append({'success': 1.0, 'env_seed': float(self.seed),
+                      'episode_length': self.steps})
+      return (np.ones((1, 4), np.float32), np.zeros(1), np.zeros(1, bool),
+              np.zeros(1, bool), infos, np.zeros(1, int), np.ones(1, bool))
+
+    def send(self, actions):
+      self.steps += 1
+
+  policy = SimpleNamespace(training=False, eval=lambda: None,
+                           train=lambda mode: None)
+  with patch.object(train_puffer, 'PolicyPlayer', ScriptedPlayer):
+    metrics = train_puffer.evaluate_episodes(
+        policy, OneMatch(), 1, 0, 'cpu', 32, factored_actions=True)
+  assert metrics['action_top_right_fraction'] == 0.5
+  assert metrics['action_keep_fraction'] == 0.5
+  assert metrics['shot_fraction'] == 0.5
+  assert metrics['action_none_fraction'] == 0.5
+
+
+def test_probes_with_an_infeasible_race_stay_out_of_the_tallies():
+  """A probe whose info says its race for the ball was infeasible
+  (race_feasible 0) is counted apart and never moves an edge; infos from
+  before the flag count as feasible."""
+  from gfootball import adr
+  from gfootball.examples.train_puffer import record_adr_probes
+  randomizer = adr.AutomaticDomainRandomization(buffer_size=2)
+  index = adr.PARAMETER_INDEX['defender_head_start']
+  probe = {'adr_probe': 1.0, 'adr_parameter': float(index),
+           'adr_edge': float(adr.UPPER), 'success': 1.0}
+  infos = [dict(probe, race_feasible=0.0), dict(probe, race_feasible=0.0)]
+  assert record_adr_probes(randomizer, infos) == 0
+  assert randomizer.ranges()[index][1] == adr.PARAMETERS[index].start
+  assert randomizer.metrics()['adr/probes_infeasible'] == 2
+  assert record_adr_probes(randomizer, [dict(probe, race_feasible=1.0),
+                                        probe]) == 2
+  assert randomizer.ranges()[index][1] > adr.PARAMETERS[index].start
+
+
+def test_fetch_probes_the_keeper_shortened_stay_out_of_the_tallies():
+  """--keeper-margin: a fetch_distance probe whose fetch the keeper
+  shortened (race_fetch_capped 1) did not test its edge and is counted as
+  infeasible; a shortened race still counts for any other setting's probe,
+  and infos without the flag count as before."""
+  from gfootball import adr
+  from gfootball.examples.train_puffer import record_adr_probes
+  randomizer = adr.AutomaticDomainRandomization(buffer_size=2)
+  fetch = adr.PARAMETER_INDEX['fetch_distance']
+  probe = {'adr_probe': 1.0, 'adr_parameter': float(fetch),
+           'adr_edge': float(adr.UPPER), 'success': 1.0,
+           'race_feasible': 1.0}
+  capped = dict(probe, race_fetch_capped=1.0)
+  assert record_adr_probes(randomizer, [capped, capped]) == 0
+  assert randomizer.metrics()['adr/fetch_distance/high_infeasible'] == 2
+  assert randomizer.ranges()[fetch][1] == adr.PARAMETERS[fetch].start
+  assert record_adr_probes(randomizer, [
+      dict(probe, race_fetch_capped=0.0), probe]) == 2
+  assert randomizer.ranges()[fetch][1] > adr.PARAMETERS[fetch].start
+  blockers = adr.PARAMETER_INDEX['blockers']
+  assert record_adr_probes(randomizer, [
+      dict(capped, adr_parameter=float(blockers))]) == 1
+
+
+def test_head_start_floor_flag_raises_the_minimum():
+  """--adr-head-start-min becomes a raised defender_head_start minimum; no
+  flag, none."""
+  from gfootball.examples.train_puffer import adr_range_minimums
+  assert adr_range_minimums(SimpleNamespace(adr_head_start_min=None)) == {}
+  assert adr_range_minimums(SimpleNamespace(adr_head_start_min=0.1)) == {
+      'defender_head_start': 0.1}
+
+
+def test_probe_results_from_an_older_generation_are_dropped():
+  """Probe infos carry their edge's generation (adr_generation): once the
+  edge has moved, results sampled before the move are dropped and counted
+  (adr/probes_dropped_stale); -1 (no shared generations) always counts."""
+  from gfootball import adr
+  from gfootball.examples.train_puffer import record_adr_probes
+  randomizer = adr.AutomaticDomainRandomization(
+      buffer_size=2, generations=adr.shared_generations())
+  index = adr.PARAMETER_INDEX['blockers']
+  probe = {'adr_probe': 1.0, 'adr_parameter': float(index),
+           'adr_edge': float(adr.UPPER), 'success': 1.0,
+           'adr_generation': 0.0}
+  assert record_adr_probes(randomizer, [probe, probe]) == 2
+  assert randomizer.generation(index, adr.UPPER) == 1
+  assert randomizer.metrics()['adr/probes_dropped_stale'] == 0
+  assert record_adr_probes(randomizer, [probe]) == 0
+  assert randomizer.metrics()['adr/probes_dropped_stale'] == 1
+  assert record_adr_probes(randomizer, [
+      dict(probe, adr_generation=1.0), dict(probe, adr_generation=-1.0)]) == 2
+  assert randomizer.generation(index, adr.UPPER) == 2
+
+
+def test_resume_pool_copy_completes_a_partial_pool_or_fails():
+  """Astra B8: a resume killed after copying snapshots 0-1 and half of 2
+  used to skip the whole copy on retry (snapshot 0 existed), so the
+  resumed run trained against 3 snapshots, not 5, and saved its next one
+  as number 3.  copy_from now checks the whole prefix, copies only what
+  is missing or different, atomically, and refuses an earlier pool that
+  lacks part of it; start refuses a pool shorter than the resume."""
+  import os
+  import tempfile
+  from gfootball.env import puffer_env
+  from gfootball.examples import train_puffer
+  name = puffer_env.opponent_file
+  with tempfile.TemporaryDirectory() as earlier, \
+      tempfile.TemporaryDirectory() as directory:
+    for index in range(6):
+      with open(os.path.join(earlier, name(index)), 'w') as f:
+        f.write('snapshot {} '.format(index) * 100)
+    args = build_parser().parse_args([
+        '--adr-probe-defence', 'pool', '--data-dir', directory,
+        '--opponent-snapshot-interval', '10'])
+    pool = train_puffer.OpponentPool(args)
+    os.makedirs(pool.directory)
+    for index in range(2):
+      with open(os.path.join(earlier, name(index))) as source, open(
+          os.path.join(pool.directory, name(index)), 'w') as target:
+        target.write(source.read())
+    with open(os.path.join(pool.directory, name(2)), 'w') as f:
+      f.write('snapshot 2 ' * 50)
+    assert pool.copy_from(earlier, 50) == 3
+    assert sorted(os.listdir(pool.directory)) == [name(i) for i in range(5)]
+    for index in range(5):
+      with open(os.path.join(earlier, name(index))) as source, open(
+          os.path.join(pool.directory, name(index))) as copy:
+        assert source.read() == copy.read()
+    pool.start(FootballPolicy(_env(), hidden_size=16))
+    assert pool.count.value == 5
+    assert pool.copy_from(earlier, 50) == 0
+
+    os.remove(os.path.join(earlier, name(4)))
+    restarted = train_puffer.OpponentPool(args)
+    try:
+      restarted.copy_from(earlier, 50)
+    except FileNotFoundError as error:
+      assert '[4]' in str(error)
+    else:
+      raise AssertionError('a short earlier pool was accepted')
+
+    os.remove(os.path.join(pool.directory, name(2)))
+    short = train_puffer.OpponentPool(args)
+    short.copy_from(earlier, 40)
+    os.remove(os.path.join(pool.directory, name(1)))
+    try:
+      short.start(FootballPolicy(_env(), hidden_size=16))
+    except RuntimeError as error:
+      assert 'needs 4' in str(error)
+    else:
+      raise AssertionError('a pool shorter than the resume was accepted')
+
+
+def test_outcome_stats_sum_the_episode_outcomes_for_the_adr_line():
+  """OutcomeStats turns the finished episodes' outcome fields into the ADR
+  line's outcome/ metrics: ending shares, first owners among loose-ball
+  starts, recoveries per episode and retained per recovery."""
+  from gfootball.env import episode_outcome
+  from gfootball.examples.train_puffer import OutcomeStats
+
+  def info(ending, recoveries=0, retained=0, still=0.0, first=None,
+           feasible=1.0):
+    row = {'end_' + name: float(name == ending)
+           for name in episode_outcome.ENDINGS}
+    row.update({'end_game_mode': 0.0, 'attack_recoveries': recoveries,
+                'attack_recoveries_paid': 0.0,
+                'attack_recoveries_retained': retained,
+                'attack_dead_recoveries': float(still >= 10),
+                'race_feasible': feasible})
+    if recoveries:
+      row['attack_recovery_still_steps'] = still
+    if first:
+      row.update({'first_owner_' + who: float(who == first)
+                  for who in episode_outcome.FIRST_OWNERS})
+      row['first_owner_step'] = 3.0
+    return row
+
+  stats = OutcomeStats()
+  assert stats.summary() == {}
+  stats.add([info('penalty_attack', 2, 1, 12.0, first='keeper'),
+             info('timeout', first='attacker', feasible=0.0),
+             {'success': 1.0},
+             info('goal_attack', 1, 1, 0.0),
+             info('free_kick_defence', first='keeper')])
+  metrics = stats.summary()
+  assert metrics['outcome/episodes'] == 4
+  assert metrics['outcome/end_penalty_attack'] == 0.25
+  assert metrics['outcome/end_goal_attack'] == 0.25
+  assert metrics['outcome/loose_episodes'] == 3
+  assert abs(metrics['outcome/first_owner_keeper'] - 2 / 3) < 1e-9
+  assert metrics['outcome/attack_recoveries_per_episode'] == 0.75
+  assert abs(metrics['outcome/attack_recovery_retained_rate'] - 2 / 3) < 1e-9
+  assert metrics['outcome/attack_recovery_still_steps'] == 8.0
+  assert metrics['outcome/attack_dead_recoveries_per_episode'] == 0.25
+  assert metrics['outcome/race_infeasible_rate'] == 0.25
+  assert stats.summary() == {}
+
+
+def _training_env_kwargs(*argv):
+  """The keyword arguments main() builds the training envs with for
+  `argv` (stopped there, before any env exists)."""
+  import tempfile
+  from gfootball.examples import train_puffer
+  seen = {}
+
+  class Built(Exception):
+    pass
+
+  def make_vector_env(**kwargs):
+    seen.update(kwargs)
+    raise Built()
+
+  with tempfile.TemporaryDirectory() as directory, \
+      patch.object(train_puffer, 'make_vector_env', make_vector_env), \
+      patch('sys.argv', ['train_puffer', '--device', 'cpu', '--data-dir',
+                         directory, *argv]):
+    try:
+      train_puffer.main()
+    except Built:
+      pass
+  return seen
+
+
+def test_keeper_waits_is_opt_in_and_training_only():
+  """--keeper-waits (KEEPER_WAITS=1) reaches the training envs (off by
+  default), never the evaluation pools, and needs entity observations; the
+  ADR line reports how long keepers waited per loose-ball start."""
+  from gfootball.env import episode_outcome
+  from gfootball.examples.train_puffer import OutcomeStats
+  assert build_parser().parse_args([]).keeper_waits is False
+  assert _training_env_kwargs()['keeper_waits'] is False
+  assert _training_env_kwargs('--observation', 'entities',
+                              '--keeper-waits')['keeper_waits'] is True
+  try:
+    _training_env_kwargs('--keeper-waits')
+  except ValueError as error:
+    assert 'entities' in str(error)
+  else:
+    raise AssertionError('--keeper-waits without entities was accepted')
+  pools = []
+  evaluator = Evaluator(build_parser().parse_args(['--keeper-waits']),
+                        make_pool=lambda **kwargs: pools.append(kwargs))
+  evaluator._pool(None)
+  assert 'keeper_waits' not in pools[0]
+  row = {'end_' + name: 0.0 for name in episode_outcome.ENDINGS}
+  row.update({'end_timeout': 1.0, 'end_game_mode': 0.0,
+              'attack_recoveries': 0.0, 'keeper_waited_steps': 12.0,
+              'first_owner_step': 12.0,
+              **{'first_owner_' + who: float(who == 'attacker')
+                 for who in episode_outcome.FIRST_OWNERS}})
+  stats = OutcomeStats()
+  stats.add([row, dict(row, keeper_waited_steps=20.0)])
+  assert stats.summary()['outcome/keeper_waited_steps'] == 16.0
+
+
+def test_newest_opponent_probes_are_opt_in_and_need_the_pool():
+  """--adr-probe-opponent newest (ADR_PROBE_OPPONENT=newest) reaches the
+  training envs with pool probes; 'range' is the default; without the
+  pool it is refused.  The ADR line reports the snapshots that defended
+  probes (probe/opponent_*)."""
+  from types import MethodType
+  from gfootball.examples import train_puffer
+  assert build_parser().parse_args([]).adr_probe_opponent == 'range'
+  assert _training_env_kwargs(
+      '--adr-probe-defence', 'pool')['adr_probe_opponent'] == 'range'
+  assert _training_env_kwargs(
+      '--adr-probe-defence', 'pool', '--adr-probe-opponent',
+      'newest')['adr_probe_opponent'] == 'newest'
+  try:
+    _training_env_kwargs('--adr-probe-opponent', 'newest')
+  except ValueError as error:
+    assert 'needs --adr-probe-defence pool' in str(error)
+  else:
+    raise AssertionError('newest opponents without a pool were accepted')
+  trainer = SimpleNamespace(_probe_opponents=[4.0, 6.0, 6.0])
+  take = MethodType(train_puffer.FootballPuffeRL.take_probe_opponents,
+                    trainer)
+  assert take() == {'probe/opponent_probes': 3.0,
+                    'probe/opponent_mean': 16.0 / 3,
+                    'probe/opponent_min': 4.0}
+  assert take() == {}
+
+
+def test_entity_encoder_v2_invariance_roles_and_normalizer_bypass():
+  """EntityEncoderV2 is permutation-invariant over teammates and opponents,
+  distinguishes goalkeeper vs outfield roles, and ignores RunningNormalizer."""
+  from gfootball.env import entity_observation
+  from gfootball.env.puffer_policy import (
+      load_frozen_policy, snapshot_memory_window)
+  import tempfile, os
+  torch.manual_seed(0)
+  spaces = _env(entity_observation.SIZE)
+  policy = FootballPolicy(spaces, hidden_size=32, network='entity',
+                          entity_width=32, carry_memory=True).eval()
+  obs = torch.randn(4, entity_observation.SIZE) * 0.2
+  # Set valid discrete flags using PLAYER_FEATURE_INDEX:
+  # self at slot 0, teammates 1..10 (slot 10 absent), opps 11..21 (slot 21 absent).
+  ps = entity_observation.PLAYERS_START
+  pf = entity_observation.PLAYER_FEATURES
+  p_idx = entity_observation.PLAYER_FEATURE_INDEX
+  players = obs[:, ps:].view(4, 22, pf)
+  players[:, :, p_idx['present']] = 1.0
+  players[:, 10, :] = 0.0  # absent teammate slot
+  players[:, 21, :] = 0.0  # absent opponent slot
+  players[:, :, p_idx['is_self']] = 0.0
+  players[:, :, p_idx['teammate']] = 0.0
+  players[:, :, p_idx['goalkeeper']] = 0.0
+  players[:, 0, p_idx['is_self']] = 1.0
+  players[:, :10, p_idx['teammate']] = 1.0
+  players[:, 1, p_idx['goalkeeper']] = 1.0   # teammate GK
+  players[:, 11, p_idx['goalkeeper']] = 1.0  # opponent GK
+  with torch.no_grad():
+    logits0, val0 = policy.forward_eval(obs, {})
+    # Permute teammates (slots 1..10) and opponents (slots 11..21).
+    obs_perm = obs.clone()
+    p_perm = obs_perm[:, ps:].view(4, 22, pf)
+    t_idx = torch.tensor([10, 5, 2, 9, 3, 7, 4, 8, 6, 1])
+    o_idx = torch.tensor([21, 15, 11, 18, 12, 20, 13, 19, 14, 16, 17])
+    p_perm[:, 1:11] = p_perm[:, t_idx]
+    p_perm[:, 11:22] = p_perm[:, o_idx]
+    logits1, val1 = policy.forward_eval(obs_perm, {})
+    assert torch.allclose(logits0, logits1, atol=1e-5)
+    assert torch.allclose(val0, val1, atol=1e-5)
+    # Bypass RunningNormalizer: corrupting normalizer stats must not alter output.
+    policy.normalizer.mean.fill_(123.0)
+    policy.normalizer.var.fill_(0.001)
+    logits2, val2 = policy.forward_eval(obs, {})
+    assert torch.allclose(logits0, logits2, atol=1e-6)
+    assert torch.allclose(val0, val2, atol=1e-6)
+    # Role discrimination: toggling opponent GK flag changes encoder & value output.
+    obs_role = obs.clone()
+    obs_role[:, ps:].view(4, 22, pf)[:, 11, p_idx['goalkeeper']] = 0.0
+    logits3, val3 = policy.forward_eval(obs_role, {})
+    assert not torch.allclose(val0, val3, atol=1e-4)
+    assert not torch.allclose(logits0, logits3, atol=1e-5)
+  # Snapshot save / load + snapshot_memory_window roundtrip.
+  with tempfile.TemporaryDirectory() as tmp:
+    path = os.path.join(tmp, 'entity_carry.pt')
+    save_policy_snapshot(policy, path)
+    assert snapshot_memory_window(path, default=32) is None
+    loaded = load_frozen_policy(path, spaces)
+    with torch.no_grad():
+      l_load, v_load = loaded.forward_eval(obs, {})
+    assert torch.allclose(logits0, l_load, atol=1e-6)
+    assert torch.allclose(val0, v_load, atol=1e-6)
+    # Non-carried entity checkpoint reports default memory window.
+    p_reset = FootballPolicy(spaces, hidden_size=32, network='entity',
+                             entity_width=32, carry_memory=False).eval()
+    path2 = os.path.join(tmp, 'entity_reset.pt')
+    save_policy_snapshot(p_reset, path2)
+    assert snapshot_memory_window(path2, default=32) == 32
+
+
+def test_entity_bptt_matches_forward_eval_across_warmup_and_resets():
+  """With network='entity' (freeze_inactive_rnn=True), packed BPTT forward
+  using reset_flags matches stepwise forward_eval across zeroed warmup rows,
+  episode resets, and carried starting memory."""
+  from gfootball.env import entity_observation
+  torch.manual_seed(3)
+  spaces = _env(entity_observation.SIZE)
+  policy = FootballPolicy(spaces, hidden_size=16, network='entity',
+                          entity_width=32, carry_memory=True).eval()
+  segments, horizon = 4, 6
+  obs = torch.randn(segments, horizon, entity_observation.SIZE) * 0.2
+  done = torch.zeros(segments, horizon)
+  # Row 0: episode starts at step 0 with zeroed warmup, active from step 1.
+  done[0, 0] = 1
+  obs[0, 0] = 0
+  # Row 1: mid-segment episode reset with held-direction zero row at step 3.
+  done[1, 3] = 1
+  obs[1, 3] = 0
+  # Row 2: waiting keeper zeroed for steps 0..2, becomes active at step 3.
+  done[2, 0] = 1
+  obs[2, :3] = 0
+  # Row 3: continuous active episode with carried starting memory.
+  h0 = torch.randn(segments, 16)
+  c0 = torch.randn(segments, 16)
+
+  with torch.no_grad():
+    logits_bptt, values_bptt = policy(
+        obs, {'done': done, 'lstm_h': h0.clone(), 'lstm_c': c0.clone()})
+    logits_bptt = logits_bptt.view(segments, horizon, -1)
+    state = {'lstm_h': h0.clone(), 'lstm_c': c0.clone(), 'done': None}
+    step_logits, step_values = [], []
+    for t in range(horizon):
+      state['done'] = done[:, t]
+      l_t, v_t = policy.forward_eval(obs[:, t], state)
+      step_logits.append(l_t)
+      step_values.append(v_t)
+    step_logits = torch.stack(step_logits, dim=1)
+    step_values = torch.stack(step_values, dim=1)
+  active = obs.abs().sum(dim=-1) > 0
+  assert torch.allclose(logits_bptt[active], step_logits[active], atol=1e-5)
+  assert torch.allclose(values_bptt[active], step_values[active], atol=1e-5)
+
+
+def test_boundary_bootstrap_preserves_horizon_step_goals():
+  """SegmentCollector captures step-horizon reward/terminal/value into
+  bootstrap_* buffers so generalized_advantages keeps step horizon-1 goals."""
+  values = torch.tensor([[0.1, 0.2, 0.3, 0.4]])
+  rewards = torch.zeros(1, 4)
+  terminals = torch.zeros(1, 4)
+  next_values = torch.tensor([0.9])
+  next_rewards = torch.tensor([1.0])
+  next_terminals = torch.tensor([1.0])
+  adv, ret, valid = generalized_advantages(
+      values, rewards, terminals, gamma=0.5, gae_lambda=1.0,
+      next_values=next_values, next_rewards=next_rewards,
+      next_terminals=next_terminals)
+  assert valid.all()
+  assert torch.allclose(ret, torch.tensor([[0.125, 0.25, 0.5, 1.0]]))
+  # Non-terminal boundary bootstraps gamma * next_values.
+  adv_nt, ret_nt, valid_nt = generalized_advantages(
+      values, rewards, terminals, gamma=0.5, gae_lambda=1.0,
+      next_values=next_values, next_rewards=torch.tensor([0.0]),
+      next_terminals=torch.tensor([0.0]))
+  assert valid_nt.all()
+  assert torch.isclose(ret_nt[0, -1], torch.tensor(0.45))
+
+  # End-to-end SegmentCollector pending_block test: goal lands on step horizon.
+  class BoundaryVecEnv:
+    num_agents = 2
+    driver_env = SimpleNamespace(num_agents=2)
+    def __init__(self):
+      self.step = 0
+    def recv(self):
+      o = np.ones((2, 115), dtype=np.float32) * (self.step + 1)
+      # Goal arrives on step 4 (the step right after horizon-1 = 3).
+      r = np.array([1.0, -1.0], dtype=np.float32) if self.step == 4 else np.zeros(2, dtype=np.float32)
+      d = np.array([1.0, 1.0], dtype=np.float32) if self.step == 4 else np.zeros(2, dtype=np.float32)
+      return o, r, d, np.zeros(2), [], np.array([0, 1]), np.ones(2, dtype=bool)
+    def send(self, actions):
+      self.step += 1
+
+  torch.manual_seed(0)
+  policy = FootballPolicy(_env(115), hidden_size=8).eval()
+  segments, horizon = 4, 4
+  rollout = SimpleNamespace(
+      observations=torch.zeros(segments, horizon, 115),
+      actions=torch.zeros(segments, horizon, dtype=torch.long),
+      logprobs=torch.zeros(segments, horizon),
+      acting_log_probabilities=torch.zeros(segments, horizon, len(ACTION_NAMES)),
+      rewards=torch.zeros(segments, horizon),
+      terminals=torch.zeros(segments, horizon),
+      values=torch.zeros(segments, horizon),
+      bootstrap_values=torch.zeros(segments),
+      bootstrap_rewards=torch.zeros(segments),
+      bootstrap_terminals=torch.zeros(segments))
+  collector = SegmentCollector(BoundaryVecEnv(), policy, rollout, horizon, 'cpu')
+  collector.collect_epoch()
+  rows, _ = collector.claim_training_rows()
+  assert rollout.bootstrap_rewards[rows].tolist() == [1.0, -1.0]
+  assert rollout.bootstrap_terminals[rows].tolist() == [1.0, 1.0]
+
+
+def test_ppo_update_multi_minibatch_steps_and_entity_reset():
+  """PpoUpdate with num_minibatches=4 and update_epochs=2 takes 8 optimizer
+  steps on EntityEncoderV2 with finite losses and gradients."""
+  from gfootball.env import entity_observation
+  torch.manual_seed(1)
+  spaces = _env(entity_observation.SIZE)
+  policy = FootballPolicy(spaces, hidden_size=16, network='entity',
+                          entity_width=32, carry_memory=True)
+  optimizer = torch.optim.Adam(policy.parameters(), lr=1e-3)
+  segments, horizon = 8, 4
+  obs = torch.randn(segments, horizon, entity_observation.SIZE) * 0.2
+  obs[0, 0] = 0.0  # warmup inactive row
+  terminals = torch.zeros(segments, horizon)
+  terminals[0, 0] = 1.0
+  rollout = SimpleNamespace(
+      observations=obs,
+      actions=torch.randint(0, len(ACTION_NAMES), (segments, horizon)),
+      logprobs=torch.full((segments, horizon), -math.log(len(ACTION_NAMES))),
+      acting_log_probabilities=torch.full(
+          (segments, horizon, len(ACTION_NAMES)), -math.log(len(ACTION_NAMES))),
+      rewards=torch.zeros(segments, horizon),
+      terminals=terminals,
+      values=torch.zeros(segments, horizon))
+  config = dict(
+      update_epochs=2, num_minibatches=4, clip_coef=0.2, vf_clip_coef=0.2,
+      vf_coef=0.5, ent_coef=0.0, max_grad_norm=0.5, **KL_CONFIG)
+  ppo = PpoUpdate(policy, optimizer, rollout, config, graph=False)
+  rows = torch.arange(segments)
+  trainable = obs.abs().sum(dim=-1) > 0
+  totals = ppo.update(rows, torch.zeros(segments, horizon),
+                      torch.randn(segments, horizon),
+                      torch.randn(segments, horizon), trainable)
+  assert ppo.optimizer_steps == 8
+  assert ppo.last_minibatches == 4
+  assert torch.isfinite(totals).all()
+
+
+
+def test_uniform_kl_min_coef_floors_late_anneal():
+  """uniform_kl_min_coef holds alpha_t = max(min_coef, base / t**power)."""
+  torch.manual_seed(0)
+  segments, horizon, actions = 4, 4, len(ACTION_NAMES)
+  config = dict(clip_coef=0.2, vf_clip_coef=0.2, vf_coef=0.0, ent_coef=0.0,
+                max_grad_norm=1e9, device='cpu', update_epochs=1,
+                past_kl_coef=0.0, uniform_kl_base_coef=0.02,
+                uniform_kl_power=0.5, uniform_kl_min_coef=0.015)
+  rollout = SimpleNamespace(
+      observations=torch.randn(segments, horizon, 115),
+      terminals=torch.zeros(segments, horizon),
+      actions=torch.randint(0, actions, (segments, horizon)),
+      logprobs=-2 * torch.rand(segments, horizon),
+      acting_log_probabilities=_acting_log_probabilities(segments, horizon))
+  policy = FootballPolicy(_env(), hidden_size=16)
+  ppo = PpoUpdate(policy, torch.optim.SGD(policy.parameters(), lr=0.0),
+                  rollout, config, graph=False)
+  rows = torch.arange(segments)
+  z = torch.zeros(segments, horizon)
+  tr = torch.ones(segments, horizon, dtype=torch.bool)
+  ppo.update(rows, z, z, z, tr)  # t=1: 0.02 > 0.015
+  assert abs(ppo.uniform_kl_weight - 0.02) < 1e-9
+  ppo.update(rows, z, z, z, tr)  # t=2: 0.02/sqrt(2)=0.01414 -> floored at 0.015
+  assert abs(ppo.uniform_kl_weight - 0.015) < 1e-9
 
 if __name__ == '__main__':
   # At the end of the module so every test above is defined when it runs.

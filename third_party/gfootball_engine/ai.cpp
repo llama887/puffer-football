@@ -79,6 +79,10 @@ class GameEnv_Python : public GameEnv {
 };
 
 BOOST_PYTHON_MODULE(_gameplayfootball) {
+  // The pitch scales a scenario may set (ScenarioConfig.pitch_scale_x/y).
+  bp::scope().attr("PITCH_SCALE_MIN") = pitchScaleMin;
+  bp::scope().attr("PITCH_SCALE_MAX") = pitchScaleMax;
+
   class_<std::vector<float> >("FloatVec")
       .def(vector_indexing_suite<std::vector<float> >());
 
@@ -170,6 +174,8 @@ BOOST_PYTHON_MODULE(_gameplayfootball) {
       .def("make", &ScenarioConfig::make)
       .staticmethod("make")
       .def_readwrite("ball_position", &ScenarioConfig::ball_position)
+      .def_readwrite("pitch_scale_x", &ScenarioConfig::pitch_scale_x)
+      .def_readwrite("pitch_scale_y", &ScenarioConfig::pitch_scale_y)
       .def_readwrite("left_team", &ScenarioConfig::left_team)
       .def_readwrite("right_team", &ScenarioConfig::right_team)
       .def_readwrite("left_agents", &ScenarioConfig::left_agents)
@@ -272,7 +278,16 @@ BOOST_PYTHON_MODULE(_gameplayfootball) {
     .value("release_switch", Action::game_release_switch)
     .value("release_sprint", Action::game_release_sprint)
     .value("release_dribble", Action::game_release_dribble)
-    .value("builtin_ai", Action::game_builtin_ai);
+    .value("builtin_ai", Action::game_builtin_ai)
+    .value("right_top_right", Action::game_right_top_right)
+    .value("top_top_right", Action::game_top_top_right)
+    .value("top_top_left", Action::game_top_top_left)
+    .value("left_top_left", Action::game_left_top_left)
+    .value("left_bottom_left", Action::game_left_bottom_left)
+    .value("bottom_bottom_left", Action::game_bottom_bottom_left)
+    .value("bottom_bottom_right", Action::game_bottom_bottom_right)
+    .value("right_bottom_right", Action::game_right_bottom_right)
+    .value("direction_angle", Action::game_direction_angle);
 
   enum_<e_Team>("e_Team")
       .value("e_Left", e_Team::e_Left)

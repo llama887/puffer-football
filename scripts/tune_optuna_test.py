@@ -113,6 +113,49 @@ def test_a_crashed_trainer_fails_the_trial():
     assert result['state'] == 'fail'
 
 
+def test_fixed_settings_and_baselines_set_at_init_reach_every_trial():
+  """init can pin experiment settings (e.g. factored actions) for every
+  trial and queue given baselines instead of BASELINE; with factored
+  actions the direction harmonics join the search, below directions / 2.
+  A fixed setting may not override a searched or fixed-opponent one."""
+  baseline = dict(tune_optuna.BASELINE, direction_harmonics=0)
+  fixed = {'FACTORED_ACTIONS': '1', 'DIRECTIONS': '16',
+           'TOUCH_REWARD': '1'}
+  with tempfile.TemporaryDirectory() as directory:
+    study_dir = Path(directory)
+    launcher = study_dir / 'fake_launcher.sh'
+    launcher.write_text(FAKE_LAUNCHER)
+    tune_optuna.init(study_dir, fixed=fixed, baselines=[baseline])
+    os.environ.update(FAKE_SCORES=','.join(['0.2'] * 12), FAKE_BOT='0.05',
+                      FAKE_EXIT='0')
+    for _ in range(3):
+      tune_optuna.run_trial(study_dir, 1000, 12, str(launcher),
+                            evaluation_interval=20)
+    results = [json.loads((study_dir / 'results/{}.json'.format(n))
+                          .read_text()) for n in range(3)]
+    assert results[0]['params'] == baseline
+    for result in results:
+      assert result['state'] == 'complete'
+      for key, value in fixed.items():
+        assert result['settings'][key] == value
+      harmonics = result['params']['direction_harmonics']
+      assert 0 <= harmonics < 8
+      assert result['settings']['DIRECTION_HARMONICS'] == harmonics
+    for bad in ({'LEARNING_RATE': '0.1'}, {'BOT_CHECK_INTERVAL': '5'}):
+      try:
+        tune_optuna.init(Path(directory) / 'other', fixed=bad)
+      except ValueError:
+        continue
+      raise AssertionError('must be refused: {}'.format(bad))
+  with tempfile.TemporaryDirectory() as directory:
+    study_dir, launcher = _study(directory, [0.2] * 12)
+    tune_optuna.run_trial(study_dir, 1000, 12, str(launcher))
+    tune_optuna.run_trial(study_dir, 1000, 12, str(launcher))
+    result = json.loads((study_dir / 'results/1.json').read_text())
+    assert 'direction_harmonics' not in result['params']
+    assert 'DIRECTION_HARMONICS' not in result['settings']
+
+
 if __name__ == '__main__':
   for name, test in sorted(dict(globals()).items()):
     if name.startswith('test_'):

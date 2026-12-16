@@ -92,6 +92,7 @@ Referee::~Referee() { DO_VALIDATION; }
 
 void Referee::Process() {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
   if (match->IsInPlay() && !match->IsInSetPiece()) {
     DO_VALIDATION;
 
@@ -125,7 +126,7 @@ void Referee::Process() {
 
     // goal kick / corner
 
-    if (fabs(ballPos.coords[0]) > pitchHalfW + lineHalfW + 0.11 ||
+    if (fabs(ballPos.coords[0]) > pitch.halfW + lineHalfW + 0.11 ||
         match->IsGoalScored()) {
       DO_VALIDATION;
 
@@ -167,9 +168,9 @@ void Referee::Process() {
           }
           buffer.startTime = buffer.prepareTime + 2000;
           float y = ballPos.coords[1];
-          if (y > 0) y = pitchHalfH; else
-                     y = -pitchHalfH;
-          buffer.restartPos = Vector3(pitchHalfW * lastSide, y, 0);
+          if (y > 0) y = pitch.halfH; else
+                     y = -pitch.halfH;
+          buffer.restartPos = Vector3(pitch.halfW * lastSide, y, 0);
           buffer.teamID = 1 - lastTouchTeam->GetID();
         } else {
           buffer.desiredSetPiece = e_GameMode_GoalKick;
@@ -179,7 +180,7 @@ void Referee::Process() {
             match->BumpActualTime_ms(1900);
           }
           buffer.startTime = buffer.prepareTime + 2000;
-          buffer.restartPos = Vector3(pitchHalfW * 0.92 * -lastSide, 0, 0);
+          buffer.restartPos = Vector3(pitch.halfW * 0.92 * -lastSide, 0, 0);
           buffer.teamID = 1 - lastTouchTeam->GetID();
         }
 
@@ -191,7 +192,7 @@ void Referee::Process() {
 
     if (afterSetPieceRelaxTime_ms == 0) {
       DO_VALIDATION;
-      if (fabs(ballPos.coords[1]) > pitchHalfH + lineHalfW + 0.11) {
+      if (fabs(ballPos.coords[1]) > pitch.halfH + lineHalfW + 0.11) {
         DO_VALIDATION;
         foul.advantage = false;
         if (!CheckFoul()) {
@@ -207,9 +208,9 @@ void Referee::Process() {
             match->BumpActualTime_ms(1900);
           }
           buffer.startTime = buffer.prepareTime + 2000;
-          buffer.restartPos.coords[0] = clamp(ballPos.coords[0], -pitchHalfW + 0.6f, pitchHalfW - 0.6f);
-          if (ballPos.coords[1] >  0) buffer.restartPos.coords[1] = pitchHalfH;
-          if (ballPos.coords[1] <= 0) buffer.restartPos.coords[1] = -pitchHalfH;
+          buffer.restartPos.coords[0] = clamp(ballPos.coords[0], -pitch.halfW + 0.6f, pitch.halfW - 0.6f);
+          if (ballPos.coords[1] >  0) buffer.restartPos.coords[1] = pitch.halfH;
+          if (ballPos.coords[1] <= 0) buffer.restartPos.coords[1] = -pitch.halfH;
           buffer.restartPos.coords[2] = 0;
           buffer.active = true;
         }
@@ -272,12 +273,13 @@ void Referee::Process() {
 
 void Referee::PrepareSetPiece(e_GameMode setPiece) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
   // position players for set piece situation
   if (setPiece == e_GameMode_FreeKick) {
     buffer.restartPos.coords[0] = clamp(buffer.restartPos.coords[0],
-                                        -0.95 * pitchHalfW, 0.95 * pitchHalfW);
+                                        -0.95 * pitch.halfW, 0.95 * pitch.halfW);
     buffer.restartPos.coords[1] = clamp(buffer.restartPos.coords[1],
-                                        -0.95 * pitchHalfH, 0.95 * pitchHalfH);
+                                        -0.95 * pitch.halfH, 0.95 * pitch.halfH);
   }
   match->ResetSituation(GetScenarioConfig().reverse_team_processing
                             ? -buffer.restartPos
@@ -459,14 +461,15 @@ void Referee::ProcessState(EnvState *state) {
 
 bool Referee::CheckFoul() {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   bool penalty = false;
   if (foul.foulType != 0) {
     DO_VALIDATION;
-    if (fabs(foul.foulPosition.coords[1]) < 20.15 - lineHalfW &&
+    if (fabs(foul.foulPosition.coords[1]) < pitch.Y(20.15) - lineHalfW &&
         foul.foulPosition.coords[0] *
                 -foul.foulVictim->GetTeam()->GetStaticSide() >
-            pitchHalfW - 16.5 + lineHalfW)
+            pitch.halfW - pitch.X(16.5) + lineHalfW)
       penalty = true;
   }
 
@@ -532,7 +535,7 @@ bool Referee::CheckFoul() {
       }
       buffer.startTime = buffer.prepareTime + 2000;
       buffer.restartPos = Vector3(
-          (pitchHalfW - 11.0) * foul.foulPlayer->GetTeam()->GetStaticSide(), 0,
+          (pitch.halfW - pitch.X(11.0)) * foul.foulPlayer->GetTeam()->GetStaticSide(), 0,
           0);
     }
     buffer.teamID = foul.foulVictim->GetTeam()->GetID();

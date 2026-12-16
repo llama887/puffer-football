@@ -635,6 +635,199 @@ def _middle_half(name):
   return (parameter.minimum + 0.25 * span, parameter.minimum + 0.75 * span)
 
 
+def test_infeasible_probes_are_counted_apart_from_the_tallies():
+  """A probe whose race for the ball was infeasible tested an easier scene
+  than its pinned values say: it is counted per edge and never enters a
+  tally, so it cannot move the edge."""
+  randomizer = _fresh(buffer_size=2)
+  index = adr.PARAMETER_INDEX['fetch_distance']
+  for _ in range(3):
+    assert not randomizer.record(index, adr.UPPER, 1, feasible=False)
+  assert randomizer.ranges()[index][1] == adr.PARAMETERS[index].start
+  metrics = randomizer.metrics()
+  assert metrics['adr/probes_infeasible'] == 3
+  assert metrics['adr/fetch_distance/high_infeasible'] == 3
+  assert metrics['adr/fetch_distance/low_infeasible'] == 0
+  assert metrics['adr/probes_recorded'] == 0
+  randomizer.record(index, adr.UPPER, 1)
+  assert randomizer.record(index, adr.UPPER, 1)
+  assert randomizer.ranges()[index][1] > adr.PARAMETERS[index].start
+  assert randomizer.metrics()['adr/probes_recorded'] == 2
+
+
+def test_a_raised_minimum_floors_a_range():
+  """minimums (--adr-head-start-min): enforce_minimums lifts a range below
+  the floor (the start range, or one resumed from a run without it) and
+  starts its edges' next generation; set_range clamps to the floor; the
+  low edge never moves below it and the high edge moves in no further
+  than it; evaluation difficulties keep the valid limits; other settings
+  are untouched."""
+  index = adr.PARAMETER_INDEX['defender_head_start']
+  randomizer = _fresh(buffer_size=2, minimums={'defender_head_start': 0.1})
+  start = adr.PARAMETERS[index].start
+  assert list(randomizer.ranges()[index]) == [start, start]
+  assert randomizer.enforce_minimums() == ['defender_head_start']
+  assert list(randomizer.ranges()[index]) == [0.1, 0.1]
+  assert randomizer.generation(index, adr.LOWER) == 1
+  assert randomizer.generation(index, adr.UPPER) == 1
+  assert randomizer.enforce_minimums() == []
+  randomizer.set_range('defender_head_start', -0.5, 0.5)
+  assert list(randomizer.ranges()[index]) == [0.1, 0.5]
+  randomizer.set_range('defender_head_start', -0.5, -0.2)
+  assert list(randomizer.ranges()[index]) == [0.1, 0.1]
+  randomizer.set_range('defender_head_start', 0.1, 0.3)
+  for _ in range(4):
+    randomizer.record(index, adr.LOWER, 1)
+  assert randomizer.ranges()[index][0] == 0.1
+  for _ in range(20):
+    randomizer.record(index, adr.UPPER, 0)
+  assert abs(randomizer.ranges()[index][1] - 0.1) < 1e-9
+  other = adr.PARAMETER_INDEX['blockers']
+  assert list(randomizer.ranges()[other]) == [adr.PARAMETERS[other].start] * 2
+  randomizer.set_difficulty(1.0)
+  assert randomizer.ranges()[index][0] == adr.PARAMETERS[index].minimum
+  # Without minimums nothing changes.
+  plain = _fresh()
+  assert plain.enforce_minimums() == []
+  plain.set_range('defender_head_start', -0.5, 0.5)
+  assert list(plain.ranges()[index]) == [-0.5, 0.5]
+  for bad in ({'opponent': 0.0}, {'no_such_setting': 0.0},
+              {'defender_head_start': 0.9}):
+    try:
+      _fresh(minimums=bad)
+    except ValueError:
+      continue
+    raise AssertionError('accepted {}'.format(bad))
+
+
+def test_results_from_an_edge_that_has_moved_since_are_dropped():
+  """Astra B6, two workers: both sample ball_lateral's upper edge at 0.18.
+  Worker A's results fill a tally that moves the edge to 0.20; worker B's
+  0.18 episode finishes afterwards.  Each probe carries its edge's
+  generation from sampling time, so B's result is dropped (and counted)
+  instead of opening the 0.20 tally, which only probes sampled at 0.20
+  fill."""
+  shared = adr.shared_ranges()
+  generations = adr.shared_generations()
+  assert len(generations) == 2 * len(adr.PARAMETERS)
+  trainer = _fresh(shared=shared, generations=generations, buffer_size=4)
+  worker_a = _fresh(shared=shared, generations=generations)
+  worker_b = _fresh(shared=shared, generations=generations)
+  index = adr.PARAMETER_INDEX['ball_lateral']
+  trainer.set_range('ball_lateral', -0.18, 0.18)
+  rng = np.random.default_rng(0)
+  late = worker_b.probe(rng, index, adr.UPPER)
+  assert late.values['ball_lateral'] == 0.18 and late.generation == 0
+  moved = False
+  for _ in range(4):
+    probe = worker_a.probe(rng, index, adr.UPPER)
+    assert probe.generation == 0
+    moved = trainer.record(probe.index, probe.edge, 1,
+                           generation=probe.generation)
+  assert moved
+  np.testing.assert_allclose(trainer.ranges()[index], [-0.18, 0.20])
+  assert worker_b.generation(index, adr.UPPER) == 1
+  assert worker_b.generation(index, adr.LOWER) == 0
+  assert not trainer.record(late.index, late.edge, 0,
+                            generation=late.generation)
+  assert trainer.metrics()['adr/probes_dropped_stale'] == 1
+  fresh = worker_b.probe(rng, index, adr.UPPER)
+  assert fresh.generation == 1
+  np.testing.assert_allclose(fresh.values['ball_lateral'], 0.20)
+  # Had the late result counted, the third of these would fill the tally.
+  for _ in range(3):
+    assert not trainer.record(index, adr.UPPER, 1,
+                              generation=fresh.generation)
+  assert trainer.record(index, adr.UPPER, 1, generation=fresh.generation)
+  np.testing.assert_allclose(trainer.ranges()[index], [-0.18, 0.22])
+  # A probe sampled without shared generations is never stale; dropping
+  # every tally (a new probe defence) starts a new generation everywhere.
+  assert _fresh().probe(rng).generation == -1
+  trainer.clear_probe_results()
+  assert worker_a.generation(index, adr.UPPER) == 3
+  assert worker_a.generation(index, adr.LOWER) == 1
+
+
+def test_probes_can_leave_settings_out():
+  """probe(exclude=...) never pins the named settings (ADR_PROBE_OPPONENT=
+  newest leaves the opponent out); without it the opponent is probed once
+  the pool holds two snapshots, with the same draws as before."""
+  count = adr.shared_opponent_count()
+  count.value = 3
+  randomizer = _fresh(opponents=count)
+  opponent = adr.PARAMETER_INDEX[adr.OPPONENT]
+  rng = np.random.default_rng(3)
+  assert opponent in {randomizer.probe(rng).index for _ in range(500)}
+  assert opponent not in {
+      randomizer.probe(rng, exclude=(adr.OPPONENT,)).index
+      for _ in range(500)}
+  first, again = (np.random.default_rng(9), np.random.default_rng(9))
+  assert (randomizer.probe(first)[1:3] ==
+          randomizer.sample_probe(again)[1:])
+
+
+def test_ratio_rule_scales_with_baseline_rate():
+  """rule='ratio' scales expand/shrink thresholds against the rolling feasible
+  probe baseline so ball_lateral still expands when global scoring sits at
+  ~35% (below a fixed 0.40 absolute threshold)."""
+  randomizer = _fresh(buffer_size=4, rule='ratio', low_threshold=0.20,
+                      high_threshold=0.50, high_ratio=0.85, low_ratio=0.50)
+  lateral = adr.PARAMETER_INDEX['ball_lateral']
+  dist = adr.PARAMETER_INDEX['ball_distance']
+  step = adr.PARAMETERS[lateral].step
+  # Establish a ~0.35 baseline across other parameters.
+  for i in range(40):
+    randomizer.record(dist, adr.UPPER, 1 if i % 3 == 0 else 0)
+  base = randomizer.metrics()['adr/baseline_rate']
+  assert 0.30 <= base <= 0.40, base
+  # 3/4 = 0.75 or 2/4 = 0.50; test 0.35-ish threshold via buffer_size=10
+  r2 = _fresh(buffer_size=10, rule='ratio', low_threshold=0.15,
+              high_threshold=0.50, high_ratio=0.85, low_ratio=0.50)
+  for i in range(100):
+    r2.record(dist, adr.UPPER, 1 if i % 10 < 3 else 0)  # 0.30 baseline
+  start_high = r2.ranges()[lateral][1]
+  # 3/10 = 0.30 >= max(0.15, min(0.50, 0.85 * 0.30 = 0.255)) => expands!
+  for i in range(10):
+    r2.record(lateral, adr.UPPER, 1 if i < 3 else 0)
+  np.testing.assert_allclose(r2.ranges()[lateral][1], start_high + step)
+  # 1/10 = 0.10 <= min(0.15, 0.50 * 0.30 = 0.15) => shrinks back!
+  for i in range(10):
+    r2.record(lateral, adr.UPPER, 1 if i == 0 else 0)
+  np.testing.assert_allclose(r2.ranges()[lateral][1], start_high)
+
+
+def test_max_lead_prevents_first_mover_race():
+  """max_lead caps how far any scene parameter can expand ahead of the
+  lagging scene parameter in normalized progress, while excluding opponent."""
+  count = adr.shared_opponent_count()
+  count.value = 5
+  randomizer = _fresh(buffer_size=1, rule='absolute', low_threshold=0.2,
+                      high_threshold=0.4, max_lead=0.35, opponents=count)
+  formation = adr.PARAMETER_INDEX['formation']
+  opponent = adr.PARAMETER_INDEX[adr.OPPONENT]
+  # Try to expand formation 20 times while all other params stay at start.
+  for _ in range(20):
+    randomizer.record(formation, adr.UPPER, 1)
+  form_p = adr.PARAMETERS[formation]
+  form_span = form_p.maximum - form_p.minimum
+  form_prog = (randomizer.ranges()[formation][1] - randomizer.ranges()[formation][0]) / form_span
+  # Must stop once normalized progress exceeds min_progress + 0.35 (<= 0.35 + one step).
+  assert form_prog <= 0.35 + form_p.step / form_span + 1e-9, form_prog
+  # Opponent is excluded from scene frontier pacing and can expand freely.
+  for _ in range(10):
+    randomizer.record(opponent, adr.UPPER, 1)
+  assert randomizer.ranges()[opponent][1] >= 4.0
+  # Advancing all lagging scene parameters unlocks formation again.
+  for idx, p in enumerate(adr.PARAMETERS):
+    if p.name != adr.OPPONENT and idx != formation:
+      for _ in range(20):
+        randomizer.record(idx, adr.LOWER, 1)
+        randomizer.record(idx, adr.UPPER, 1)
+  before = randomizer.ranges()[formation][1]
+  randomizer.record(formation, adr.UPPER, 1)
+  assert randomizer.ranges()[formation][1] > before
+
+
 if __name__ == '__main__':
   for test_name, test in sorted(globals().items()):
     if test_name.startswith('test_'):

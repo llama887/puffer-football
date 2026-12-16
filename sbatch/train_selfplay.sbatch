@@ -21,7 +21,27 @@ set -euo pipefail
 # Paths follow whoever submits: the repo is the submit directory and runs go
 # under /scratch/$USER/experiments.  Each one can be overridden.
 REPO=${REPO:-${SLURM_SUBMIT_DIR:-$PWD}}
-ENV_PREFIX=${ENV_PREFIX:-$REPO/.venv}
+# The interpreter: ENV_PREFIX when given, else the repo's own .venv, else the
+# canonical checkout's.  A copied snapshot or a worktree has no .venv of its
+# own: the 15 Nov resume jobs were submitted from one, defaulted to its
+# missing .venv and all six died 3 s in.  A given ENV_PREFIX that has no
+# bin/python is an error, never a reason to fall back.
+CANONICAL_ENV_PREFIX=/scratch/$USER/repos/football/.venv
+if [[ -z ${ENV_PREFIX:-} ]]; then
+  for candidate in "$REPO/.venv" "$CANONICAL_ENV_PREFIX"; do
+    if [[ -x $candidate/bin/python ]]; then
+      ENV_PREFIX=$candidate
+      break
+    fi
+  done
+fi
+if [[ -z ${ENV_PREFIX:-} || ! -x $ENV_PREFIX/bin/python ]]; then
+  echo "No interpreter: ENV_PREFIX=${ENV_PREFIX:-(unset)}; neither" \
+    "$REPO/.venv nor $CANONICAL_ENV_PREFIX has bin/python." \
+    "Run: bash scripts/setup_uv_hpc.sh" >&2
+  exit 1
+fi
+echo "ENV_PREFIX=$ENV_PREFIX"
 TOOLCHAIN_PREFIX=${TOOLCHAIN_PREFIX:-/scratch/$USER/.conda/envs/football-fast}
 EXPERIMENTS_DIR=${EXPERIMENTS_DIR:-/scratch/$USER/experiments}
 if [[ -z ${PUFFER_SOCCER:-} ]]; then
@@ -36,6 +56,8 @@ PUFFER_SOCCER=${PUFFER_SOCCER:-/scratch/$USER/Puffer-Soccer}
 # NUM_WORKERS env workers (one env each by default) make the PPO batch, so
 # keep it at 46 (a 48-CPU node's default) when a smaller node, such as
 # h100_tandon's 32-CPU limit, should run the same batch oversubscribed.
+# Preflight (an argument-only CPU job) and training must also play the same
+# number of matches; set it when they run with different CPU counts.
 NUM_WORKERS=${NUM_WORKERS:-$((SLURM_CPUS_PER_TASK - 2))}
 
 # Single-seed results on this task are not reliable: seeds of the same
@@ -67,6 +89,7 @@ LEARNING_RATE=${LEARNING_RATE:-0.000543}
 PAST_KL_COEF=${PAST_KL_COEF:-0.1}
 UNIFORM_KL_BASE_COEF=${UNIFORM_KL_BASE_COEF:-0.05}
 UNIFORM_KL_POWER=${UNIFORM_KL_POWER:-0.3}
+UNIFORM_KL_MIN_COEF=${UNIFORM_KL_MIN_COEF:-0}
 ENT_COEF=${ENT_COEF:-0}
 VF_COEF=${VF_COEF:-0.428}
 CLIP_COEF=${CLIP_COEF:-0.132}
@@ -111,6 +134,14 @@ POSSESSION_POTENTIAL=${POSSESSION_POTENTIAL:-0}
 # ADR_PATIENCE above 0, after that many tallies without a significant gain);
 # 'absolute' moves it when
 # it crosses ADR_LOW_THRESHOLD / ADR_HIGH_THRESHOLD.
+# ADR_PROBE_OPPONENT=newest (with ADR_PROBE_DEFENCE=pool): every probe is
+# defended by the newest pool snapshot instead of one drawn from the ADR
+# opponent range, which is then never probed; 'range' draws it.
+# ADR_PROBE_OPPONENT=oldest (the default since 2026-11-26): probes of every
+# other setting are defended by the oldest snapshot in the opponent range;
+# the opponent setting is still probed.  Against a pool-range snapshot
+# every scene edge tallied 20-40% and ball_lateral stalled at +-0.24; with
+# oldest it reached the full +-0.36 without the benchmark dropping (wave 3).
 # ADR_START_FULL=ball_lateral (comma-separated) starts those settings at
 # their full valid range instead of their start range.
 # ADR_MIRROR=ball_lateral: that setting's two edges share one probe tally and
@@ -124,13 +155,16 @@ POSSESSION_POTENTIAL=${POSSESSION_POTENTIAL:-0}
 # the engine's single-step press, ~0.15 of full power; 5 = ~0.63;
 # gfootball/env/kick_hold.py).  WIDE_PRACTICE_FRACTION=f: that share of
 # training episodes draws ball_lateral over +-1.6 one-kick reaches, so balls a
-# single kick cannot score from are practised.
+# single kick cannot score from are practised; WIDE_PRACTICE_WIDTH=w (above 0)
+# draws it over +-w instead (0.36: ball_lateral's whole valid range).
 # MATCH_FRACTION=f plays that share of training (non-probe) episodes as a
 # full self-play match from the kick-off, MATCH_STEPS (600) steps long, with
 # set pieces and kick-offs after goals (adr.MATCH); infos report match_*.
 # FOUL_REWARD=r: a scene ending in a foul pays the fouled team r (a penalty)
 # or r * its ball potential at the spot (a free kick after the other team's
 # slide), and charges the fouling team as much; 0 (default) leaves fouls free.
+# PENALTY_VALUE=p pays the attack p for a penalty only (and charges the
+# defence); set one of the two, not both.
 # POWER_KICKS=1 adds four power-kick actions (full-power kicks) next to the
 # default quick ones, 23 actions instead of 19.
 POWER_KICK_ARGS=(--no-power-kicks)
@@ -140,26 +174,47 @@ fi
 # DIRECTIONS=16 adds a direction between every two of the default eight
 # (22.5 degrees apart, 8 more actions).  The engine has to be built with
 # them: ENGINE_DIR names the directory holding that gfootball_engine, put
-# ahead of the repo's on PYTHONPATH.
-ADR_ARGS=("${POWER_KICK_ARGS[@]}"
+# ahead of the repo's on PYTHONPATH.  DIRECTIONS=32, 48 or 64 (factored
+# actions only) put more between those (11.25, 7.5 or 5.625 degrees apart),
+# so kicks can be aimed between the 16; the engine also needs direction
+# angles (game_direction_angle in game_env.cpp).
+# FACTORED_ACTIONS=1 makes each action a (direction, button) pair pressed in
+# one step, so kicks are aimed in the step they are made; the policy scores
+# directions and buttons separately.  DIRECTION_HARMONICS=M (with it) scores
+# the directions as an order-M Fourier series over their angles.
+FACTORED_ARGS=(--no-factored-actions)
+if [[ ${FACTORED_ACTIONS:-0} == 1 ]]; then
+  FACTORED_ARGS=(--factored-actions
+                 --direction-harmonics "${DIRECTION_HARMONICS:-0}")
+fi
+ADR_ARGS=("${POWER_KICK_ARGS[@]}" "${FACTORED_ARGS[@]}"
           --directions "${DIRECTIONS:-8}"
           --kick-hold-steps "${KICK_HOLD_STEPS:-1}"
           --wide-practice-fraction "${WIDE_PRACTICE_FRACTION:-0}"
           --match-fraction "${MATCH_FRACTION:-0}"
           --match-steps "${MATCH_STEPS:-600}"
           --foul-reward "${FOUL_REWARD:-0}"
+          --wide-practice-width "${WIDE_PRACTICE_WIDTH:-0}"
           --lateral-scaling "${LATERAL_SCALING:-absolute}"
           --adr-probe-fraction "${ADR_PROBE_FRACTION:-0.2}"
           --adr-buffer-size "${ADR_BUFFER_SIZE:-256}"
           --adr-low-threshold "${ADR_LOW_THRESHOLD:-0.3}"
           --adr-high-threshold "${ADR_HIGH_THRESHOLD:-0.6}"
           --adr-rule "${ADR_RULE:-relative}"
+          --adr-high-ratio "${ADR_HIGH_RATIO:-0.85}"
+          --adr-low-ratio "${ADR_LOW_RATIO:-0.50}"
+          --adr-max-lead "${ADR_MAX_LEAD:-0}"
+          --penalty-value "${PENALTY_VALUE:-0}"
+          --fsp-defence-fraction "${FSP_DEFENCE_FRACTION:-0}"
+          --fsp-defence-recency "${FSP_DEFENCE_RECENCY:-1.0}"
+          --fsp-defence-min-snapshots "${FSP_DEFENCE_MIN_SNAPSHOTS:-1}"
           --adr-significance "${ADR_SIGNIFICANCE:-0.05}"
           --adr-min-improvement "${ADR_MIN_IMPROVEMENT:-0.15}"
           --adr-patience "${ADR_PATIENCE:-0}"
           --adr-start-full "${ADR_START_FULL:-}"
           --adr-mirror "${ADR_MIRROR:-}"
           --adr-probe-defence "${ADR_PROBE_DEFENCE:-bot}"
+          --adr-probe-opponent "${ADR_PROBE_OPPONENT:-oldest}"
           --adr-probe-refresh-interval "${ADR_PROBE_REFRESH_INTERVAL:-1000}"
           --adr-probe-refresh-margin "${ADR_PROBE_REFRESH_MARGIN:-0.1}"
           --opponent-snapshot-interval "${OPPONENT_SNAPSHOT_INTERVAL:-1000}"
@@ -170,12 +225,70 @@ ADR_ARGS=("${POWER_KICK_ARGS[@]}"
           --bot-toothless-checks "${BOT_TOOTHLESS_CHECKS:-2}"
           --bot-minimum-idle-rate "${BOT_MINIMUM_IDLE_RATE:-0.15}")
 # TOUCH_REWARD pays an agent for gaining the ball, at most once per episode,
-# annealed linearly to 0 at TOUCH_REWARD_ANNEAL_END of the run; 0 is off.
+# annealed linearly to TOUCH_REWARD_FLOOR (default 0) at
+# TOUCH_REWARD_ANNEAL_END of the run; 0 is off.  TOUCH_REWARD_TEAM=attack
+# pays the attacking team only (default both).
 # DEAD_BALL_TOUCHES=k (with TOUCH_REWARD) pays up to k more touches per agent
 # per episode, each for gaining a dead ball (loose and still for 1 s).
+# KEEPER_WAITS=1 holds the defending keeper idle, its row hidden from
+# training, in loose-ball races (probes too) until an outfield player first
+# has the ball.  It was the default from the 2026-11-23 screens to this
+# branch: the attack learned never to own the ball and to shoot past the
+# frozen keeper (2026-11-28 replay: 65-77% of self-play goals of
+# keeper-waits-trained policies came while it was still frozen), and its
+# defences conceded more against a live keeper.  Off by default here.
+KEEPER_ARGS=(--no-keeper-waits)
+if [[ ${KEEPER_WAITS:-0} == 1 ]]; then
+  KEEPER_ARGS=(--keeper-waits)
+fi
+# KEEPER_MARGIN=m (default 0.10; set it empty to turn it off): training
+# scenes (probes too) count the defending keeper in the race for a loose
+# ball.  The keeper stays on its goal line and plays normally; the nearest
+# attacker starts at least m nearer the ball than the keeper.  Evaluation
+# scenes are unchanged.
+# ADR_HEAD_START_MIN=h (default 0.10; empty: off) raises
+# defender_head_start's lower limit to h, so in every training race the
+# attack starts at least h nearer the ball than the nearest outfield
+# defender.
+# 0.10 from the 2026-11-29 check (self-play of the 4.0B checkpoints on their
+# own ranges, keeper live, 384 episodes per margin): the keeper reached the
+# loose ball first in 19% of races without the margin, 6% at 0.05, 4% at
+# 0.10 and 0.20; 0.20 turned 15% of races into a carrier at the ball, 0.10
+# 2%.
+KEEPER_MARGIN=${KEEPER_MARGIN-0.10}
+ADR_HEAD_START_MIN=${ADR_HEAD_START_MIN-0.10}
+if [[ -n $KEEPER_MARGIN ]]; then
+  KEEPER_ARGS+=(--keeper-margin "$KEEPER_MARGIN")
+fi
+if [[ -n $ADR_HEAD_START_MIN ]]; then
+  KEEPER_ARGS+=(--adr-head-start-min "$ADR_HEAD_START_MIN")
+fi
 TOUCH_ARGS=(--touch-reward "${TOUCH_REWARD:-0}"
             --touch-reward-anneal-end "${TOUCH_REWARD_ANNEAL_END:-0.8}"
-            --dead-ball-touches "${DEAD_BALL_TOUCHES:-0}")
+            --dead-ball-touches "${DEAD_BALL_TOUCHES:-0}"
+            --touch-reward-floor "${TOUCH_REWARD_FLOOR:-0}"
+            --touch-reward-team "${TOUCH_REWARD_TEAM:-both}")
+# PITCH_SCALE_LADDER=0.35:0.55:0.75:1 (colons or commas; a colon survives
+# sbatch --export) trains on a pitch that grows through those sizes
+# (fractions of the full-size pitch, gfootball/env/pitch.py)
+# between PITCH_SCALE_START and PITCH_SCALE_END of the run (shares of
+# TOTAL_TIMESTEPS, default 0 and 0.65) and then stays at the last one, which
+# should be 1; evaluation is always on the full-size pitch.  Unset (the
+# default): full size throughout, the env built exactly as before.  Needs an
+# engine built with pitch scaling (ENGINE_DIR).
+PITCH_ARGS=()
+if [[ -n ${PITCH_SCALE_LADDER:-} ]]; then
+  PITCH_ARGS=(--pitch-scale-ladder "$PITCH_SCALE_LADDER"
+              --pitch-scale-start "${PITCH_SCALE_START:-0}"
+              --pitch-scale-end "${PITCH_SCALE_END:-0.65}")
+fi
+# RESUME_STATE carries on an earlier run from one of its checkpoints (see
+# load_resume_state in train_puffer.py); a literal {task} in it becomes the
+# array task index, so one array resumes one earlier run per seed.
+RESUME_ARGS=()
+if [[ -n ${RESUME_STATE:-} ]]; then
+  RESUME_ARGS=(--resume-state "${RESUME_STATE//\{task\}/${SLURM_ARRAY_TASK_ID:-0}}")
+fi
 # FETCH_REWARD plays the fetch drill instead of ADR scenes (FETCH_REWARDS in
 # gfootball/env/puffer_env.py); empty trains normally.
 FETCH_ARGS=()
@@ -187,19 +300,27 @@ fi
 # its start value out to that share of the way to its limits); empty
 # disables.
 EVALUATION_INTERVAL=${EVALUATION_INTERVAL:-100}
+# EVALUATION_PLAY_INTERVAL: play those matches only every that many epochs
+# (a multiple of EVALUATION_INTERVAL; empty = every evaluation epoch).  The
+# ADR line is still logged every EVALUATION_INTERVAL.  Training waits while
+# they play (about 45 s each in the 48-direction pool runs, a fifth of a
+# 600M-step screen at EVALUATION_INTERVAL=500).
+EVALUATION_PLAY_INTERVAL=${EVALUATION_PLAY_INTERVAL:-0}
 EVALUATION_DIFFICULTIES=${EVALUATION_DIFFICULTIES-0.25,0.5,1.0}
 EVALUATION_EPISODES=${EVALUATION_EPISODES:-64}
 EVALUATION_WORKERS=${EVALUATION_WORKERS:-$NUM_WORKERS}
-# Optimizer steps per rollout.  Each step trains on the whole rollout (one
-# segment per agent, ~0.6 GB on the GPU at 46 matches), so there is no
-# minibatch size to set.
+# Optimizer passes and minibatches per rollout (UPDATE_EPOCHS * NUM_MINIBATCHES
+# optimizer steps per rollout).
 UPDATE_EPOCHS=${UPDATE_EPOCHS:-3}
+NUM_MINIBATCHES=${NUM_MINIBATCHES:-1}
 BPTT_HORIZON=${BPTT_HORIZON:-32}
 HIDDEN_SIZE=${HIDDEN_SIZE:-256}
+ENTITY_WIDTH=${ENTITY_WIDTH:-64}
 # OBSERVATION=entities: egocentric offsets to players, ball, goals and
 # touchlines, ball owner, keepers, offside, sticky buttons and steps left
 # (gfootball/env/entity_observation.py);
-# NETWORK=transformer runs attention over its players and ball (needs it).
+# NETWORK=transformer runs legacy attention; NETWORK=entity runs
+# EntityEncoderV2 (raw bearings, role embeddings, pooled teammate/opponent).
 OBSERVATION=${OBSERVATION:-entities}
 NETWORK=${NETWORK:-transformer}
 FRAME_STACK=${FRAME_STACK:-1}
@@ -269,32 +390,95 @@ if [[ ${CARRY_LSTM_MEMORY:-0} == 1 ]]; then
   MEMORY_ARGS=(--carry-lstm-memory)
 fi
 
-mkdir -p "$RUN_ROOT/checkpoints" "$REPO/sbatch/logs"
+TRAIN_ARGS=(
+  "${ANNEAL_LR_ARGS[@]}"
+  --device cuda
+  --num-workers "$NUM_WORKERS"
+  --envs-per-worker "$ENVS_PER_WORKER"
+  "${OVERLAP_ARGS[@]}"
+  "${GRAPH_ARGS[@]}"
+  "${GPU_FILLER_ARGS[@]}"
+  "${COMPILE_ARGS[@]}"
+  --log-interval-seconds "$LOG_INTERVAL_SECONDS"
+  --frame-stack "$FRAME_STACK"
+  --hidden-size "$HIDDEN_SIZE"
+  --entity-width "$ENTITY_WIDTH"
+  --observation "$OBSERVATION"
+  --network "$NETWORK"
+  --learning-rate "$LEARNING_RATE"
+  --ent-coef "$ENT_COEF"
+  --past-kl-coef "$PAST_KL_COEF"
+  --uniform-kl-base-coef "$UNIFORM_KL_BASE_COEF"
+  --uniform-kl-power "$UNIFORM_KL_POWER"
+  --uniform-kl-min-coef "$UNIFORM_KL_MIN_COEF"
+  --vf-coef "$VF_COEF"
+  --clip-coef "$CLIP_COEF"
+  --gamma "$GAMMA"
+  --ball-potential "$BALL_POTENTIAL"
+  --player-potential "$PLAYER_POTENTIAL"
+  --player-potential-fade-speed "$PLAYER_POTENTIAL_FADE_SPEED"
+  --possession-potential "$POSSESSION_POTENTIAL"
+  "${ADR_ARGS[@]}"
+  "${FETCH_ARGS[@]}"
+  "${TOUCH_ARGS[@]}"
+  "${PITCH_ARGS[@]}"
+  "${KEEPER_ARGS[@]}"
+  "${RESUME_ARGS[@]}"
+  --evaluation-interval "$EVALUATION_INTERVAL"
+  --evaluation-play-interval "$EVALUATION_PLAY_INTERVAL"
+  --evaluation-difficulties "$EVALUATION_DIFFICULTIES"
+  --evaluation-episodes "$EVALUATION_EPISODES"
+  --evaluation-workers "$EVALUATION_WORKERS"
+  --gae-lambda "$GAE_LAMBDA"
+  --update-epochs "$UPDATE_EPOCHS"
+  --num-minibatches "$NUM_MINIBATCHES"
+  --bptt-horizon "$BPTT_HORIZON"
+  "${MEMORY_ARGS[@]}"
+  --seed "$SEED"
+  "${FROZEN_DEFENCE_ARGS[@]}"
+  --total-timesteps "$TOTAL_TIMESTEPS"
+  --wandb
+  --wandb-project google-football-fast-rl
+  --wandb-group "$WANDB_GROUP"
+  ${WANDB_TAG:+--wandb-tag "$WANDB_TAG"}
+  --data-dir "$RUN_ROOT/checkpoints"
+)
 
 module purge
-if [ ! -x "$ENV_PREFIX/bin/python" ]; then
-  echo "Missing $ENV_PREFIX. Run: bash scripts/setup_uv_hpc.sh" >&2
-  exit 1
-fi
 export PATH="$ENV_PREFIX/bin:$PATH"
 export LD_LIBRARY_PATH="$TOOLCHAIN_PREFIX/lib:$ENV_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTHONPATH="${ENGINE_DIR:+$ENGINE_DIR:}$REPO:$REPO/third_party"
 export GFOOTBALL_DATA_DIR="$REPO/third_party/gfootball_engine/data"
-# Every engine reset re-reads animations, meshes and bitmaps from the data
-# dir.  From /scratch that is ~280 ms per reset with multi-second stragglers
-# when 30 workers reset at once; from node-local memory it is ~28 ms.
-if [[ ${LOCAL_GAME_DATA:-1} == 1 ]]; then
-  LOCAL_DATA=/dev/shm/gfootball-data-${SLURM_JOB_ID}
-  mkdir -p "$LOCAL_DATA"
-  cp -r "$GFOOTBALL_DATA_DIR/." "$LOCAL_DATA/"
-  export GFOOTBALL_DATA_DIR="$LOCAL_DATA"
-fi
 export GFOOTBALL_FONT="$REPO/third_party/fonts/AlegreyaSansSC-ExtraBold.ttf"
 export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 export NUMEXPR_NUM_THREADS=1
 export PYTHONUNBUFFERED=1
+# Fail in seconds rather than after the queue: scripts/preflight.py checks
+# the interpreter, the engine ENGINE_DIR names (a 48-direction angle press
+# when DIRECTIONS > 16) and RESUME_STATE's checkpoint and opponent pool, with
+# the trainer's own arguments.  PREFLIGHT=0 skips it; PREFLIGHT_ONLY=1 stops
+# after it (check a launch's settings in a CPU job, e.g.
+# `PREFLIGHT_ONLY=1 SLURM_CPUS_PER_TASK=8 bash sbatch/train_selfplay.sbatch`).
+if [[ ${PREFLIGHT:-1} != 0 ]]; then
+  "$ENV_PREFIX/bin/python" -u "$REPO/scripts/preflight.py" "${TRAIN_ARGS[@]}"
+fi
+if [[ ${PREFLIGHT_ONLY:-0} == 1 ]]; then
+  exit 0
+fi
+
+mkdir -p "$RUN_ROOT/checkpoints" "$REPO/sbatch/logs"
+# Every engine reset re-reads animations, meshes and bitmaps from the data
+# dir.  From /scratch that is ~280 ms per reset with multi-second stragglers
+# when 30 workers reset at once; from node-local memory it is ~28 ms.
+if [[ ${LOCAL_GAME_DATA:-1} == 1 ]]; then
+  # WANDB_TAG keeps two trainers that share a job from sharing a copy.
+  LOCAL_DATA=/dev/shm/gfootball-data-${SLURM_JOB_ID}${WANDB_TAG:+-$WANDB_TAG}
+  mkdir -p "$LOCAL_DATA"
+  cp -r "$GFOOTBALL_DATA_DIR/." "$LOCAL_DATA/"
+  export GFOOTBALL_DATA_DIR="$LOCAL_DATA"
+fi
 
 if [ -f "$PUFFER_SOCCER/.env" ]; then
   set -a
@@ -318,48 +502,4 @@ trap cleanup EXIT
 nvidia-smi
 
 cd "$RUN_ROOT"
-"$ENV_PREFIX/bin/python" -u -m gfootball.examples.train_puffer \
-  "${ANNEAL_LR_ARGS[@]}" \
-  --device cuda \
-  --num-workers "$NUM_WORKERS" \
-  --envs-per-worker "$ENVS_PER_WORKER" \
-  "${OVERLAP_ARGS[@]}" \
-  "${GRAPH_ARGS[@]}" \
-  "${GPU_FILLER_ARGS[@]}" \
-  "${COMPILE_ARGS[@]}" \
-  --log-interval-seconds "$LOG_INTERVAL_SECONDS" \
-  --frame-stack "$FRAME_STACK" \
-  --hidden-size "$HIDDEN_SIZE" \
-  --observation "$OBSERVATION" \
-  --network "$NETWORK" \
-  --learning-rate "$LEARNING_RATE" \
-  --ent-coef "$ENT_COEF" \
-  --past-kl-coef "$PAST_KL_COEF" \
-  --uniform-kl-base-coef "$UNIFORM_KL_BASE_COEF" \
-  --uniform-kl-power "$UNIFORM_KL_POWER" \
-  --vf-coef "$VF_COEF" \
-  --clip-coef "$CLIP_COEF" \
-  --gamma "$GAMMA" \
-  --ball-potential "$BALL_POTENTIAL" \
-  --player-potential "$PLAYER_POTENTIAL" \
-  --player-potential-fade-speed "$PLAYER_POTENTIAL_FADE_SPEED" \
-  --possession-potential "$POSSESSION_POTENTIAL" \
-  "${ADR_ARGS[@]}" \
-  "${FETCH_ARGS[@]}" \
-  "${TOUCH_ARGS[@]}" \
-  --evaluation-interval "$EVALUATION_INTERVAL" \
-  --evaluation-difficulties "$EVALUATION_DIFFICULTIES" \
-  --evaluation-episodes "$EVALUATION_EPISODES" \
-  --evaluation-workers "$EVALUATION_WORKERS" \
-  --gae-lambda "$GAE_LAMBDA" \
-  --update-epochs "$UPDATE_EPOCHS" \
-  --bptt-horizon "$BPTT_HORIZON" \
-  "${MEMORY_ARGS[@]}" \
-  --seed "$SEED" \
-  "${FROZEN_DEFENCE_ARGS[@]}" \
-  --total-timesteps "$TOTAL_TIMESTEPS" \
-  --wandb \
-  --wandb-project google-football-fast-rl \
-  --wandb-group "$WANDB_GROUP" \
-  ${WANDB_TAG:+--wandb-tag "$WANDB_TAG"} \
-  --data-dir "$RUN_ROOT/checkpoints"
+"$ENV_PREFIX/bin/python" -u -m gfootball.examples.train_puffer "${TRAIN_ARGS[@]}"

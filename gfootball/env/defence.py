@@ -84,6 +84,16 @@ class Defence:
     elif self._player is not None:
       self._player.clear(0)
 
+  @property
+  def layout(self):
+    """The kick_hold.ActionLayout of the actions `act` returns: random and
+    idle play `action_count` flat actions, a snapshot its own head's (so a
+    factored snapshot's actions can be split into direction and button)."""
+    from gfootball.env import kick_hold
+    if self._spec in (RANDOM, IDLE):
+      return kick_hold.layout(self._action_count)
+    return kick_hold.layout(self._load().policy.action_count)
+
   def act(self, rows, frames):
     """Actions for the side's 11 agents.
 

@@ -255,6 +255,7 @@ set(CORE_HEADERS
    src/cmake/backtrace.h
    src/cmake/file.h
    src/gamedefines.hpp
+   src/pitch.hpp
    src/utils.hpp
    src/main.hpp
    src/gametask.hpp

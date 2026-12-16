@@ -498,6 +498,7 @@ Team *Match::GetBestPossessionTeam() {
 
 void Match::UpdateIngameCamera() {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
   // camera
 
   float fov = 0.0f;
@@ -523,8 +524,8 @@ void Match::UpdateIngameCamera() {
 
   ballPos.coords[2] *= 0.1f;
 
-  float maxW = pitchHalfW * 0.84f * (1.0 / (zoom + 0.01f));// * (height * 0.75f + 0.25f);
-  float maxH = pitchHalfH * 0.60f * (1.0 / (zoom + 0.01f)) * (height * 0.75f + 0.25f); // 0.52f
+  float maxW = pitch.halfW * 0.84f * (1.0 / (zoom + 0.01f));// * (height * 0.75f + 0.25f);
+  float maxH = pitch.halfH * 0.60f * (1.0 / (zoom + 0.01f)) * (height * 0.75f + 0.25f); // 0.52f
   if (fabs(ballPos.coords[0]) > maxW) ballPos.coords[0] = maxW * signSide(ballPos.coords[0]);
   if (fabs(ballPos.coords[1]) > maxH) ballPos.coords[1] = maxH * signSide(ballPos.coords[1]);
 
@@ -578,7 +579,7 @@ void Match::UpdateIngameCamera() {
       float distRot = average.coords[1] / 800.0f;
 
       cameraOrientation.SetAngleAxis(distRot + (0.42f - height * 0.01f) * pi, Vector3(1, 0, 0));
-      cameraNodeOrientation.SetAngleAxis((-average.coords[0] / pitchHalfW) * (1.0f - angleFac) * 0.25f * pi * 1.24f, Vector3(0, 0, 1));
+      cameraNodeOrientation.SetAngleAxis((-average.coords[0] / pitch.halfW) * (1.0f - angleFac) * 0.25f * pi * 1.24f, Vector3(0, 0, 1));
       cameraNodePosition =
           average * Vector3(1.0f * (1.0f - _default_CameraAngleFactor * 0.2f) *
                                 (1.0f - _default_CameraZoom * 0.3f),
@@ -1120,21 +1121,22 @@ boost::intrusive_ptr<Node> Match::GetDynamicNode() {
 
 bool Match::CheckForGoal(signed int side, const Vector3 &previousBallPos) {
   DO_VALIDATION;
-  if (fabs(ball->Predict(10).coords[0]) < pitchHalfW - 1.0) return false;
+  const Pitch &pitch = GetPitch();
+  if (fabs(ball->Predict(10).coords[0]) < pitch.halfW - 1.0) return false;
 
   Line line;
   line.SetVertex(0, previousBallPos);
   line.SetVertex(1, ball->Predict(0));
 
   Triangle goal1;
-  goal1.SetVertex(0, Vector3((pitchHalfW + lineHalfW + 0.11f) * side, 3.7f, 0));
-  goal1.SetVertex(1, Vector3((pitchHalfW + lineHalfW + 0.11f) * side, -3.7f, 0));
-  goal1.SetVertex(2, Vector3((pitchHalfW + lineHalfW + 0.11f) * side, 3.7f, 2.5f));
+  goal1.SetVertex(0, Vector3((pitch.halfW + lineHalfW + 0.11f) * side, 3.7f, 0));
+  goal1.SetVertex(1, Vector3((pitch.halfW + lineHalfW + 0.11f) * side, -3.7f, 0));
+  goal1.SetVertex(2, Vector3((pitch.halfW + lineHalfW + 0.11f) * side, 3.7f, 2.5f));
   goal1.SetNormals(Vector3(-side, 0, 0));
   Triangle goal2;
-  goal2.SetVertex(0, Vector3((pitchHalfW + lineHalfW + 0.11f) * side, -3.7f, 0));
-  goal2.SetVertex(1, Vector3((pitchHalfW + lineHalfW + 0.11f) * side, -3.7f, 2.5f));
-  goal2.SetVertex(2, Vector3((pitchHalfW + lineHalfW + 0.11f) * side, 3.7f, 2.5f));
+  goal2.SetVertex(0, Vector3((pitch.halfW + lineHalfW + 0.11f) * side, -3.7f, 0));
+  goal2.SetVertex(1, Vector3((pitch.halfW + lineHalfW + 0.11f) * side, -3.7f, 2.5f));
+  goal2.SetVertex(2, Vector3((pitch.halfW + lineHalfW + 0.11f) * side, 3.7f, 2.5f));
   goal2.SetNormals(Vector3(-side, 0, 0));
 
   Vector3 intersectVec;
@@ -1145,7 +1147,7 @@ bool Match::CheckForGoal(signed int side, const Vector3 &previousBallPos) {
   // extra check: ball could have gone 'in' via the side netting, if line begin
   // == inside pitch, but outside of post, and line end == in goal. disallow!
   if (fabs(previousBallPos.coords[1]) > 3.7 &&
-      fabs(previousBallPos.coords[0]) > pitchHalfW - lineHalfW - 0.11) {
+      fabs(previousBallPos.coords[0]) > pitch.halfW - lineHalfW - 0.11) {
     DO_VALIDATION;
     return false;
   }
@@ -1746,9 +1748,32 @@ int Match::GetReplaySize_ms() {
 
 void Match::PrepareGoalNetting() {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   // collect vertices into nettingMeshes[0..1]
   std::vector < MaterializedTriangleMesh > &triangleMesh = boost::static_pointer_cast<Geometry>(GetContext().goalsNode->GetObject("goals"))->GetGeometryData()->GetResource()->GetTriangleMeshesRef();
+
+  // The goals of the model stand on the goal lines of the full-size pitch.
+  // On another pitch they move to its goal lines, each from where the model
+  // has it (goalsModelX, kept from the first time), so going back to full
+  // size restores the model exactly.  An engine that only ever plays full
+  // size never touches it.
+  std::vector<float> &modelX = GetContext().goalsModelX;
+  if (!pitch.IsFullSize() || !modelX.empty()) {
+    bool first = modelX.empty();
+    float shift = fullPitchHalfW - pitch.halfW;
+    unsigned int vertex = 0;
+    for (unsigned int m = 0; m < triangleMesh.size(); m++) {
+      for (int i = 0; i < triangleMesh.at(m).verticesDataSize /
+                              GetTriangleMeshElementCount();
+           i += 3) {
+        if (first) modelX.push_back(triangleMesh.at(m).vertices[i + 0]);
+        float x = modelX.at(vertex++);
+        triangleMesh.at(m).vertices[i + 0] = (x < 0) ? x + shift : x - shift;
+      }
+    }
+    boost::static_pointer_cast<Geometry>(GetContext().goalsNode->GetObject("goals"))->OnUpdateGeometryData(false);
+  }
 
   for (unsigned int m = 0; m < triangleMesh.size(); m++) {
     DO_VALIDATION;
@@ -1757,8 +1782,8 @@ void Match::PrepareGoalNetting() {
          i += 3) {
       DO_VALIDATION;
       int goalID = -1;
-      if (triangleMesh.at(m).vertices[i + 0] < -pitchHalfW - 0.06f) goalID = 0; // don't catch woodwork, only netting.. DIRTY HAXX
-      if (triangleMesh.at(m).vertices[i + 0] >  pitchHalfW + 0.06f) goalID = 1;
+      if (triangleMesh.at(m).vertices[i + 0] < -pitch.halfW - 0.06f) goalID = 0; // don't catch woodwork, only netting.. DIRTY HAXX
+      if (triangleMesh.at(m).vertices[i + 0] >  pitch.halfW + 0.06f) goalID = 1;
       if (goalID >= 0) {
         DO_VALIDATION;
         nettingMeshesSrc[goalID].push_back(Vector3(triangleMesh.at(m).vertices[i + 0], triangleMesh.at(m).vertices[i + 1], triangleMesh.at(m).vertices[i + 2]));
@@ -1770,6 +1795,7 @@ void Match::PrepareGoalNetting() {
 
 void Match::UpdateGoalNetting(bool ballTouchesNet) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   nettingHasChanged = false;
   int sideID = (ball->GetBallGeom()->GetPosition().coords[0] < 0) ? 0 : 1;
@@ -1802,7 +1828,7 @@ void Match::UpdateGoalNetting(bool ballTouchesNet) {
                 0.0f, 1.0f),
           1.5f);
       // net is stuck to woodwork so lay off there
-      float woodworkTensionBiasInv = clamp((fabs(ball->GetBallGeom()->GetPosition().coords[0]) - pitchHalfW) * 2.0f, 0.0f, 1.0f);
+      float woodworkTensionBiasInv = clamp((fabs(ball->GetBallGeom()->GetPosition().coords[0]) - pitch.halfW) * 2.0f, 0.0f, 1.0f);
       influenceBias *= woodworkTensionBiasInv;
       // http://www.wolframalpha.com/input/?i=sin%28x+*+pi+-+0.5+*+pi%29+*+0.5+%2B+0.5+from+x+%3D+0+to+1
       influenceBias = std::sin(influenceBias * pi - 0.5f * pi) * 0.5f + 0.5f;

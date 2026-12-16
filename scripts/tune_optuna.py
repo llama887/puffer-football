@@ -33,6 +33,12 @@ Every trial has its own seed (SEED_BASE + trial number), so the study's
 noise includes seed noise; re-run the best settings with several seeds
 before adopting them.
 
+A study can pin an experiment's own launcher settings for every trial
+(init --fixed KEY=VALUE, e.g. FACTORED_ACTIONS=1 DIRECTIONS=16), kept in
+the study so every worker uses them, and queue its own baselines first
+(init --baseline FILE) instead of BASELINE.  With FACTORED_ACTIONS=1 the
+direction harmonics (the policy's angle smoothing) join the search.
+
 This script only needs optuna and the standard library; the trainer runs in
 its own environment.  Actions: init (once), run (per array task), summarize.
 """
@@ -97,14 +103,18 @@ def load_study(study_dir, evaluations):
           interval_steps=5, n_min_trials=4))
 
 
-def suggest(trial):
+def suggest(trial, fixed=None):
   """Sample one full set of settings; the search space lives only here.
 
   Ranges sit around the launcher defaults (BASELINE).  The entropy bonus is
   not searched: KL(pi || uniform) = log(actions) - entropy, so the uniform
-  KL's weight and anneal already cover it (ENT_COEF stays 0).
+  KL's weight and anneal already cover it (ENT_COEF stays 0).  With
+  factored actions among the study's `fixed` settings, the direction
+  harmonics are searched too: 0 (each direction scored freely) up to the
+  largest order below directions / 2.
   """
-  return dict(
+  fixed = fixed or {}
+  params = dict(
       learning_rate=trial.suggest_float('learning_rate', 1.5e-4, 1.5e-3,
                                         log=True),
       gamma=trial.suggest_categorical('gamma', [0.99, 0.995, 0.997, 0.999]),
@@ -116,18 +126,37 @@ def suggest(trial):
       uniform_kl_base_coef=trial.suggest_float('uniform_kl_base_coef', 0.005,
                                                0.5, log=True),
       uniform_kl_power=trial.suggest_float('uniform_kl_power', 0.0, 0.5))
+  if fixed.get('FACTORED_ACTIONS') == '1':
+    directions = int(fixed.get('DIRECTIONS', 8))
+    params['direction_harmonics'] = trial.suggest_int(
+        'direction_harmonics', 0, (directions - 1) // 2)
+  return params
+
+
+# Launcher variables of the searched settings (suggest) and of the
+# fixed-opponent controls (trainer_environment); a study's --fixed settings
+# may not set these.
+SEARCHED_SETTINGS = ('LEARNING_RATE', 'GAMMA', 'GAE_LAMBDA', 'CLIP_COEF',
+                     'VF_COEF', 'UPDATE_EPOCHS', 'PAST_KL_COEF',
+                     'UNIFORM_KL_BASE_COEF', 'UNIFORM_KL_POWER',
+                     'DIRECTION_HARMONICS')
+CONTROL_SETTINGS = ('ENT_COEF', 'SEED', 'TOTAL_TIMESTEPS', 'ADR_PROBE_DEFENCE',
+                    'BOT_CHECK_INTERVAL', 'EVALUATION_INTERVAL',
+                    'EVALUATION_DIFFICULTIES', 'ANNEAL_LR')
 
 
 def trainer_environment(study_dir, params, seed, steps,
-                        evaluation_interval=EVALUATION_INTERVAL):
+                        evaluation_interval=EVALUATION_INTERVAL, fixed=None):
   """Translate sampled settings into the launcher's environment variables.
 
   Everything searched comes from `params`; the fixed-opponent controls are
   pinned here (bot held at 0.05, evaluation every `evaluation_interval`
-  epochs); the rest are the launcher's defaults.  The run's checkpoints go
-  under the study directory.
+  epochs); the study's `fixed` settings (strings, as the launcher reads
+  them) come next; the rest are the launcher's defaults.  The run's
+  checkpoints go under the study directory.
   """
-  settings = dict(
+  settings = dict(fixed or {})
+  settings.update(
       LEARNING_RATE=params['learning_rate'], GAMMA=params['gamma'],
       GAE_LAMBDA=params['gae_lambda'], CLIP_COEF=params['clip_coef'],
       VF_COEF=params['vf_coef'], UPDATE_EPOCHS=params['update_epochs'],
@@ -137,6 +166,8 @@ def trainer_environment(study_dir, params, seed, steps,
       SEED=seed, TOTAL_TIMESTEPS=steps, ADR_PROBE_DEFENCE='bot',
       BOT_CHECK_INTERVAL=0, EVALUATION_INTERVAL=evaluation_interval,
       EVALUATION_DIFFICULTIES=','.join(DIFFICULTIES), ANNEAL_LR=0)
+  if 'direction_harmonics' in params:
+    settings['DIRECTION_HARMONICS'] = params['direction_harmonics']
   environment = dict(os.environ, **{k: str(v) for k, v in settings.items()})
   environment.update(REPO=str(study_dir / 'repo'),
                      ENV_PREFIX=FOOTBALL_PYTHON_ENV,
@@ -173,11 +204,12 @@ def run_trial(study_dir, steps, evaluations, trainer,
   counts as a result.
   """
   study = load_study(study_dir, evaluations)
+  fixed = study.user_attrs.get('fixed', {})
   trial = study.ask()
-  params = suggest(trial)
+  params = suggest(trial, fixed)
   seed = SEED_BASE + trial.number
   settings, environment = trainer_environment(study_dir, params, seed, steps,
-                                              evaluation_interval)
+                                              evaluation_interval, fixed)
   environment['WANDB_TAG'] = 'trial-{}'.format(trial.number)
   print('OPTUNA_TRIAL ' + json.dumps(
       dict(number=trial.number, params=params, settings=settings)), flush=True)
@@ -254,12 +286,22 @@ def run_trial(study_dir, steps, evaluations, trainer,
     sys.exit(1)
 
 
-def init(study_dir):
-  """Create the shared study once and queue the launcher defaults first."""
+def init(study_dir, fixed=None, baselines=None):
+  """Create the shared study once, keep its `fixed` launcher settings
+  (KEY: value, used by every trial) and queue `baselines` (parameter dicts;
+  default: the launcher defaults, BASELINE) first."""
+  fixed = {key: str(value) for key, value in (fixed or {}).items()}
+  pinned = sorted(set(fixed) & set(SEARCHED_SETTINGS + CONTROL_SETTINGS))
+  if pinned:
+    raise ValueError('searched or fixed-opponent settings cannot be fixed: '
+                     '{}'.format(', '.join(pinned)))
   study = optuna.create_study(
       study_name=STUDY_NAME, storage=storage(study_dir), direction='maximize')
-  study.enqueue_trial(BASELINE)
-  print('created study {} in {}'.format(STUDY_NAME, study_dir))
+  study.set_user_attr('fixed', fixed)
+  for baseline in baselines or [BASELINE]:
+    study.enqueue_trial(baseline)
+  print('created study {} in {} (fixed: {})'.format(
+      STUDY_NAME, study_dir, json.dumps(fixed)))
 
 
 def summarize(study_dir):
@@ -307,13 +349,22 @@ def main():
   parser.add_argument('--evaluation-interval', type=int,
                       default=EVALUATION_INTERVAL,
                       help='epochs between evaluations (run)')
+  parser.add_argument('--fixed', nargs='*', default=[], metavar='KEY=VALUE',
+                      help='launcher settings every trial uses (init), e.g. '
+                           'FACTORED_ACTIONS=1 DIRECTIONS=16')
+  parser.add_argument('--baseline', type=Path, default=None,
+                      help='JSON file with a list of parameter dicts to '
+                           'queue first (init); default BASELINE')
   parser.add_argument('--trainer', default=None,
                       help='launcher script to run (run); default '
                            '<study>/repo/sbatch/train_selfplay.sbatch')
   args = parser.parse_args()
   study_dir = args.study.resolve()
   if args.action == 'init':
-    init(study_dir)
+    fixed = dict(setting.split('=', 1) for setting in args.fixed)
+    baselines = (json.loads(args.baseline.read_text())
+                 if args.baseline else None)
+    init(study_dir, fixed, baselines)
   elif args.action == 'run':
     if args.steps is None:
       parser.error('run needs --steps')

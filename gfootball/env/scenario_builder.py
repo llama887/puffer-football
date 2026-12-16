@@ -26,6 +26,8 @@ from absl import logging
 
 import gfootball_engine as libgame
 
+from gfootball.env import pitch
+
 Player = libgame.FormationEntry
 Role = libgame.e_PlayerRole
 Team = libgame.e_Team
@@ -60,6 +62,8 @@ class Scenario(object):
       logging.error('Loading scenario "%s" failed' % config['level'])
       logging.error(e)
       sys.exit(1)
+    if self._config._values.get(pitch.PITCH_SCALE) is not None:
+      self.SetPitchScale(*pitch.scales(self._config._values[pitch.PITCH_SCALE]))
     scenario.build_scenario(self)
     self.SetTeam(libgame.e_Team.e_Left)
     self._FakePlayersForEmptyTeam(self._scenario_cfg.left_team)
@@ -100,8 +104,10 @@ class Scenario(object):
     """Build player for the current scenario.
 
     Args:
-      x: x coordinate of the player in the range [-1, 1].
-      y: y coordinate of the player in the range [-0.42, 0.42].
+      x: x coordinate of the player in the range [-1, 1], relative to
+        the pitch: +-1 are its goal lines at any size (SetPitchScale).
+      y: y coordinate of the player in the range [-0.42, 0.42], relative
+        to the pitch: +-0.42 are its touchlines.
       role: Player's role in the game (goal keeper etc.).
       lazy: Computer doesn't perform any automatic actions for lazy player.
       controllable: Whether player can be controlled.
@@ -113,8 +119,32 @@ class Scenario(object):
       self._scenario_cfg.right_team.append(player)
 
   def SetBallPosition(self, ball_x, ball_y):
+    """Places the ball, in the same coordinates as AddPlayer: relative to
+    the pitch, whatever its size (SetPitchScale)."""
     self._scenario_cfg.ball_position[0] = ball_x
     self._scenario_cfg.ball_position[1] = ball_y
+
+  def SetPitchScale(self, length, width=None):
+    """Sets the size of the pitch as a fraction of the full-size one.
+
+    Args:
+      length: scale of the pitch length (x), in [pitch.SCALE_MIN, 1].
+      width: scale of the pitch width (y); None: the same as length.
+
+    The lines, the markings and where the teams stand scale with it; the
+    goal, the ball and the players keep their size (gfootball/env/
+    pitch.py).  The scenario's positions are relative to the pitch, so
+    they need no change.  The config value pitch.PITCH_SCALE sets this for
+    any scenario before it is built.
+    """
+    length, width = pitch.scales((length, length if width is None else width))
+    if pitch.SUPPORTED:
+      self._scenario_cfg.pitch_scale_x = length
+      self._scenario_cfg.pitch_scale_y = width
+
+  def PitchScale(self):
+    """The (length, width) scales of the pitch being built."""
+    return pitch.of(self._scenario_cfg)
 
   def EpisodeNumber(self):
     return self._config['episode_number']

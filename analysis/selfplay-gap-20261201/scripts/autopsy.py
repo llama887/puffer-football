@@ -78,7 +78,7 @@ def _worker(job):
 
   match = args.scene.startswith('match:')
   bot = bot_difficulty(args.defence)
-  directions, _ = snapshot_action_layout(args.checkpoint)
+  directions = snapshot_action_layout(args.checkpoint).directions
   options = {'action_set': 'default' if directions == 8 else 'directions16',
              'game_engine_random_seed': args.seed, 'fast_mode': True,
              'real_time': False}

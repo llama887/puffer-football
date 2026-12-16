@@ -183,6 +183,22 @@ if DIRECTION16_SUPPORTED:
       action_bottom_bottom_left, action_bottom_bottom_right,
       action_right_bottom_right]
 
+# Directions at any angle, for policies with more than 16 directions: an
+# engine built with them (game_env.cpp, game_direction_angle) takes
+# direction_angle + k as the direction k / DIRECTION_ANGLE_UNITS of a turn
+# counter-clockwise from right.  They are not actions of any action set: the
+# env presses them on the engine directly (puffer_env.press_engine_directions).
+DIRECTION_ANGLE_UNITS = 5760
+DIRECTION_ANGLES_SUPPORTED = hasattr(e_BackendAction, "direction_angle")
+
+
+def direction_angle_action(turns):
+  """The engine action that holds the direction `turns` of a turn
+  counter-clockwise from right (a whole number of DIRECTION_ANGLE_UNITS)."""
+  units = int(round(turns * DIRECTION_ANGLE_UNITS)) % DIRECTION_ANGLE_UNITS
+  return int(e_BackendAction.direction_angle) + units
+
+
 reverse_action_mapping = {
     action_long_pass: action_release_long_pass,
     action_high_pass: action_release_high_pass,

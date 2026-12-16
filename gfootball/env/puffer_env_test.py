@@ -19,15 +19,15 @@ from gfootball.env.puffer_policy import FootballPolicy, save_policy_snapshot
 START = {parameter.name: parameter.start for parameter in adr.PARAMETERS}
 
 
-def _scene_config(seed=0, values=None):
+def _scene_config(seed=0, values=None, **options):
   """A config whose scenario builds ADR scenes from `values` (default: the
-  start values)."""
-  return config.Config({
+  start values), with any further config `options`."""
+  return config.Config(dict({
       'level': adr.SCENARIO,
       adr.VALUES: dict(values or START),
       'game_engine_random_seed': seed,
       'players': ['agent:left_players=11,right_players=11'],
-  })
+  }, **options))
 
 
 def _blocker_world_offsets(cfg, count):
@@ -374,6 +374,21 @@ class PufferEnvTest(absltest.TestCase):
       self.assertEqual(env._adr_info()['wide_practice'], 1.0)
     finally:
       env.close()
+    # wide_practice_width: over +- that width instead, clamped to the limit.
+    with self.assertRaisesRegex(ValueError, 'wide_practice_width'):
+      puffer_env.FootballPufferEnv(wide_practice_width=-0.1)
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=3, adr_shared=adr.shared_ranges(),
+        wide_practice_fraction=1.0, wide_practice_width=0.5)
+    try:
+      draws = []
+      for _ in range(40):
+        env.reset()
+        draws.append(env._adr_values['ball_lateral'])
+      self.assertTrue(all(abs(y) <= 0.36 for y in draws))
+      self.assertGreater(max(abs(y) for y in draws), 0.25)
+    finally:
+      env.close()
 
   def test_power_kicks_extend_the_action_space_but_not_the_engine(self):
     """power_kicks adds four actions; a power shot reaches the engine as a
@@ -482,6 +497,149 @@ class PufferEnvTest(absltest.TestCase):
     self.assertEqual(flipped['left_top_left'], 'right_bottom_right')
     self.assertTrue(all(flipped[flipped[name]] == name for name in flipped))
 
+  def test_directions_between_the_sixteen_are_held_by_angle(self):
+    """More than 16 directions need factored actions and an engine with
+    direction angles.  A direction between the 16 is held at its angle (the
+    right team's half a turn round) and shows on the sticky buttons as its
+    share of each neighbour; one of the 16 still goes as its own action."""
+    from types import SimpleNamespace
+    from gfootball.env import football_action_set
+    from gfootball.env import kick_hold
+
+    with self.assertRaisesRegex(ValueError, 'factored'):
+      puffer_env.FootballPufferEnv(directions=48)
+    if not football_action_set.DIRECTION_ANGLES_SUPPORTED:
+      with self.assertRaisesRegex(ValueError, 'ENGINE_DIR'):
+        puffer_env.FootballPufferEnv(directions=48, factored_actions=True)
+      return
+
+    class Engine:
+      def __init__(self):
+        self.pressed = []
+
+      def perform_action(self, action, left_team, player):
+        self.pressed.append((int(action), left_team, player))
+
+    core = Engine()
+    engine = SimpleNamespace(unwrapped=SimpleNamespace(
+        _config={'action_set': 'directions16'},
+        _env=SimpleNamespace(_env=core)))
+    layout = kick_hold.ActionLayout(48, False, factored=True)
+    names = kick_hold.direction_choice_names(48)
+    buttons = kick_hold.button_choice_names(False)
+    actions = np.full(22, names.index('keep') * len(buttons))
+    actions[3] = names.index('angle_7.5') * len(buttons) + buttons.index('shot')
+    actions[14] = names.index('angle_7.5') * len(buttons)
+    actions[5] = names.index('top_right') * len(buttons)
+    directions, _ = layout.split(actions)
+    puffer_env.press_engine_directions(engine, directions)
+    angle = int(football_action_set.e_BackendAction.direction_angle)
+    units = football_action_set.DIRECTION_ANGLE_UNITS
+    self.assertEqual(core.pressed, [
+        (angle + units * 7.5 / 360, True, 3),
+        (int(football_action_set.e_BackendAction.top_right), True, 5),
+        (angle + units * 187.5 / 360, False, 3)])
+
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=5, observation='entities', directions=48,
+        factored_actions=True)
+    try:
+      self.assertEqual(env.single_action_space.n, layout.size)
+      env.reset()
+      env.step(actions)
+      sticky_names = entity_observation._STICKY_NAMES
+      held = {sticky_names[i]: round(float(env._sticky[3, i]), 4)
+              for i in np.flatnonzero(env._sticky[3])}
+      self.assertEqual(held, {'right': round(5 / 6, 4),
+                              'top_right': round(1 / 6, 4)})
+    finally:
+      env.close()
+
+  def test_factored_actions_press_a_direction_and_a_button_in_one_step(self):
+    """factored_actions=True: each action is a (direction, button) pair.
+    The direction is pressed on the engine before the step's button, for
+    both teams (the right team's turned like every other action), so the
+    tracked sticky buttons stay the engine's and an aimed kick takes one
+    step.  A power kick's hold keeps the held direction."""
+    from gfootball.env import football_action_set
+    from gfootball.env import kick_hold
+
+    directions = 16 if football_action_set.DIRECTION16_SUPPORTED else 8
+    layout = kick_hold.ActionLayout(directions, True, factored=True)
+    direction_names = kick_hold.direction_choice_names(directions)
+    button_names = kick_hold.button_choice_names(True)
+
+    def pair(direction, button):
+      return (direction_names.index(direction) * len(button_names) +
+              button_names.index(button))
+
+    class Recording:
+      def __init__(self, wrapped):
+        self.wrapped, self.sent = wrapped, []
+
+      def step(self, actions):
+        self.sent.append(np.asarray(actions).copy())
+        return self.wrapped.step(actions)
+
+      def __getattr__(self, name):
+        return getattr(self.wrapped, name)
+
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=5, observation='entities', power_kicks=True,
+        directions=directions, factored_actions=True)
+    rng = np.random.default_rng(0)
+    try:
+      self.assertEqual(env.single_action_space.n, layout.size)
+      env.reset()
+      core = env._env.unwrapped._env
+      policy_names = kick_hold.action_names(True, directions)
+      env._engine = Recording(env._engine)
+      actions = np.full(22, pair('keep', 'none'), dtype=np.int64)
+      actions[3] = pair('top_right', 'shot')
+      actions[14] = pair('bottom_left', 'sprint')
+      actions[5] = pair('top', 'power_shot')
+      env.step(actions)
+      sent = env._engine.sent[-1]
+      self.assertEqual(policy_names[sent[3]], 'shot')
+      self.assertEqual(policy_names[sent[14]], 'sprint')
+      self.assertEqual(policy_names[sent[5]], 'shot')
+      sticky_names = entity_observation._STICKY_NAMES
+      held = [sticky_names[i] for i in np.flatnonzero(env._sticky[3])]
+      self.assertEqual(held, ['top_right'])
+      self.assertTrue(core.sticky_actions_state(True, 3)[
+          sticky_names.index('top_right')])
+      # The power kick holds for kick_hold.MAX_STEPS steps whatever the
+      # agent picks, its direction included.
+      actions[5] = pair('bottom', 'none')
+      env.step(actions)
+      self.assertEqual(policy_names[env._engine.sent[-1][5]], 'shot')
+      held = [sticky_names[i] for i in np.flatnonzero(env._sticky[5])]
+      self.assertEqual(held, ['top'])
+      checked = 0
+      for _ in range(60):
+        env.step(rng.integers(0, layout.size, size=22))
+        for agent in range(22):
+          left_team = agent < 11
+          engine = core.sticky_actions_state(left_team, agent % 11)
+          if not left_team:
+            engine = observation_rotation.rotate_sticky_actions(
+                engine, env._env.unwrapped._config)
+          # The engine reports the in-between directions after the default
+          # ten buttons; the observation shows each as half of its two
+          # neighbours.
+          engine = np.asarray(engine, dtype=np.float32)
+          expected = engine[:entity_observation.STICKY_ACTIONS].copy()
+          for name, bit in zip(football_action_set.DIRECTION16_NAMES,
+                               engine[entity_observation.STICKY_ACTIONS:]):
+            for neighbour in entity_observation._BETWEEN[name]:
+              expected[sticky_names.index(neighbour)] += 0.5 * bit
+          np.testing.assert_array_equal(env._sticky[agent], expected,
+                                        err_msg=str(agent))
+          checked += int(engine.any())
+      self.assertGreater(checked, 100)
+    finally:
+      env.close()
+
   def test_adr_values_build_the_scene_they_describe(self):
     """With adr.VALUES the scene comes from explicit settings.
 
@@ -558,6 +716,145 @@ class PufferEnvTest(absltest.TestCase):
       second_last = sorted(x for x, _ in defenders)[-2]
       for x, _ in attackers:
         self.assertLessEqual(x, max(ball[0], second_last) + 1e-6)
+
+  def test_races_record_requested_and_realized_distances(self):
+    """The scenario records the race as requested and as built (adr.RACE):
+    the nearest attacker's and nearest outfield defender's distances from
+    the ball, the defending keeper's, and whether the race is feasible.
+    From a ball on halfway no point of the pitch is 1.16 away (the farthest
+    corner is at most 1.04), so a defender asked to start there is clipped
+    closer
+    and the race is infeasible (Astra B5: fetch 0.71 + head start 0.45)."""
+    start = {p.name: p.start for p in adr.PARAMETERS}
+    cases = (
+        (start, 0.03, 0.08, True),
+        (dict(start, ball_distance=0.55, ball_lateral=-0.2, blockers=2.0,
+              fetch_distance=0.4, defender_head_start=0.1), 0.4, 0.5, True),
+        (dict(start, ball_distance=1.0, fetch_distance=0.71,
+              defender_head_start=0.45), 0.71, 1.16, False))
+    for values, attacker, defender, feasible in cases:
+      for seed in range(10):
+        cfg = _scene_config(seed=seed, values=values)
+        cfg.NewScenario(seed % 7)
+        race = adr.read_scene(cfg).race
+        self.assertAlmostEqual(race['requested_attacker'], attacker)
+        self.assertAlmostEqual(race['requested_defender'], defender)
+        self.assertEqual(race['feasible'], feasible, (values, seed, race))
+        self.assertAlmostEqual(race['attacker'], attacker,
+                               delta=adr.RACE_TOLERANCE)
+        scenario = cfg.ScenarioConfig()
+        # The engine's Vector3 indexes, it does not slice.
+        ball_x, ball_y = scenario.ball_position[0], scenario.ball_position[1]
+        self.assertAlmostEqual(race['keeper'],
+                               math.hypot(math.copysign(1.0, ball_x) - ball_x
+                                          if ball_x else 1.0, ball_y),
+                               places=6)
+        if feasible:
+          self.assertAlmostEqual(race['defender'], defender,
+                                 delta=adr.RACE_TOLERANCE)
+        else:
+          self.assertLess(race['defender'], 1.05)
+
+    shared = adr.shared_ranges()
+    randomizer = adr.AutomaticDomainRandomization(shared=shared)
+    for name, value in cases[2][0].items():
+      if name != 'opponent':
+        randomizer.set_range(name, value, value)
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=4, observation='entities', adr_shared=shared)
+    try:
+      env.reset()
+      info = env._adr_info()
+      self.assertEqual(info['race_feasible'], 0.0)
+      self.assertAlmostEqual(info['race_requested_defender'], 1.16)
+      self.assertLess(info['race_defender_distance'], 1.05)
+      self.assertAlmostEqual(info['race_attacker_distance'], 0.71,
+                             delta=adr.RACE_TOLERANCE)
+      self.assertIn('race_keeper_distance', info)
+    finally:
+      env.close()
+
+  def test_keeper_margin_puts_the_attack_nearer_than_the_keeper(self):
+    """adr.KEEPER_MARGIN m: the nearest attacker starts no farther from the
+    ball than the defending keeper (on its goal line) minus m, whatever the
+    outfield head start, and never under the carrier's 0.03; the race
+    records the fetch it was asked for and that it was shortened.  Without
+    the option (or with it None) the keeper is ignored, exactly as
+    before."""
+    start = {p.name: p.start for p in adr.PARAMETERS}
+    # A centred ball 0.2 from the goal line: the keeper is 0.2 away, so a
+    # fetch of 0.6 with margin 0.1 becomes 0.1, and with head start 0.1 the
+    # nearest outfield defender starts 0.2 away.
+    near = dict(start, ball_distance=0.2, ball_lateral=0.0, blockers=0.0,
+                fetch_distance=0.6, defender_head_start=0.1)
+    cases = (
+        (near, 0.1, 0.1, True, True),
+        # The margin, not the head start, sets the keeper's gap.
+        (dict(near, defender_head_start=0.4), 0.1, 0.1, True, True),
+        (near, 0.05, 0.15, True, True),
+        # 0.1 from the line the keeper is 0.1 away: the carrier starts at
+        # the ball and there is no race.
+        (dict(near, ball_distance=0.1), 0.1, 0.03, True, False),
+        # Far out the keeper is 0.9 away: fetch 0.4 stands.
+        (dict(near, ball_distance=0.9, fetch_distance=0.4), 0.1, 0.4,
+         False, True),
+        # The option off: the keeper is ignored.
+        (near, None, 0.6, False, True),
+    )
+    for values, margin, attacker, capped, loose in cases:
+      for seed in range(8):
+        cfg = _scene_config(seed=seed, values=values,
+                            **{adr.KEEPER_MARGIN: margin})
+        cfg.NewScenario(seed % 7)
+        scene = adr.read_scene(cfg)
+        race = scene.race
+        label = (values, margin, seed, race)
+        self.assertAlmostEqual(race['requested_attacker'], attacker,
+                               msg=label)
+        self.assertAlmostEqual(race['requested_fetch'],
+                               values['fetch_distance'])
+        self.assertEqual(race['fetch_capped'], capped, label)
+        self.assertEqual(scene.loose_ball, loose, label)
+        self.assertTrue(race['feasible'], label)
+        self.assertAlmostEqual(race['attacker'], attacker,
+                               delta=adr.RACE_TOLERANCE)
+        if margin is not None and loose:
+          self.assertLessEqual(race['attacker'] + margin,
+                               race['keeper'] + adr.RACE_TOLERANCE, label)
+    # Off is the same scene as without the option at all.
+    for seed in range(4):
+      built = []
+      for options in ({}, {adr.KEEPER_MARGIN: None}):
+        cfg = _scene_config(seed=seed, values=near, **options)
+        cfg.NewScenario(seed % 7)
+        scenario = cfg.ScenarioConfig()
+        # The engine's Vector3 indexes, it does not iterate.
+        built.append(([(p.position[0], p.position[1])
+                       for team in (scenario.left_team, scenario.right_team)
+                       for p in team],
+                      adr.read_scene(cfg).race))
+      self.assertEqual(built[0], built[1])
+
+    shared = adr.shared_ranges()
+    randomizer = adr.AutomaticDomainRandomization(shared=shared)
+    for name, value in near.items():
+      if name != 'opponent':
+        randomizer.set_range(name, value, value)
+    for margin, capped in ((0.1, 1.0), (None, 0.0)):
+      env = puffer_env.FootballPufferEnv(
+          frame_stack=1, seed=4, observation='entities', adr_shared=shared,
+          keeper_margin=margin)
+      try:
+        env.reset()
+        info = env._adr_info()
+        self.assertEqual(info['race_fetch_capped'], capped)
+        self.assertAlmostEqual(info['race_requested_attacker'],
+                               0.1 if margin else 0.6)
+      finally:
+        env.close()
+    with self.assertRaises(ValueError):
+      puffer_env.FootballPufferEnv(frame_stack=1, observation='entities',
+                                   keeper_margin=1.5)
 
   def test_adr_env_draws_each_episode_from_the_live_shared_ranges(self):
     """An ADR env samples every episode from the shared ranges, so a range
@@ -637,6 +934,30 @@ class PufferEnvTest(absltest.TestCase):
           self.assertEqual(info['adr_edge'], -1.0)
         self.assertIn('success', info)
         self.assertAlmostEqual(info['adr_ball_distance'], 0.10, places=6)
+      finally:
+        env.close()
+
+  def test_probes_carry_their_edges_generation(self):
+    """With the trainer's shared generations a probe reports its edge's
+    generation when it was sampled (the trainer drops results from an edge
+    that has moved since); without them, and outside probes, -1."""
+    shared = adr.shared_ranges()
+    generations = adr.shared_generations()
+    np.frombuffer(generations, dtype=np.int64)[:] = np.arange(
+        2 * len(adr.PARAMETERS)) + 5
+    for fraction, shared_generations in ((1.0, generations), (1.0, None),
+                                         (0.0, generations)):
+      env = puffer_env.FootballPufferEnv(
+          frame_stack=1, seed=11, adr_shared=shared,
+          adr_probe_fraction=fraction, adr_generations=shared_generations)
+      try:
+        env.reset()
+        info = env._adr_info()
+        if fraction and shared_generations is not None:
+          index, edge = int(info['adr_parameter']), int(info['adr_edge'])
+          self.assertEqual(info['adr_generation'], 5 + 2 * index + edge)
+        else:
+          self.assertEqual(info['adr_generation'], -1.0)
       finally:
         env.close()
 
@@ -757,6 +1078,83 @@ class PufferEnvTest(absltest.TestCase):
       self.assertEqual(infos[0]['adr_opponent'], 1.0)
       # The next episode (started inside that step) plays snapshot 0.
       np.testing.assert_array_equal(env._defence_actions, np.full(11, 5))
+    finally:
+      env.close()
+
+  def test_newest_opponent_probes_play_the_newest_pool_snapshot(self):
+    """adr_probe_opponent 'newest' (ADR_PROBE_OPPONENT=newest): every pool
+    probe is defended by the newest saved snapshot whatever the opponent
+    range says, reports it as probe_opponent (and adr_opponent), and never
+    pins the opponent setting itself; a new snapshot takes over from the
+    next probe.  'range' (the default) plays the range's snapshot."""
+    import os
+    spaces = SimpleNamespace(
+        single_observation_space=gymnasium.spaces.Box(
+            low=-1, high=1, shape=(115,), dtype=np.float32),
+        single_action_space=gymnasium.spaces.Discrete(19))
+
+    def save_always(action, path):
+      policy = FootballPolicy(spaces, hidden_size=16)
+      with torch.no_grad():
+        policy.actor.weight.zero_()
+        policy.actor.bias.fill_(-50.0)
+        policy.actor.bias[action] = 50.0
+      save_policy_snapshot(policy, path)
+
+    pool = self.create_tempdir('opponents').full_path
+    for index, action in enumerate((5, 9, 7, 3)):
+      save_always(action, os.path.join(pool, puffer_env.opponent_file(index)))
+    shared = adr.shared_ranges()
+    count = adr.shared_opponent_count()
+    count.value = 3
+    ranges = adr.AutomaticDomainRandomization(shared=shared, opponents=count)
+    ranges.set_range(adr.OPPONENT, 0, 0)
+    with self.assertRaisesRegex(ValueError, 'adr_probe_opponent'):
+      puffer_env.FootballPufferEnv(adr_probe_opponent='youngest')
+    for mode, action, index in (('range', 5, None), ('newest', 7, 2.0)):
+      env = puffer_env.FootballPufferEnv(
+          frame_stack=1, seed=11, adr_shared=shared, adr_probe_fraction=1.0,
+          adr_probe_defence='pool', opponent_dir=pool, adr_opponents=count,
+          adr_probe_opponent=mode)
+      try:
+        for _ in range(6):
+          env.reset()
+          np.testing.assert_array_equal(env._defence_actions,
+                                        np.full(11, action))
+          info = env._adr_info()
+          self.assertEqual(info.get('probe_opponent'), index)
+          if index is not None:
+            self.assertEqual(info['adr_opponent'], index)
+            self.assertNotEqual(info['adr_parameter'],
+                                adr.PARAMETER_INDEX[adr.OPPONENT])
+        if mode == 'newest':
+          count.value = 4
+          env.reset()
+          np.testing.assert_array_equal(env._defence_actions, np.full(11, 3))
+          self.assertEqual(env._adr_info()['probe_opponent'], 3.0)
+          count.value = 3
+      finally:
+        env.close()
+    # 'oldest': probes of every other setting play the opponent range's
+    # oldest snapshot (here 1, action 9) and report it; the opponent
+    # setting is still probed, at its own edges (snapshots 1 and 2).
+    ranges.set_range(adr.OPPONENT, 1, 2)
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=11, adr_shared=shared, adr_probe_fraction=1.0,
+        adr_probe_defence='pool', opponent_dir=pool, adr_opponents=count,
+        adr_probe_opponent='oldest')
+    opponent = adr.PARAMETER_INDEX[adr.OPPONENT]
+    try:
+      pinned = set()
+      for _ in range(60):
+        env.reset()
+        info = env._adr_info()
+        if info['adr_parameter'] == opponent:
+          pinned.add(info['adr_opponent'])
+          continue
+        np.testing.assert_array_equal(env._defence_actions, np.full(11, 9))
+        self.assertEqual(info.get('probe_opponent'), 1.0)
+      self.assertEqual(pinned, {1.0, 2.0})
     finally:
       env.close()
 
@@ -973,6 +1371,40 @@ class PufferEnvTest(absltest.TestCase):
     finally:
       env.close()
 
+  def test_touch_attack_only_never_pays_the_defence(self):
+    """In self-play both teams learn.  With the defence closer to a still
+    ball and only defenders running at it, the defence gains the ball: it is
+    paid by default and not with touch_attack_only, which pays no row."""
+    for attack_only in (False, True):
+      shared = adr.shared_ranges()
+      ranges = adr.AutomaticDomainRandomization(shared=shared)
+      ranges.set_range('fetch_distance', 0.3, 0.3)
+      ranges.set_range('blockers', 0.0, 0.0)
+      ranges.set_range('defender_head_start', -0.25, -0.25)
+      touch_scale = puffer_env.shared_touch_scale()
+      touch_scale.value = 0.5
+      env = puffer_env.FootballPufferEnv(
+          frame_stack=1, seed=3, observation='entities', adr_shared=shared,
+          attacking_team='left', touch_scale=touch_scale,
+          touch_attack_only=attack_only)
+      try:
+        env.reset()
+        paid, defence_owned = np.zeros(22), False
+        for _ in range(300):
+          actions = self._everyone_runs_at_the_ball(env, range(11, 22))
+          _, rewards, _, _, infos = env.step(actions)
+          paid += rewards
+          defence_owned |= env._raw_views[11]['ball_owned_team'] == 0
+          if infos or defence_owned:
+            break
+        self.assertTrue(defence_owned, 'the defence must reach the ball')
+        if attack_only:
+          self.assertFalse(np.any(paid))
+        else:
+          self.assertEqual(float(paid[11:].max()), 0.5)
+      finally:
+        env.close()
+
   def test_adr_probe_defence_snapshot_plays_probes_and_reloads_when_replaced(
       self):
     """With adr_probe_defence set to a snapshot, probe episodes are defended
@@ -1165,6 +1597,49 @@ class PufferEnvTest(absltest.TestCase):
         cfg.NewScenario()
         self.assertGreater(cfg.ScenarioConfig().ball_position[0], 0)
         self.assertFalse(cfg._values['reverse_team_processing'])
+
+  def test_attacking_side_is_read_from_the_scenario_with_the_ball_on_halfway(
+      self):
+    """ball_distance 1.0 puts the ball at x = 0 for either attacking side,
+    so its sign cannot say who attacks (it read 'right' for both, handing a
+    left attack's rows to the defence).  read_scene takes the side the
+    scenario chose, fixed or alternating, and so does the env."""
+    halfway = dict(START, ball_distance=1.0)
+    for team, left in (('left', True), ('right', False)):
+      cfg = _scene_config(values=halfway)
+      cfg._values[adr.ATTACKING_TEAM] = team
+      for _ in range(3):
+        cfg.NewScenario()
+        self.assertEqual(abs(cfg.ScenarioConfig().ball_position[0]), 0.0)
+        self.assertEqual(adr.read_scene(cfg).attacking_left, left)
+    sides = set()
+    for seed in range(3):
+      cfg = _scene_config(seed=seed, values=halfway)
+      for _ in range(17):
+        cfg.NewScenario()
+        scene = adr.read_scene(cfg)
+        self.assertEqual(scene.attacking_left,
+                         not cfg._values['reverse_team_processing'])
+        sides.add(scene.attacking_left)
+    self.assertEqual(sides, {True, False})
+
+    shared = adr.shared_ranges()
+    adr.AutomaticDomainRandomization(shared=shared).set_range(
+        'ball_distance', 1.0, 1.0)
+    for team, left in (('left', True), ('right', False)):
+      env = puffer_env.FootballPufferEnv(
+          frame_stack=1, seed=2, observation='entities', adr_shared=shared,
+          attacking_team=team, frozen_defence_path='idle')
+      try:
+        env.reset()
+        self.assertEqual(env._attacking_left, left)
+        # The idle defence plays the defending rows, hidden from the caller.
+        defending = slice(11, 22) if left else slice(0, 11)
+        attacking = slice(0, 11) if left else slice(11, 22)
+        self.assertFalse(env._active_mask[defending].any())
+        self.assertTrue(env._active_mask[attacking].all())
+      finally:
+        env.close()
 
   def test_second_blocker_mirrors_the_first_and_the_third_fills_the_middle(self):
     """Two blockers must leave the shot line open; only the third closes it."""
@@ -1576,6 +2051,330 @@ class PufferEnvTest(absltest.TestCase):
       env.close()
       twin.close()
 
+  def test_episode_infos_report_first_owner_recoveries_and_the_ending(self):
+    """Instrumentation (gfootball/env/episode_outcome.py) on real episodes
+    with random play: every info names exactly one ending and the last game
+    mode, loose-ball starts name one first owner, and the recovery counts
+    are consistent with each other and with the touch payments.  Prints,
+    per ending, how far each team's nearest player stood from the ball on
+    the last frame: on a set piece the awarded team's taker is at it."""
+    from gfootball.env import episode_outcome
+    shared = adr.shared_ranges()
+    ranges = adr.AutomaticDomainRandomization(shared=shared)
+    ranges.set_range('fetch_distance', 0.2, 0.4)
+    ranges.set_range('ball_distance', 0.1, 0.6)
+    ranges.set_range('formation', 0.0, 1.0)
+    touch_scale = puffer_env.shared_touch_scale()
+    touch_scale.value = 0.5
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=21, observation='entities', adr_shared=shared,
+        frozen_defence_path='random', touch_scale=touch_scale)
+    endings = []
+    original = env._outcome.ending
+
+    def ending(view, attack_reward):
+      name = original(view, attack_reward)
+      ball = np.asarray(view['ball'], dtype=np.float64)[:2]
+      gaps = [round(float(np.min(np.hypot(
+          *(np.asarray(view[team], dtype=np.float64) - ball).T))), 3)
+              for team in ('left_team', 'right_team')]
+      endings.append((name, int(view['game_mode']), gaps))
+      return name
+
+    env._outcome.ending = ending
+    rng = np.random.default_rng(0)
+    seen = []
+    try:
+      env.reset()
+      for _ in range(6000):
+        _, _, _, _, infos = env.step(
+            rng.integers(0, env.single_action_space.n, 22))
+        seen.extend(infos)
+        if len(seen) >= 30:
+          break
+    finally:
+      env.close()
+    for name, mode, gaps in endings:
+      print('OUTCOME_DIAG ending={} mode={} nearest left/right={}'.format(
+          name, episode_outcome.GAME_MODES[mode], gaps))
+    self.assertGreaterEqual(len(seen), 5)
+    for info in seen:
+      self.assertEqual(sum(info['end_' + name]
+                           for name in episode_outcome.ENDINGS), 1.0)
+      self.assertIn(info['end_game_mode'], range(7))
+      recoveries = info['attack_recoveries']
+      for part in ('paid', 'retained'):
+        self.assertLessEqual(info['attack_recoveries_' + part], recoveries)
+      self.assertLessEqual(info['attack_dead_recoveries'], recoveries)
+      self.assertLessEqual(info['attack_recoveries_paid'], info['touches'])
+      if info['loose_ball']:
+        self.assertEqual(sum(info['first_owner_' + who]
+                             for who in episode_outcome.FIRST_OWNERS), 1.0)
+      else:
+        self.assertNotIn('first_owner_step', info)
+
+  def test_a_waiting_keeper_is_idle_and_hidden_until_an_outfielder_has_it(
+      self):
+    """keeper_waits (KEEPER_WAITS): in a race for a loose ball the
+    defending keeper's row is hidden and the engine gets no action for it,
+    whoever plays the defence (self-play or a worker's defence), until an
+    outfield player first has the ball; from then on it plays (and in
+    self-play its row is visible again).  Off, the keeper plays as usual."""
+
+    class RecordingEnv:
+      def __init__(self, wrapped):
+        self.wrapped = wrapped
+        self.sent = []
+
+      def step(self, actions):
+        self.sent.append(np.asarray(actions).copy())
+        return self.wrapped.step(actions)
+
+      def __getattr__(self, name):
+        return getattr(self.wrapped, name)
+
+    with self.assertRaisesRegex(ValueError, 'entity observations'):
+      puffer_env.FootballPufferEnv(keeper_waits=True)
+    shared = adr.shared_ranges()
+    ranges = adr.AutomaticDomainRandomization(shared=shared)
+    ranges.set_range('ball_distance', 0.3, 0.3)
+    ranges.set_range('ball_lateral', 0.0, 0.0)
+    ranges.set_range('fetch_distance', 0.1, 0.1)
+    ranges.set_range('defender_head_start', 0.5, 0.5)
+    directions = np.array([[-1, 0], [-1, -1], [0, -1], [1, -1], [1, 0],
+                           [1, 1], [0, 1], [-1, 1]], dtype=np.float64)
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+    for waits, defence_path in ((True, None), (True, 'random'),
+                                (False, None)):
+      env = puffer_env.FootballPufferEnv(
+          frame_stack=1, seed=8, observation='entities', adr_shared=shared,
+          attacking_team='left', keeper_waits=waits,
+          frozen_defence_path=defence_path)
+      env._env = RecordingEnv(env._env)
+      try:
+        observations, _ = env.reset()
+        if not waits:
+          self.assertIsNone(env._keeper_row)
+          self.assertTrue(env._active_mask.all())
+          continue
+        keeper = env._keeper_row
+        self.assertIn(keeper, range(11, 22))
+        player = env._raw_views[keeper]['active']
+        self.assertEqual(env._raw_views[keeper]['left_team_roles'][player], 0)
+        self.assertFalse(env._active_mask[keeper])
+        self.assertFalse(np.any(observations[keeper]))
+        start = np.array(env._raw_views[0]['right_team'][player])
+        # The defence presses 'top' (the keeper too); the attack waits.
+        defence_only = np.where(np.arange(22) >= 11, 3, 0)
+        for _ in range(5):
+          observations, _, _, _, _ = env.step(defence_only)
+          self.assertEqual(env._env.sent[-1][keeper], 0)
+          self.assertFalse(np.any(observations[keeper]))
+        np.testing.assert_allclose(env._raw_views[0]['right_team'][player],
+                                   start, atol=1e-3)
+        for _ in range(80):
+          view = env._raw_views[0]
+          ball = np.asarray(view['ball'][:2])
+          actions = np.full(22, 3, dtype=np.int64)
+          for agent in range(11):
+            mine = env._raw_views[agent]['active']
+            offset = ball - np.asarray(view['left_team'][mine])
+            offset[1] *= 83.6 / 54.4
+            actions[agent] = 1 + int(np.argmax(directions @ offset))
+          observations, _, _, _, infos = env.step(actions)
+          self.assertFalse(infos)
+          if int(env._raw_views[0]['ball_owned_team']) == 0:
+            break
+          self.assertEqual(env._env.sent[-1][keeper], 0)
+        self.assertEqual(int(env._raw_views[0]['ball_owned_team']), 0)
+        self.assertIsNone(env._keeper_row)
+        self.assertGreaterEqual(env._keeper_waited, 6)
+        self.assertEqual(env._active_mask[keeper], defence_path is None)
+        if defence_path is None:
+          self.assertTrue(np.any(observations[keeper]))
+          env.step(np.full(22, 3))
+          self.assertEqual(env._env.sent[-1][keeper], 3)
+      finally:
+        env.close()
+
+  def test_a_snapshot_defence_plays_its_own_layout_and_kick_holds(self):
+    """Astra B7: an 8-direction power-kick defender in a 48-direction match.
+    Its power_long_pass is its action 19; decoded with the match's layout
+    (power kicks from 27) it reached the engine as right_top_right, a run.
+    Now it is a long pass, held MAX_STEPS steps at full power whatever the
+    defender plays next, with a kick hold of the defence's own."""
+    from gfootball.env import football_action_set
+    from gfootball.env import kick_hold
+    if not football_action_set.DIRECTION_ANGLES_SUPPORTED:
+      self.skipTest('needs an engine with direction angles (ENGINE_DIR)')
+    spaces = SimpleNamespace(
+        single_observation_space=gymnasium.spaces.Box(
+            low=-np.inf, high=np.inf, shape=(entity_observation.SIZE,),
+            dtype=np.float32),
+        single_action_space=gymnasium.spaces.Discrete(23))
+    snapshot = self.create_tempfile('power_defender.pt').full_path
+    save_policy_snapshot(FootballPolicy(spaces, hidden_size=16), snapshot)
+
+    class RecordingEnv:
+      def __init__(self, wrapped):
+        self.wrapped = wrapped
+        self.sent = []
+
+      def step(self, actions):
+        self.sent.append(np.asarray(actions).copy())
+        return self.wrapped.step(actions)
+
+      def __getattr__(self, name):
+        return getattr(self.wrapped, name)
+
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=3, observation='entities', directions=48,
+        factored_actions=True, frozen_defence_path=snapshot,
+        attacking_team='left')
+    env._env = RecordingEnv(env._env)
+    try:
+      env.reset()
+      self.assertEqual(env._episode_defence.layout,
+                       kick_hold.ActionLayout(8, power_kicks=True))
+      power = kick_hold.action_names(True, 8).index('power_long_pass')
+      self.assertEqual(power, 19)
+      env._defence_actions = np.full(11, power)
+      env._episode_defence.act = lambda rows, frames: np.zeros(11, np.int64)
+      keep = np.zeros(22, dtype=np.int64)
+      for _ in range(kick_hold.MAX_STEPS + 1):
+        env.step(keep)
+      sent = np.stack(env._env.sent)[:, 11:]
+      long_pass = kick_hold.ACTION_NAMES.index('long_pass')
+      np.testing.assert_array_equal(sent[:kick_hold.MAX_STEPS], long_pass)
+      np.testing.assert_array_equal(sent[kick_hold.MAX_STEPS], 0)
+    finally:
+      env.close()
+
+
+  def test_foul_reward_and_penalty_value_are_not_paid_together(self):
+    """foul_reward already pays the fouled attack a goal for a penalty, so
+    penalty_value on top of it is refused, before any engine is built."""
+    with self.assertRaisesRegex(ValueError, 'not both'):
+      puffer_env.FootballPufferEnv(foul_reward=1.0, penalty_value=0.5)
+
+  def test_penalty_value_pays_zero_sum_on_penalty_attack_without_changing_success(self):
+    """PENALTY_VALUE pays +p/-p on penalty_attack termination in training only
+    while keeping success strictly goals-only for ADR and evaluation."""
+    with self.assertRaises(ValueError):
+      puffer_env.FootballPufferEnv(penalty_value=-0.1)
+    with self.assertRaises(ValueError):
+      puffer_env.FootballPufferEnv(penalty_value=float('nan'))
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=0, observation='entities', penalty_value=0.75,
+        attacking_team='left')
+    try:
+      self.assertEqual(env._penalty_value, 0.75)
+      env.reset()
+      orig_step = env._env.step
+      def fake_penalty_step(actions):
+        obs, reward, _done, info = orig_step(actions)
+        info = dict(info, score_reward=0.0)
+        return obs, 0.0, True, info
+      env._env.step = fake_penalty_step
+      env._outcome.ending = lambda *args, **kwargs: 'penalty_attack'
+      _, rewards, terminals, _, infos = env.step(np.zeros(22, dtype=np.int64))
+      self.assertTrue(terminals.all())
+      self.assertEqual(len(infos), 1)
+      self.assertAlmostEqual(infos[0]['penalty_value_reward'], 0.75)
+      self.assertEqual(infos[0]['success'], 0.0)
+      # Active attacking rows got +0.75, active defending rows got -0.75.
+      self.assertTrue(np.any(np.isclose(rewards[:11], 0.75)))
+      self.assertTrue(np.any(np.isclose(rewards[11:], -0.75)))
+      self.assertTrue(np.all(np.isclose(rewards[:11], 0.75) |
+                             np.isclose(rewards[:11], 0.0)))
+      self.assertTrue(np.all(np.isclose(rewards[11:], -0.75) |
+                             np.isclose(rewards[11:], 0.0)))
+    finally:
+      env.close()
+
+  def test_fsp_defence_fraction_hides_attack_and_plays_pool_snapshot(self):
+    """fsp_defence_fraction=1.0 plays a pool snapshot on attacking rows and
+    exposes only defending rows to the learner (zero-sum symmetric FSP)."""
+    import os
+    from gfootball.env import defence
+    with self.assertRaises(ValueError):
+      puffer_env.FootballPufferEnv(fsp_defence_fraction=-0.1)
+    with self.assertRaises(ValueError):
+      puffer_env.FootballPufferEnv(fsp_defence_fraction=1.5)
+    pool_dir = self.create_tempdir('fsp_pool').full_path
+    spaces = SimpleNamespace(
+        single_observation_space=gymnasium.spaces.Box(
+            -np.inf, np.inf, (entity_observation.SIZE,), np.float32),
+        single_action_space=gymnasium.spaces.Discrete(19))
+    snap = os.path.join(pool_dir, puffer_env.opponent_file(0))
+    save_policy_snapshot(
+        FootballPolicy(spaces, hidden_size=16, network='entity',
+                       entity_width=16, carry_memory=True), snap)
+    opponents = adr.shared_opponent_count()
+    opponents.value = 1
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=2, observation='entities',
+        adr_probe_fraction=0.0, adr_probe_defence=defence.POOL,
+        opponent_dir=pool_dir, adr_opponents=opponents,
+        attacking_team='left', fsp_defence_fraction=1.0)
+    try:
+      obs, _ = env.reset()
+      self.assertIsNotNone(env._episode_attack)
+      self.assertIsNone(env._episode_defence)
+      # Attacking rows (left = 0:11) are hidden/zeroed; defending (11:22) active.
+      np.testing.assert_array_equal(obs[:11], 0.0)
+      self.assertGreater(np.abs(obs[11:]).sum(), 0.0)
+      # Stepping sends pool attack actions on left rows without crashing.
+      next_obs, rewards, _, _, _ = env.step(np.zeros(22, dtype=np.int64))
+      self.assertEqual(next_obs.shape, obs.shape)
+      self.assertTrue(np.isfinite(rewards).all())
+    finally:
+      env.close()
+
+
+  def test_fsp_defence_min_snapshots_and_recency_bias(self):
+    """min_snapshots gates FSP activation; recency > 1 favors newer snapshots."""
+    import os
+    from gfootball.env import defence
+    with self.assertRaises(ValueError):
+      puffer_env.FootballPufferEnv(fsp_defence_recency=0.0)
+    with self.assertRaises(ValueError):
+      puffer_env.FootballPufferEnv(fsp_defence_min_snapshots=0)
+    pool_dir = self.create_tempdir('fsp_recency_pool').full_path
+    spaces = SimpleNamespace(
+        single_observation_space=gymnasium.spaces.Box(
+            -np.inf, np.inf, (entity_observation.SIZE,), np.float32),
+        single_action_space=gymnasium.spaces.Discrete(19))
+    pol = FootballPolicy(spaces, hidden_size=16, network='entity',
+                         entity_width=16, carry_memory=True)
+    for i in range(6):
+      save_policy_snapshot(pol, os.path.join(pool_dir, puffer_env.opponent_file(i)))
+    opponents = adr.shared_opponent_count()
+    opponents.value = 3
+    env = puffer_env.FootballPufferEnv(
+        frame_stack=1, seed=7, observation='entities',
+        adr_probe_fraction=0.0, adr_probe_defence=defence.POOL,
+        opponent_dir=pool_dir, adr_opponents=opponents,
+        attacking_team='left', fsp_defence_fraction=1.0,
+        fsp_defence_recency=3.0, fsp_defence_min_snapshots=5)
+    try:
+      # Below min_snapshots=5, FSP must stay off.
+      env.reset()
+      self.assertIsNone(env._episode_attack)
+      # Once >= 5 snapshots exist, FSP activates and biases toward newest indices.
+      opponents.value = 6
+      picks = []
+      orig_pool = env._pool_defence
+      def record_pool(idx):
+        picks.append(int(idx))
+        return orig_pool(idx)
+      env._pool_defence = record_pool
+      for _ in range(40):
+        env.reset()
+        self.assertIsNotNone(env._episode_attack)
+      self.assertGreater(sum(1 for i in picks if i >= 4) / len(picks), 0.5)
+    finally:
+      env.close()
 
 if __name__ == '__main__':
   absltest.main()

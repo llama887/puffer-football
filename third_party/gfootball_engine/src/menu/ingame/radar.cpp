@@ -110,10 +110,11 @@ void Gui2Radar::Process() { DO_VALIDATION; }
 
 void Gui2Radar::Put() {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   Vector3 position = match->GetBall()->Predict(0).Get2D();
   Vector3 pos2d =
-      position * Vector3(1 / (pitchHalfW * 2), -(1 / (pitchHalfH * 2)), 0);
+      position * Vector3(1 / (pitch.halfW * 2), -(1 / (pitch.halfH * 2)), 0);
   pos2d = pos2d + Vector3(0.5, 0.5, 0);
   pos2d =
       pos2d * Vector3(0.96f, 0.96f, 0) + Vector3(0.02f, 0.02f, 0);  // margin
@@ -136,7 +137,7 @@ void Gui2Radar::Put() {
     DO_VALIDATION;
     Vector3 position = team1players[i]->GetPosition();
     Vector3 pos2d =
-        position * Vector3(1 / (pitchHalfW * 2), -(1 / (pitchHalfH * 2)), 0);
+        position * Vector3(1 / (pitch.halfW * 2), -(1 / (pitch.halfH * 2)), 0);
     pos2d = pos2d + Vector3(0.5, 0.5, 0);
     pos2d =
         pos2d * Vector3(0.96f, 0.96f, 0) + Vector3(0.02f, 0.02f, 0);  // margin
@@ -150,7 +151,7 @@ void Gui2Radar::Put() {
     Vector3 position = team2players[i]->GetPosition();
     position *= Vector3(-1, -1, 0);
     Vector3 pos2d =
-        position * Vector3(1 / (pitchHalfW * 2), -(1 / (pitchHalfH * 2)), 0);
+        position * Vector3(1 / (pitch.halfW * 2), -(1 / (pitch.halfH * 2)), 0);
     pos2d = pos2d + Vector3(0.5, 0.5, 0);
     pos2d =
         pos2d * Vector3(0.96f, 0.96f, 0) + Vector3(0.02f, 0.02f, 0);  // margin

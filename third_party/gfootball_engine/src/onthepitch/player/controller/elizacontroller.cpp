@@ -38,6 +38,7 @@ ElizaController::~ElizaController() { DO_VALIDATION; }
 
 void ElizaController::RequestCommand(PlayerCommandQueue &commandQueue) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
   auto _mentalImage = match->GetMentalImage(_mentalImageTime);
   lastSwitchTimeDuration_ms = 0;
   lastSwitchTime_ms = 0;
@@ -149,7 +150,7 @@ void ElizaController::RequestCommand(PlayerCommandQueue &commandQueue) {
       actionCommand.useDesiredMovement = false;
       actionCommand.useDesiredLookAt = false;
       actionCommand.touchInfo.desiredDirection =
-          (Vector3(-team->GetDynamicSide() * pitchHalfW, boostrandom(-5, 5),
+          (Vector3(-team->GetDynamicSide() * pitch.halfW, boostrandom(-5, 5),
                    0) -
            CastPlayer()->GetPosition())
               .GetNormalized(Vector3(-team->GetDynamicSide(), 0, 0));
@@ -176,13 +177,13 @@ void ElizaController::RequestCommand(PlayerCommandQueue &commandQueue) {
           DO_VALIDATION;
           actionCommand.desiredFunctionType = e_FunctionType_HighPass;
           desiredTargetPosition =
-              Vector3((pitchHalfW * -team->GetDynamicSide()) * 0.2f,
-                      boostrandom(-pitchHalfH, pitchHalfH), 0.0f);
+              Vector3((pitch.halfW * -team->GetDynamicSide()) * 0.2f,
+                      boostrandom(-pitch.halfH, pitch.halfH), 0.0f);
         } else {
           actionCommand.desiredFunctionType = e_FunctionType_ShortPass;
           desiredTargetPosition =
               Vector3(player->GetPosition().coords[0] * 0.9f,
-                      boostrandom(-pitchHalfH, pitchHalfH), 0.0f);
+                      boostrandom(-pitch.halfH, pitch.halfH), 0.0f);
         }
 
       } else if (team->GetController()->GetSetPieceType() ==
@@ -197,7 +198,7 @@ void ElizaController::RequestCommand(PlayerCommandQueue &commandQueue) {
         if (boostrandom(0.0f, 1.0f) > 0.5f) {
           DO_VALIDATION;
           actionCommand.desiredFunctionType = e_FunctionType_HighPass;
-          desiredTargetPosition = Vector3(pitchHalfW * -team->GetDynamicSide(),
+          desiredTargetPosition = Vector3(pitch.halfW * -team->GetDynamicSide(),
                                           boostrandom(-10.0f, 10.0f), 0.0f);
         } else {
           actionCommand.desiredFunctionType = e_FunctionType_ShortPass;
@@ -213,13 +214,13 @@ void ElizaController::RequestCommand(PlayerCommandQueue &commandQueue) {
           DO_VALIDATION;
           actionCommand.desiredFunctionType = e_FunctionType_HighPass;
           desiredTargetPosition =
-              Vector3((pitchHalfW * -team->GetDynamicSide()) *
+              Vector3((pitch.halfW * -team->GetDynamicSide()) *
                           (0.99f - boostrandom(0.0f, 0.12f)),
                       boostrandom(-10.0f, 10.0f), 0.0f);
         } else {
           actionCommand.desiredFunctionType = e_FunctionType_ShortPass;
           desiredTargetPosition =
-              Vector3((pitchHalfW * -team->GetDynamicSide()) * 0.8f,
+              Vector3((pitch.halfW * -team->GetDynamicSide()) * 0.8f,
                       player->GetPosition().coords[1] * 0.8f, 0.0f);
         }
 
@@ -233,8 +234,8 @@ void ElizaController::RequestCommand(PlayerCommandQueue &commandQueue) {
         DO_VALIDATION;  // keeper fetched ball, probably
         actionCommand.desiredFunctionType = e_FunctionType_HighPass;
         desiredTargetPosition =
-            Vector3(pitchHalfW * team->GetDynamicSide(),
-                    boostrandom(-pitchHalfH, pitchHalfH), 0.0f);
+            Vector3(pitch.halfW * team->GetDynamicSide(),
+                    boostrandom(-pitch.halfH, pitch.halfH), 0.0f);
         Player *targetPlayer = AI_GetClosestPlayer(team, desiredTargetPosition, false, CastPlayer());
 
         if (targetPlayer) {
@@ -433,7 +434,7 @@ void ElizaController::RequestCommand(PlayerCommandQueue &commandQueue) {
 
         // make sure the movement command magnets get the best input (which is then used as 'hint' for the 'toball' functions)
 
-        inputDirection = Vector3(team->GetDynamicSide() * pitchHalfW, 0, 0) -
+        inputDirection = Vector3(team->GetDynamicSide() * pitch.halfW, 0, 0) -
                          CastPlayer()->GetPosition();
         inputVelocityFloat = idleVelocity;
         inputDirection.Normalize(CastPlayer()->GetDirectionVec());
@@ -585,6 +586,7 @@ float ElizaController::GetLazyVelocity(float desiredVelocityFloat) {
 Vector3 ElizaController::GetSupportPosition_ForceField(
     const MentalImage *mentalImage, const Vector3 &basePosition, bool makeRun) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
   auto _mentalImage = match->GetMentalImage(_mentalImageTime);
   Player *designatedPlayer = team->GetDesignatedTeamPossessionPlayer();
 
@@ -657,7 +659,7 @@ Vector3 ElizaController::GetSupportPosition_ForceField(
       /* sine version
       float amount = 8.0f;//14.0f;//8.0f;
       float period_sec = 7.0f;
-      float phase_offset = NormalizedClamp(currentPos.coords[1], -pitchHalfH, pitchHalfH);
+      float phase_offset = NormalizedClamp(currentPos.coords[1], -pitch.halfH, pitch.halfH);
       amount *= sin(match->GetActualTime_ms() * 0.001f * ((1.0f / period_sec) * 2.0f * pi) + (phase_offset * 2.0f * pi)) * 0.5f + 0.5f;
       float delta = -team->GetSide() * curve(dynamicMindSet, 0.5f) * (1.0f - pow(NormalizedClamp(ballDistanceX, 1.0f, 30.0f), 1.5f)) * amount; // offensive crew
       spot.origin.coords[0] += delta;
@@ -682,7 +684,7 @@ Vector3 ElizaController::GetSupportPosition_ForceField(
   if (adaptedMakeRun) {
     DO_VALIDATION;
     ForceSpot spot;
-    spot.origin = Vector3(-team->GetDynamicSide() * pitchHalfW,
+    spot.origin = Vector3(-team->GetDynamicSide() * pitch.halfW,
                           currentPos.coords[1] * 0.5f,
                           0.0f);  // player->GetDirectionVec() * 100.0f;// /
                                   // distanceToVelocityMultiplier;
@@ -793,8 +795,8 @@ Vector3 ElizaController::GetSupportPosition_ForceField(
       forceFieldPosition.coords[0] =
           offsideX - (margin * -team->GetDynamicSide());
 
-  forceFieldPosition.coords[0] = clamp(forceFieldPosition.coords[0], -pitchHalfW, pitchHalfW);
-  forceFieldPosition.coords[1] = clamp(forceFieldPosition.coords[1], -pitchHalfH, pitchHalfH);
+  forceFieldPosition.coords[0] = clamp(forceFieldPosition.coords[0], -pitch.halfW, pitch.halfW);
+  forceFieldPosition.coords[1] = clamp(forceFieldPosition.coords[1], -pitch.halfH, pitch.halfH);
 
   return forceFieldPosition;
 }
@@ -817,6 +819,7 @@ void ElizaController::GetOnTheBallCommands(
     std::vector<PlayerCommand> &commandQueue, Vector3 &rawInputDirection,
     float &rawInputVelocityFloat) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
   auto _mentalImage = match->GetMentalImage(_mentalImageTime);
   float oneTouchIsHard = 0.0f;
   float movementDiff = NormalizedClamp((match->GetBall()->GetMovement() - CastPlayer()->GetMovement()).GetLength(), 0.0f, 10.0f);
@@ -947,7 +950,7 @@ void ElizaController::GetOnTheBallCommands(
         1.0f -
         NormalizedClamp(
             (CastPlayer()->GetPosition() -
-             Vector3(pitchHalfW * CastPlayer()->GetTeam()->GetDynamicSide(), 0,
+             Vector3(pitch.halfW * CastPlayer()->GetTeam()->GetDynamicSide(), 0,
                      0))
                 .GetLength(),
             2.0f, 16.0f);  // 8.0f, 32.0f);
@@ -974,13 +977,13 @@ void ElizaController::GetOnTheBallCommands(
 
   // shoot?
   float goalDist =
-      NormalizedClamp((Vector3(pitchHalfW * -team->GetDynamicSide(), 0, 0) -
+      NormalizedClamp((Vector3(pitch.halfW * -team->GetDynamicSide(), 0, 0) -
                        player->GetPosition())
                           .GetLength(),
                       0.0f, 32.0f);
   float idealShotPosFactor =
       1.0f - NormalizedClamp(
-                 (Vector3((pitchHalfW - 7.0f) * -team->GetDynamicSide(), 0, 0) -
+                 (Vector3((pitch.halfW - 7.0f) * -team->GetDynamicSide(), 0, 0) -
                   player->GetPosition())
                      .GetLength(),
                  0.0f, 16.0f);
@@ -988,13 +991,13 @@ void ElizaController::GetOnTheBallCommands(
   if (idealShotPosFactor > 0.1f) {
     DO_VALIDATION;
     float odds1 = _GetPassingOdds(
-        Vector3((pitchHalfW + 1.0f) * -team->GetDynamicSide(), -3.6f, 0),
+        Vector3((pitch.halfW + 1.0f) * -team->GetDynamicSide(), -3.6f, 0),
         e_FunctionType_Shot, opponentPlayerImages, 3.0f);
     float odds2 = _GetPassingOdds(
-        Vector3((pitchHalfW + 1.0f) * -team->GetDynamicSide(), 0.0f, 0),
+        Vector3((pitch.halfW + 1.0f) * -team->GetDynamicSide(), 0.0f, 0),
         e_FunctionType_Shot, opponentPlayerImages, 3.0f);
     float odds3 = _GetPassingOdds(
-        Vector3((pitchHalfW + 1.0f) * -team->GetDynamicSide(), 3.6f, 0),
+        Vector3((pitch.halfW + 1.0f) * -team->GetDynamicSide(), 3.6f, 0),
         e_FunctionType_Shot, opponentPlayerImages, 3.0f);
     float odds = odds2; float y = 0.0f;
     if (odds1 > odds) {
@@ -1018,7 +1021,7 @@ void ElizaController::GetOnTheBallCommands(
       command.useDesiredLookAt = false;
       command.desiredVelocityFloat = rawInputVelocityFloat; // this is so we can use sprint/dribble buttons as shot modifiers
       command.touchInfo.desiredDirection =
-          (Vector3((pitchHalfW + 1.0f) * -team->GetDynamicSide(),
+          (Vector3((pitch.halfW + 1.0f) * -team->GetDynamicSide(),
                    y + boostrandom(-1.0f + player->GetStat(technical_shot),
                                    1.0f - player->GetStat(technical_shot)),
                    0) -
@@ -1161,11 +1164,12 @@ float ElizaController::_GetPassingOdds(
 void ElizaController::_AddCelebration(
     std::vector<PlayerCommand> &commandQueue) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   signed int xSide = (match->GetBall()->Predict(0).Get2D().coords[0] > 0) ? 1 : -1;
   signed int ySide = team->GetDynamicSide();
   if (team->GetLastTouchPlayer()) ySide = (team->GetLastTouchPlayer()->GetPosition().coords[1] > 0) ? 1 : -1;
-  Vector3 celebrationPosition = Vector3(pitchHalfW * xSide, pitchHalfH * ySide, 0);
+  Vector3 celebrationPosition = Vector3(pitch.halfW * xSide, pitch.halfH * ySide, 0);
 
   Vector3 desiredDirection = (celebrationPosition - player->GetPosition()).GetNormalized();
   float desiredVelocityFloat = ClampVelocity((celebrationPosition - player->GetPosition()).GetLength() / 4.0f);

@@ -21,6 +21,7 @@
 #include "defines.hpp"
 
 #include "base/math/vector3.hpp"
+#include "pitch.hpp"
 
 #include "wrap_SDL.h" // for key ids
 
@@ -241,8 +242,9 @@ typedef std::vector<PlayerCommand> PlayerCommandQueue;
 
 e_PlayerRole GetRoleFromString(const std::string &roleString);
 
-const float pitchHalfW = 55; // only inside side- and backlines
-const float pitchHalfH = 36;
+// The lines of the pitch are not constants any more: GetPitch().halfW and
+// GetPitch().halfH (pitch.hpp).  The grass around them, the 'rim', keeps its
+// size.
 const float pitchFullHalfW = 60; // including 'rim'
 const float pitchFullHalfH = 40;
 const float lineHalfW = 0.06f;
