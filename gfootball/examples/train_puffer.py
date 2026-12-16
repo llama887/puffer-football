@@ -1502,17 +1502,39 @@ def load_resume_state(path):
   return state
 
 
+def restore_latest_adam(optimizer, state, device):
+  saved = torch.load(state['trainer_state'], map_location=device, weights_only=True)
+  if (saved['update'] != state['epoch'] or saved['global_step'] != state['global_step']
+      or saved['model_name'] != os.path.basename(state['checkpoint'])
+      or saved['run_id'] != os.path.basename(os.path.dirname(state['checkpoint']))):
+    raise ValueError('trainer state no longer matches the restart descriptor')
+  optimizer.load_state_dict(saved['optimizer_state_dict'])
+  steps = {int(v['step'].item()) for v in optimizer.state.values()}
+  if steps != {state['optimizer_steps']}:
+    raise ValueError('Adam step mismatch {}'.format(steps))
+  for p, slot in optimizer.state.items():
+    for name in ('exp_avg', 'exp_avg_sq'):
+      if slot[name].shape != p.shape or slot[name].device != p.device:
+        raise ValueError('Adam tensor mismatch {}'.format(name))
+  print('RESTORED Adam epoch={} step={} optimizer_steps={} adr_epoch={} device={}'.format(
+      state['epoch'], state['global_step'], state['optimizer_steps'],
+      state['adr']['epoch'], device), flush=True)
+
+
 def resume_trainer(trainer, state):
   """Put `trainer` where the earlier run stood at state['epoch']: its epoch
   and agent-step counts (checkpoint names, evaluation and snapshot timing,
   the touch reward's schedule) and its update count (the uniform-KL
-  anneal's t, one update per epoch).  The optimizer starts fresh: PufferLib
-  keeps its state only for the latest checkpoint."""
+  anneal's t, one update per epoch).  The optimizer starts fresh unless
+  state['trainer_state'] names the run's latest trainer state (PufferLib keeps
+  optimizer state only for the latest checkpoint); then Adam resumes from it."""
   trainer.epoch = int(state['epoch'])
   trainer.global_step = int(state['global_step'])
   trainer.last_log_step = trainer.global_step
   trainer.ppo.updates = int(state['epoch'])
   trainer.ppo.optimizer_steps = int(state.get('optimizer_steps', 0))
+  if state.get('trainer_state'):
+    restore_latest_adam(trainer.optimizer, state, trainer.config['device'])
 
 
 class FetchDrillStats:

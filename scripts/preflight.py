@@ -138,6 +138,15 @@ def _resume(args):
       entity_width=args.entity_width,
       carry_memory=args.carry_lstm_memory)
   policy.load_state_dict(torch.load(state['checkpoint'], map_location='cpu'))
+  if state.get('trainer_state'):
+    if 'seed' in state and args.seed != state['seed']:
+      raise ValueError("seed {} differs from the resumed run's {}".format(
+          args.seed, state['seed']))
+    matches = args.num_workers * args.envs_per_worker
+    if state.get('matches') is not None and matches != state['matches']:
+      raise ValueError("{} matches differ from the resumed run's {}".format(
+          matches, state['matches']))
+    train_puffer.restore_latest_adam(torch.optim.Adam(policy.parameters()), state, 'cpu')
   detail = 'epoch {} checkpoint {} loads'.format(state['epoch'],
                                                  state['checkpoint'])
   if args.adr_probe_defence != train_puffer.POOL_DEFENCE:

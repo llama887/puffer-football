@@ -53,7 +53,9 @@ if [[ -z ${PUFFER_SOCCER:-} ]]; then
   done
 fi
 PUFFER_SOCCER=${PUFFER_SOCCER:-/scratch/$USER/Puffer-Soccer}
-NUM_WORKERS=$((SLURM_CPUS_PER_TASK - 2))
+# Preflight (an argument-only CPU job) and training must play the same number
+# of matches; set NUM_WORKERS when they run with different CPU counts.
+NUM_WORKERS=${NUM_WORKERS:-$((SLURM_CPUS_PER_TASK - 2))}
 
 # Single-seed results on this task are not reliable: seeds of the same
 # configuration differ as much as different configurations do.  Submit as an
@@ -447,7 +449,8 @@ mkdir -p "$RUN_ROOT/checkpoints" "$REPO/sbatch/logs"
 # dir.  From /scratch that is ~280 ms per reset with multi-second stragglers
 # when 30 workers reset at once; from node-local memory it is ~28 ms.
 if [[ ${LOCAL_GAME_DATA:-1} == 1 ]]; then
-  LOCAL_DATA=/dev/shm/gfootball-data-${SLURM_JOB_ID}
+  # WANDB_TAG keeps two trainers that share a job from sharing a copy.
+  LOCAL_DATA=/dev/shm/gfootball-data-${SLURM_JOB_ID}${WANDB_TAG:+-$WANDB_TAG}
   mkdir -p "$LOCAL_DATA"
   cp -r "$GFOOTBALL_DATA_DIR/." "$LOCAL_DATA/"
   export GFOOTBALL_DATA_DIR="$LOCAL_DATA"
