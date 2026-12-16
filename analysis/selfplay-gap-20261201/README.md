@@ -167,8 +167,56 @@ Round 8 (queued 2026-12-11, control h7poss4 and h6poss): `h8p4x2`
 (`POSSESSION_POTENTIAL=0.4`, 2B steps) and `h8poss6` (`POSSESSION_POTENTIAL=0.6`).
 Report: `/scratch/wz2445/experiments/round8-score/report.txt`.
 
+Round 8 results (scored 2026-12-11, `round8-score/report.txt`): neither arm
+beats h6poss or h7poss4 by more than the seeds differ.
+
+| | h6poss | h7poss4 | h8p4x2 | h8poss6 |
+|---|---|---|---|---|
+| vs bot start, best / final | 0.52 / 0.50 | 0.48 / 0.57 | 0.59 / 0.44 | 0.50 / 0.44 |
+| vs bot d0.5, best / final | 0.33 / 0.19 | 0.29 / 0.21 | 0.31 / 0.16 | 0.35 / 0.23 |
+| self-play d0.5 goals, best | 0.22 | 0.24 | 0.20 | 0.55 |
+| ADR mean coverage at the end | 0.26 | 0.32 | 0.19 | 0.23 |
+
+Twice the steps did not widen ADR.  h8p4x2's mean coverage is 0.19, 0.19,
+0.22, 0.22, 0.22, 0.20 at epochs 10k to 60k: ball distance grows to 0.33 of
+its range while held share falls from 0.23 to 0.  Its schedules stretch with
+the run (the touch anneal ends at 80% of 2B steps), so its epoch 30k is not
+h7poss4's.  With `POSSESSION_POTENTIAL=0.6` the attack scores 0.55 against
+its own defence at d0.5 (0.20-0.24 in the other arms) and no more against
+the bot, so the defence is weaker.  Between 0.2 and 0.6 the possession
+potential has no more to give.
+
+How far a score moves by chance: one checkpoint (h8poss6 seed 0, best)
+scored again on the same 240 scenes with 30 workers instead of 14, which
+changes the engine's episode order, gave bot start 0.48 (0.50), self start
+0.70 (0.75) and self d0.5 0.61 (0.59).  Differences of 0.02-0.05 between
+single runs are noise; the arms above differ by about that.
+
 What a fully self-playing policy still needs after the foul fix, in order:
 scenes that start with the attack's own set piece (free kick, corner, goal
 kick, throw-in) so the taker learns to take it; scenes with the ball far from
 every player, so both sides learn to fetch it; and an ADR gate that does not
 rely on the built-in bot, which stops working once the ball is loose.
+
+## 6. Merged with main (2026-12-16)
+
+Branch `selfplay-gap` now holds origin/main 90b193c (the merge commit lists
+what was combined and how it was checked).  For this line of runs:
+
+- The launcher's scenes changed by default: `KEEPER_MARGIN=0.10` and
+  `ADR_HEAD_START_MIN=0.10` start the attack nearer a loose ball than the
+  keeper and the nearest defender.  Rounds 1-8 ran without them; pass both
+  as empty strings to train on those scenes.  Evaluation scenes and
+  `autopsy.py` scores are unchanged: 720 episodes of a round 8 checkpoint
+  come out identical before and after the merge.
+- main has its own payment for fouls, `PENALTY_VALUE`: the attack's penalties
+  only.  `FOUL_REWARD` also pays free kicks after a slide, to either team.
+  The trainer refuses the two together.
+- `FSP_DEFENCE_FRACTION` (the learner defends against an older snapshot's
+  attack; needs `ADR_PROBE_DEFENCE=pool`) aims at the weak defence of
+  section 5, and `ADR_RULE=ratio` at the stalled ranges.  Neither has been
+  run on this recipe.
+- The repo's engine is still the 2026-09-10 build, which plays these
+  scenes identically to one built from this tree
+  (`/scratch/wz2445/engine-main-20261216`; pass it as `ENGINE_DIR` for
+  `PITCH_SCALE_LADDER` or 16 and more directions).
