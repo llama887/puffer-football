@@ -220,3 +220,15 @@ what was combined and how it was checked).  For this line of runs:
   scenes identically to one built from this tree
   (`/scratch/wz2445/engine-main-20261216`; pass it as `ENGINE_DIR` for
   `PITCH_SCALE_LADDER` or 16 and more directions).
+- The trainer itself changed too: main's boundary GAE trains on the last
+  step of every 32-step segment, which earlier runs masked out.  A run on
+  this branch therefore differs from rounds 1-8 in more than its scenes, and
+  needs its own control.
+
+Round 9 (queued 2026-12-16, on this merge; controls h7poss4 and h6poss from
+the earlier code): `h9base` (the h7poss4 recipe unchanged: push,
+`HIDDEN_SIZE=512`, `FOUL_REWARD=1`, `POSSESSION_POTENTIAL=0.4`, on the new
+default scenes) and `h9ratio` (the same with `ADR_RULE=ratio`), seeds 0-2.
+h9base is the control for later rounds; h9ratio asks whether main's ratio
+rule widens the ranges that stalled at 0.19-0.32 coverage.  Report:
+`/scratch/wz2445/experiments/round9-score/report.txt`.
