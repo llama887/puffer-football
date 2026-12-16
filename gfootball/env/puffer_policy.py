@@ -15,6 +15,11 @@ import torch
 import pufferlib.pytorch
 
 from gfootball.env import entity_observation as entity
+from gfootball.env import kick_hold
+
+# The direction-score order added above 16 directions (FootballPolicy): one
+# period per 22.5-degree sector between two of the 16 named directions.
+SECTOR_ORDER = kick_hold.NAMED_DIRECTIONS
 
 
 class RunningNormalizer(torch.nn.Module):
@@ -128,6 +133,162 @@ class EntityEncoder(torch.nn.Module):
         (tokens[:, 0], tokens[:, 1], tokens[:, 2], pooled), dim=-1))
 
 
+class EntityEncoderV2(torch.nn.Module):
+  """Entity attention directly on physical/geometric entity observations.
+
+  Fixes three architectural pathologies of legacy EntityEncoder:
+  1. Bypasses per-slot RunningNormalizer(364), which zeroed out constant-per-slot
+     binary flags (teammate, is_self, present) and scrambled shared spatial
+     coordinates by 3-4x across distance-sorted player slots.
+  2. Adds learned entity-role embeddings (self, teammate GK/outfield, opponent
+     GK/outfield) and exact true-aspect-ratio world bearings (to goal centre,
+     both goal posts, goal mouth aperture, ball, and ball-to-goal line) while
+     keeping the environment observation layout unchanged at 364 floats.
+  3. Widens attention (default width=64) and pools teammates and opponents
+     separately with both mean and max reductions (7 * width -> output_size).
+  """
+
+  _POST_Y = 0.044
+  _PITCH_X = float(entity.PITCH_SIZE[0])
+  _PITCH_Y = float(entity.PITCH_SIZE[1])
+
+  def __init__(self, output_size, width=64, layers=2, heads=4):
+    super().__init__()
+    self.width = int(width)
+    self.context = torch.nn.Linear(entity.CONTEXT_FEATURES + 8, width)
+    self.ball = torch.nn.Linear(entity.BALL_FEATURES + 6, width)
+    self.player = torch.nn.Linear(entity.PLAYER_FEATURES + 4, width)
+    # 0=self, 1=teammate_gk, 2=teammate_outfield, 3=opponent_gk, 4=opponent_outfield
+    self.role_embedding = torch.nn.Embedding(5, width)
+    self.blocks = torch.nn.ModuleList(
+        torch.nn.TransformerEncoderLayer(
+            width, heads, dim_feedforward=2 * width, dropout=0.0,
+            batch_first=True, norm_first=True)
+        for _ in range(layers))
+    self.norm = torch.nn.LayerNorm(width)
+    self.output = torch.nn.Sequential(
+        pufferlib.pytorch.layer_init(torch.nn.Linear(7 * width, output_size)),
+        torch.nn.ReLU(),
+        torch.nn.LayerNorm(output_size))
+
+  def forward(self, observations):
+    features = self._build_features(observations)
+    with torch.autocast('cuda', dtype=torch.bfloat16,
+                        enabled=observations.is_cuda):
+      return self._attend(*features).float()
+
+  def _build_features(self, observations):
+    """Build clamped physical inputs + true-aspect-ratio bearings in float32."""
+    rows = observations.shape[0]
+    raw = observations.float()
+    ctx = raw[:, :entity.CONTEXT_FEATURES].clamp(-10.0, 10.0)
+    # steps_left is divided by 100 in entity_observation (range ~[0, 7]);
+    # bring it to O(1) without modifying raw observations in place.
+    steps_idx = entity.CONTEXT_FEATURE_INDEX['steps_left']
+    ctx = torch.cat((
+        ctx[:, :steps_idx],
+        ctx[:, steps_idx:steps_idx + 1] * (1.0 / 3.0),
+        ctx[:, steps_idx + 1:]), dim=-1)
+    goal_idx = entity.CONTEXT_FEATURE_INDEX['attacked_goal']
+    gx = raw[:, goal_idx] * self._PITCH_X
+    gy = raw[:, goal_idx + 1] * self._PITCH_Y
+    eps2 = 1e-8
+    g_dist = torch.sqrt(gx * gx + gy * gy + eps2)
+    g_ux, g_uy = gx / g_dist, gy / g_dist
+    tp_y = gy + self._POST_Y
+    bp_y = gy - self._POST_Y
+    tp_d = torch.sqrt(gx * gx + tp_y * tp_y + eps2)
+    bp_d = torch.sqrt(gx * gx + bp_y * bp_y + eps2)
+    tp_ux, tp_uy = gx / tp_d, tp_y / tp_d
+    bp_ux, bp_uy = gx / bp_d, bp_y / bp_d
+    # Signed sine of the angular goal mouth width seen from self.
+    goal_aperture = (bp_ux * tp_uy - bp_uy * tp_ux).clamp(-1.0, 1.0)
+    ctx_in = torch.cat((
+        ctx,
+        torch.stack((g_dist.clamp(0.0, 3.0), g_ux, g_uy,
+                     tp_ux, tp_uy, bp_ux, bp_uy, goal_aperture), dim=-1),
+    ), dim=-1)
+
+    ball = raw[:, entity.CONTEXT_FEATURES:entity.PLAYERS_START].clamp(-10.0, 10.0)
+    b_ox = entity.BALL_FEATURE_INDEX['offset_x']
+    bx = raw[:, entity.CONTEXT_FEATURES + b_ox] * self._PITCH_X
+    by = raw[:, entity.CONTEXT_FEATURES + b_ox + 1] * self._PITCH_Y
+    b_dist = torch.sqrt(bx * bx + by * by + eps2)
+    b_ux, b_uy = bx / b_dist, by / b_dist
+    bgx = gx - bx
+    bgy = gy - by
+    bg_dist = torch.sqrt(bgx * bgx + bgy * bgy + eps2)
+    bg_ux, bg_uy = bgx / bg_dist, bgy / bg_dist
+    ball_in = torch.cat((
+        ball,
+        torch.stack((b_dist.clamp(0.0, 3.0), b_ux, b_uy,
+                     bg_dist.clamp(0.0, 3.0), bg_ux, bg_uy), dim=-1),
+    ), dim=-1)
+
+    players_raw = raw[:, entity.PLAYERS_START:].reshape(
+        rows, entity.PLAYERS, entity.PLAYER_FEATURES)
+    p_idx = entity.PLAYER_FEATURE_INDEX
+    present = players_raw[..., p_idx['present']] > 0.5
+    is_mate = players_raw[..., p_idx['teammate']] > 0.5
+    is_self = players_raw[..., p_idx['is_self']] > 0.5
+    is_gk = players_raw[..., p_idx['goalkeeper']] > 0.5
+    px = players_raw[..., p_idx['offset_x']] * self._PITCH_X
+    py = players_raw[..., p_idx['offset_y']] * self._PITCH_Y
+    p_dist = torch.sqrt(px * px + py * py + eps2)
+    p_ux, p_uy = px / p_dist, py / p_dist
+    pbx = players_raw[..., p_idx['ball_offset_x']] * self._PITCH_X
+    pby = players_raw[..., p_idx['ball_offset_y']] * self._PITCH_Y
+    pb_dist = torch.sqrt(pbx * pbx + pby * pby + eps2)
+    pb_ux, pb_uy = pbx / pb_dist, pby / pb_dist
+    present_f = present.float().unsqueeze(-1)
+    player_in = torch.cat((
+        players_raw.clamp(-10.0, 10.0),
+        torch.stack((p_ux, p_uy, pb_ux, pb_uy), dim=-1),
+    ), dim=-1) * present_f
+
+    role_id = torch.where(
+        is_self, 0,
+        torch.where(is_mate,
+                    torch.where(is_gk, 1, 2),
+                    torch.where(is_gk, 3, 4)))
+    return ctx_in, ball_in, player_in, role_id, present, is_mate, is_self
+
+  def _attend(self, ctx_in, ball_in, player_in, role_id, present, is_mate,
+              is_self):
+    rows = ctx_in.shape[0]
+    player_tokens = (self.player(player_in) +
+                     self.role_embedding(role_id)) * present.unsqueeze(-1).to(
+                         ctx_in.dtype)
+    tokens = torch.cat((
+        self.context(ctx_in)[:, None],
+        self.ball(ball_in)[:, None],
+        player_tokens), dim=1)
+    ignore = torch.cat((present.new_zeros(rows, 2), ~present), dim=1)
+    for block in self.blocks:
+      tokens = block(tokens, src_key_padding_mask=ignore)
+    tokens = self.norm(tokens)
+    p_tok = tokens[:, 2:]
+    dtype = tokens.dtype
+
+    def masked_mean(mask):
+      w = mask.unsqueeze(-1).to(dtype)
+      return (p_tok * w).sum(dim=1) / w.sum(dim=1).clamp_min(1.0)
+
+    def masked_max(mask):
+      has_any = mask.any(dim=1, keepdim=True)
+      values = p_tok.masked_fill(~mask.unsqueeze(-1), -1e4).max(dim=1).values
+      return torch.where(has_any, values, torch.zeros_like(values))
+
+    self_tok = masked_mean(present & is_self)
+    mate_mask = present & is_mate & ~is_self
+    opp_mask = present & ~is_mate
+    return self.output(torch.cat((
+        tokens[:, 0], tokens[:, 1], self_tok,
+        masked_mean(mate_mask), masked_max(mate_mask),
+        masked_mean(opp_mask), masked_max(opp_mask)), dim=-1))
+
+
+
 def _piece_steps(done):
   """Each grid position's episode piece, its step within it, and the piece's
   rank by length (longest first); positions are segment * horizon + step."""
@@ -204,17 +365,45 @@ class FootballPolicy(torch.nn.Module):
   cell (forward_eval); training runs whole windows through cuDNN as packed
   episode pieces (forward).  Both use the same weights and give the same
   numbers.
+
+  The actor head follows the env's kick_hold.ActionLayout (read from its
+  action count).  A flat layout gets one score per action (`actor`).  A
+  factored one, whose actions are (direction, button) pairs, gets a
+  direction score (`actor_direction`) and a button score (`actor_button`),
+  and a pair's logit is their sum: the joint softmax over action_count
+  actions is then exactly two independent choices, so sampling, log-probs
+  and the KL terms work on it unchanged.  With `direction_harmonics` M > 0
+  the scores of the directions themselves (keep and release are scored on
+  their own) are a Fourier series of order M over the direction angles,
+  so neighbouring directions share weights; 0 scores each direction
+  freely.  With more than 16 directions the series also has the order-16
+  term (SECTOR_ORDER), whose period is the 22.5 degrees between two of the
+  16 named directions: it scores where a direction sits between them the
+  same way all round, so the policy can aim a kick between two of them
+  without the low orders having to peak sharply.  Either way the logits
+  come out as one row of action_count.
   """
 
   is_continuous = False
 
-  def __init__(self, env, hidden_size=256, network='mlp'):
+  def __init__(self, env, hidden_size=256, network='mlp',
+               direction_harmonics=0, entity_width=64, carry_memory=False):
     super().__init__()
     observation_size = int(np.prod(env.single_observation_space.shape))
     self.hidden_size = hidden_size
     self.network = network
+    self.entity_width = int(entity_width)
+    self.freeze_inactive_rnn = network == 'entity'
     self.normalizer = RunningNormalizer(observation_size)
-    if network == 'transformer':
+    if network == 'entity':
+      if observation_size != entity.SIZE:
+        raise ValueError('the entity encoder reads entity observations '
+                         '({} features), got {}'.format(
+                             entity.SIZE, observation_size))
+      self.encoder = EntityEncoderV2(hidden_size, width=self.entity_width)
+      self.register_buffer('memory_carried',
+                           torch.tensor(int(bool(carry_memory))))
+    elif network == 'transformer':
       if observation_size != entity.SIZE:
         raise ValueError('the transformer reads entity observations '
                          '({} features), got {}'.format(
@@ -231,15 +420,53 @@ class FootballPolicy(torch.nn.Module):
           torch.nn.LayerNorm(hidden_size),
       )
     else:
-      raise ValueError("network must be 'mlp' or 'transformer'")
+      raise ValueError("network must be 'mlp', 'transformer' or 'entity'")
     self.rnn = torch.nn.LSTM(hidden_size, hidden_size)
     for name, parameter in self.rnn.named_parameters():
       if 'bias' in name:
         torch.nn.init.constant_(parameter, 0)
       else:
         torch.nn.init.orthogonal_(parameter, 1.0)
-    self.actor = pufferlib.pytorch.layer_init(
-        torch.nn.Linear(hidden_size, env.single_action_space.n), std=0.01)
+    self.action_count = int(env.single_action_space.n)
+    layout = kick_hold.layout(self.action_count)
+    self.factored = layout.factored
+    direction_harmonics = int(direction_harmonics)
+    if direction_harmonics and not self.factored:
+      raise ValueError('direction harmonics need factored actions')
+    if not 0 <= 2 * direction_harmonics < layout.directions:
+      raise ValueError('direction harmonics must be in [0, {})'.format(
+          layout.directions // 2))
+    if self.factored:
+      # Saved with the weights, so a snapshot rebuilds its own head.
+      self.register_buffer('factored_action_count',
+                           torch.tensor(self.action_count))
+      self.register_buffer('direction_harmonics',
+                           torch.tensor(direction_harmonics))
+      angles = torch.as_tensor(kick_hold.direction_angles(layout.directions),
+                               dtype=torch.float32)
+      orders = list(range(1, direction_harmonics + 1))
+      if (direction_harmonics and
+          layout.directions > kick_hold.NAMED_DIRECTIONS and
+          SECTOR_ORDER not in orders):
+        orders.append(SECTOR_ORDER)
+      # (directions, 2 * orders + 1): 1, cos(m a), sin(m a) for each order.
+      basis = [torch.ones_like(angles)] + [
+          function(order * angles)
+          for order in orders
+          for function in (torch.cos, torch.sin)]
+      self.register_buffer('direction_basis', torch.stack(basis, -1),
+                           persistent=False)
+      # keep and release, then one score per direction or per coefficient.
+      direction_scores = 2 + (len(basis) if direction_harmonics
+                              else layout.directions)
+      self.actor_direction = pufferlib.pytorch.layer_init(
+          torch.nn.Linear(hidden_size, direction_scores), std=0.01)
+      self.actor_button = pufferlib.pytorch.layer_init(
+          torch.nn.Linear(hidden_size, len(kick_hold.button_choice_names(
+              layout.power_kicks))), std=0.01)
+    else:
+      self.actor = pufferlib.pytorch.layer_init(
+          torch.nn.Linear(hidden_size, self.action_count), std=0.01)
     self.critic = pufferlib.pytorch.layer_init(
         torch.nn.Linear(hidden_size, 1), std=1.0)
 
@@ -259,8 +486,39 @@ class FootballPolicy(torch.nn.Module):
     keep = (~done.bool()).to(hidden.dtype).unsqueeze(-1)
     return hidden * keep, cell * keep
 
+  def reset_flags(self, observations, done):
+    """Step-level memory-reset flags matching forward_eval.
+
+    With freeze_inactive_rnn (network='entity'), zeroed warmup/inactive rows
+    do not advance LSTM state, so the first active step after an inactive row
+    starts from zero memory just as forward_eval keeps zero across the warmup.
+    """
+    done_bool = done.bool()
+    if not self.freeze_inactive_rnn:
+      return done_bool
+    inactive = observations.flatten(2).abs().sum(dim=-1) == 0
+    prev_inactive = torch.zeros_like(inactive)
+    prev_inactive[:, 1:] = inactive[:, :-1]
+    return done_bool | prev_inactive
+
+  def _actor(self, hidden):
+    """Logits over every action (action_count): the flat head's, or for a
+    factored head the direction score plus the button score of every pair,
+    in kick_hold's pair order (direction * buttons + button)."""
+    if not self.factored:
+      return self.actor(hidden)
+    direction = self.actor_direction(hidden)
+    if self.direction_basis.shape[1] > 1:
+      direction = torch.cat(
+          (direction[..., :2], direction[..., 2:] @ self.direction_basis.T),
+          dim=-1)
+    button = self.actor_button(hidden)
+    return (direction.unsqueeze(-1) + button.unsqueeze(-2)).flatten(-2)
+
   def _encode(self, observations):
     """Trunk features of flat (rows, features) observations."""
+    if self.network == 'entity':
+      return self.encoder(observations)
     normalized = self.normalizer(observations)
     if self.network == 'transformer':
       return self.encoder(normalized, observations)
@@ -279,12 +537,18 @@ class FootballPolicy(torch.nn.Module):
         state, observations.shape[0], observations)
     hidden, cell = self._reset_finished(hidden, cell, state.get('done'))
     encoded = self._encode(observations)
-    hidden, cell = torch.lstm_cell(
+    new_hidden, new_cell = torch.lstm_cell(
         encoded, (hidden, cell), self.rnn.weight_ih_l0, self.rnn.weight_hh_l0,
         self.rnn.bias_ih_l0, self.rnn.bias_hh_l0)
+    if self.freeze_inactive_rnn:
+      inactive = observations.abs().sum(dim=-1, keepdim=True) == 0
+      hidden = torch.where(inactive, hidden, new_hidden)
+      cell = torch.where(inactive, cell, new_cell)
+    else:
+      hidden, cell = new_hidden, new_cell
     state['lstm_h'] = hidden
     state['lstm_c'] = cell
-    return self.actor(hidden), self.critic(hidden).squeeze(-1)
+    return self._actor(hidden), self.critic(hidden).squeeze(-1)
 
   def forward(self, observations, state=None):
     """Backprop through time over (segments, horizon) training windows.
@@ -314,7 +578,7 @@ class FootballPolicy(torch.nn.Module):
     if pieces is None:
       if done is None:
         done = encoded.new_zeros(segments, horizon)
-      pieces = episode_pieces(done)
+      pieces = episode_pieces(self.reset_flags(observations, done))
     starting_hidden = state.get('lstm_h')
     starting_cell = state.get('lstm_c')
     if starting_hidden is not None:
@@ -343,7 +607,7 @@ class FootballPolicy(torch.nn.Module):
     packed, _ = self.rnn(torch.nn.utils.rnn.PackedSequence(
         padded.index_select(0, order), batch_sizes), memory)
     hidden = packed.data.index_select(0, inverse)
-    return self.actor(hidden), self.critic(hidden).view(segments, horizon)
+    return self._actor(hidden), self.critic(hidden).view(segments, horizon)
 
 
 # Checkpoints before the packed cuDNN forward held the recurrence as an
@@ -371,7 +635,9 @@ def hidden_size_from_state_dict(state_dict):
 
 
 def network_from_state_dict(state_dict):
-  """Recover the trunk ('mlp' or 'transformer') a checkpoint was saved from."""
+  """Recover the trunk ('mlp', 'transformer' or 'entity') from a checkpoint."""
+  if 'encoder.role_embedding.weight' in state_dict:
+    return 'entity'
   if any(key.startswith('encoder.blocks.') for key in state_dict):
     return 'transformer'
   return 'mlp'
@@ -390,18 +656,56 @@ def save_policy_snapshot(policy, path):
   os.replace(partial, path)
 
 
+def action_count_from_state_dict(state_dict):
+  """How many actions a checkpoint's head chooses among: a factored head
+  saves it, a flat head has one actor row per action."""
+  if 'factored_action_count' in state_dict:
+    return int(state_dict['factored_action_count'])
+  return int(state_dict['actor.weight'].shape[0])
+
+
+def snapshot_action_layout(path):
+  """The kick_hold.ActionLayout of a snapshot's action head.  A
+  16-direction snapshot plays the engine's 'directions16' action set, so it
+  needs an engine built with them."""
+  state_dict = torch.load(path, map_location='cpu', weights_only=True)
+  return kick_hold.layout(action_count_from_state_dict(state_dict))
+
+
+def snapshot_memory_window(path, default=32):
+  """The memory window a snapshot was trained with: None if it recorded
+  memory_carried=1 (whole-episode carried LSTM state), else `default`."""
+  if path in ('random', 'idle') or str(path).startswith('bot:'):
+    return default
+  state_dict = torch.load(path, map_location='cpu', weights_only=True)
+  return None if int(state_dict.get('memory_carried', 0)) else default
+
+
 def load_frozen_policy(path, env):
   """Load a snapshot for inference only, on the CPU, single threaded."""
   state_dict = torch.load(path, map_location='cpu', weights_only=True)
   # Built for the observation the snapshot was trained on, which can differ
   # from `env`'s (a simple115 opponent in an entity-observation match).
+  # Its action head too: 19 default actions, more with power kicks or 16
+  # directions, or factored pairs with their direction harmonics
+  # (kick_hold.layout).
+  actions = (action_count_from_state_dict(state_dict)
+             if 'actor.weight' in state_dict or
+             'factored_action_count' in state_dict
+             else env.single_action_space.n)
   spaces = SimpleNamespace(
       single_observation_space=SimpleNamespace(
           shape=tuple(state_dict['normalizer.mean'].shape)),
-      single_action_space=env.single_action_space)
+      single_action_space=SimpleNamespace(n=actions))
+  network = network_from_state_dict(state_dict)
+  entity_width = (int(state_dict['encoder.role_embedding.weight'].shape[1])
+                  if network == 'entity' else 64)
+  carry_memory = bool(int(state_dict.get('memory_carried', 0)))
   policy = FootballPolicy(
       spaces, hidden_size=hidden_size_from_state_dict(state_dict),
-      network=network_from_state_dict(state_dict))
+      network=network,
+      direction_harmonics=int(state_dict.get('direction_harmonics', 0)),
+      entity_width=entity_width, carry_memory=carry_memory)
   policy.load_state_dict(upgrade_state_dict(state_dict))
   policy.eval()
   for parameter in policy.parameters():

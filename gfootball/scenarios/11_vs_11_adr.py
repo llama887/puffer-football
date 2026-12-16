@@ -3,13 +3,16 @@
 
 Every episode reads its settings from the config value adr.VALUES (one
 value per ADR setting; the start values when it is absent): the ball sits
-`ball_distance` from the attacked goal line at y `ball_lateral`; the two
+`ball_distance` from the attacked goal line at y `ball_lateral` (scaled
+with the ball's distance when adr.LATERAL_SCALING is 'reach'); the two
 carriers stand squarely behind it; the other attackers ring the ball and the
 defence holds its formation, both blended toward real match formations by
 `formation`; then `blockers` goal-side blockers, `attackers_ahead` attackers
 between the ball and the goal, the race for the ball (`fetch_distance`,
-`defender_head_start`) and `held_share` of the outfield players holding a
-direction.  Offside is on once the formation is a real match shape, with
+`defender_head_start`; the keepers stay on their goal lines, and only with
+the config value adr.KEEPER_MARGIN does the defending keeper count, the
+attacker then starting nearer the ball than it too) and `held_share` of the
+outfield players holding a direction.  Offside is on once the formation is a real match shape, with
 every attacker placed onside.  The config value adr.HELD_DIRECTIONS lists
 the held directions per agent (adr.read_scene); puffer_env presses them on
 the first step, outside training.
@@ -263,6 +266,10 @@ def _push_out(point, ball_x, ball_y, radius, rng):
 
   Bearings that would leave the pitch are retried at random, so a player
   pushed off the ball near a goal line or touchline still lands in play.
+  Returns the point and whether it is at `radius`: after 40 bearings off
+  the pitch (none may exist, e.g. 1.16 from a ball on halfway, where the
+  farthest corner is at most 1.04 away) the last one is clipped onto the
+  pitch, closer than `radius`.
   """
   dx, dy = point[0] - ball_x, point[1] - ball_y
   angle = math.atan2(dy, dx) if math.hypot(dx, dy) > 1e-6 else (
@@ -271,9 +278,10 @@ def _push_out(point, ball_x, ball_y, radius, rng):
     x = ball_x + radius * math.cos(angle)
     y = ball_y + radius * math.sin(angle)
     if abs(x) <= _PITCH_X and abs(y) <= _PITCH_Y:
-      return [x, y]
+      return [x, y], True
     angle = rng.uniform(-math.pi, math.pi)
-  return [max(-_PITCH_X, min(_PITCH_X, x)), max(-_PITCH_Y, min(_PITCH_Y, y))]
+  return [max(-_PITCH_X, min(_PITCH_X, x)),
+          max(-_PITCH_Y, min(_PITCH_Y, y))], False
 
 
 def _chance_count(value, rng):
@@ -286,20 +294,77 @@ def _race_for_the_ball(positions, roles, ball_x, ball_y, fetch, head_start,
                        rng):
   """Nearest attacker exactly `fetch` from the ball, nearest outfield
   defender exactly `fetch + head_start` (at least 0.03), everyone else of
-  each team at least that far.  The keepers are not moved."""
+  each team at least that far.  The keepers are not moved.  Returns
+  whether both nearest players could be put at their distances (_push_out).
+  """
   distance = lambda i: math.hypot(positions[i][0] - ball_x,
                                   positions[i][1] - ball_y)
-  defender_reach = max(0.03, fetch + head_start)
-  for team, reach in (('attacker', fetch), ('defender', defender_reach)):
+  reached = True
+  for team, reach in (('attacker', fetch),
+                      ('defender', _defender_reach(fetch, head_start))):
     members = [i for i, role in enumerate(roles)
                if (role == 'attacker') == (team == 'attacker')]
     for i in members:
       if distance(i) < reach:
-        positions[i] = _push_out(positions[i], ball_x, ball_y,
-                                 reach + rng.uniform(0.0, 0.05), rng)
+        positions[i], _ = _push_out(positions[i], ball_x, ball_y,
+                                    reach + rng.uniform(0.0, 0.05), rng)
     nearest = min(members, key=distance)
-    positions[nearest] = _push_out(positions[nearest], ball_x, ball_y, reach,
-                                   rng)
+    positions[nearest], placed = _push_out(positions[nearest], ball_x,
+                                           ball_y, reach, rng)
+    reached = reached and placed
+  return reached
+
+
+def _defender_reach(fetch, head_start):
+  """The nearest outfield defender's requested distance from the ball."""
+  return max(0.03, fetch + head_start)
+
+
+# fetch_distance's minimum: the carrier at the ball, no race.
+_CARRIER_FETCH = adr.PARAMETERS[adr.PARAMETER_INDEX['fetch_distance']].minimum
+
+
+def _attacker_reach(fetch, keeper, keeper_margin):
+  """The nearest attacker's distance from the ball: `fetch`, or with a
+  `keeper_margin` (adr.KEEPER_MARGIN) at most the defending keeper's
+  distance `keeper` minus the margin, so the keeper, which stays on its goal
+  line, starts that much farther from the ball than the attacker.  Never
+  under _CARRIER_FETCH: a ball that close to the keeper starts at the
+  carrier's feet."""
+  if keeper_margin is None:
+    return fetch
+  return max(_CARRIER_FETCH, min(fetch, keeper - float(keeper_margin)))
+
+
+def _race_record(spaced, roles, ball_x, ball_y, direction, fetch, head_start,
+                 reached, requested_fetch=None):
+  """The race as requested and as built (adr.RACE): the nearest attacker's
+  and nearest outfield defender's distances from the ball after every
+  adjustment (overlap relaxation, onside), the defending keeper's (it stands
+  on the goal line it defends, (direction, 0)), and whether the race is
+  feasible: both nearest players were placed at their distances and stayed
+  within adr.RACE_TOLERANCE of them.  `fetch` is the attacker's requested
+  distance; `requested_fetch` the fetch_distance setting when the keeper
+  shortened it (_attacker_reach), recorded with 'fetch_capped'."""
+  distance = lambda point: math.hypot(point[0] - ball_x, point[1] - ball_y)
+  attacker = min(distance(point) for point, role in zip(spaced, roles)
+                 if role == 'attacker')
+  defender = min(distance(point) for point, role in zip(spaced, roles)
+                 if role != 'attacker')
+  requested_defender = _defender_reach(fetch, head_start)
+  requested_fetch = fetch if requested_fetch is None else requested_fetch
+  return {
+      'requested_attacker': fetch,
+      'requested_defender': requested_defender,
+      'requested_fetch': requested_fetch,
+      'fetch_capped': bool(fetch < requested_fetch - 1e-9),
+      'attacker': attacker,
+      'defender': defender,
+      'keeper': math.hypot(direction - ball_x, ball_y),
+      'feasible': bool(
+          reached and abs(attacker - fetch) <= adr.RACE_TOLERANCE and
+          abs(defender - requested_defender) <= adr.RACE_TOLERANCE),
+  }
 
 
 def build_scenario(builder):
@@ -309,12 +374,24 @@ def build_scenario(builder):
   settings = values.get(adr.VALUES) or {
       parameter.name: parameter.start for parameter in adr.PARAMETERS}
   rng = random.Random('{}:{}:adr'.format(seed, episode))
-  attack_right = ((seed + episode) // _DIRECTION_PERIOD) % 2 == 0
+  attacking_team = values.get(adr.ATTACKING_TEAM)
+  if attacking_team is None:
+    attack_right = ((seed + episode) // _DIRECTION_PERIOD) % 2 == 0
+  elif attacking_team in ('left', 'right'):
+    # The left team attacks the goal on the right.
+    attack_right = attacking_team == 'left'
+  else:
+    raise ValueError('{} must be left or right, got {!r}'.format(
+        adr.ATTACKING_TEAM, attacking_team))
   builder._config['reverse_team_processing'] = not attack_right
+  # Which side attacks, for adr.read_scene: at ball_distance 1.0 the ball
+  # sits at x = 0 whichever side attacks, so its x cannot tell.
+  values[adr.ATTACKING_LEFT] = attack_right
   direction = 1.0 if attack_right else -1.0
   distance = float(settings['ball_distance'])
   ball_x = direction * (1.0 - distance)
-  ball_y = float(settings['ball_lateral'])
+  ball_y = adr.ball_y(settings['ball_lateral'], distance,
+                      values.get(adr.LATERAL_SCALING, 'absolute'))
   builder.SetBallPosition(ball_x, ball_y)
   formation = max(0.0, min(1.0, float(settings['formation'])))
   progress = max(0.0, min(1.0, (distance - 0.1) / 0.9))
@@ -325,6 +402,15 @@ def build_scenario(builder):
   builder.config().offsides = offsides
   builder.config().end_episode_on_score = True
   builder.config().end_episode_on_out_of_play = True
+  if values.get(adr.BOT_DIFFICULTY) is not None:
+    # The defending team only.  Difficulty also scales every player's stats
+    # on its team, agent-controlled or not (x(0.3 + 0.7 d)), so the attack
+    # keeps the engine default, as in GRF's stock easy/medium/hard scenarios.
+    difficulty = float(values[adr.BOT_DIFFICULTY])
+    if attack_right:
+      builder.config().right_team_difficulty = difficulty
+    else:
+      builder.config().left_team_difficulty = difficulty
 
   attacking_team = Team.e_Left if attack_right else Team.e_Right
   goalside = max(0, min(10, _chance_count(float(settings['blockers']), rng)))
@@ -358,23 +444,35 @@ def build_scenario(builder):
                     _chance_count(float(settings['attackers_ahead']), rng))
   ahead = (_place_attackers_ahead(positions, roles, ball_x, ball_y, direction,
                         ahead_count, rng) if ahead_count else [])
-  _race_for_the_ball(positions, roles, ball_x, ball_y,
-                     float(settings['fetch_distance']),
-                     float(settings['defender_head_start']), rng)
+  requested_fetch = float(settings['fetch_distance'])
+  head_start = float(settings['defender_head_start'])
+  # With a keeper margin (adr.KEEPER_MARGIN, training scenes) the attacker
+  # starts nearer the ball than the defending keeper too.
+  fetch = _attacker_reach(requested_fetch,
+                          math.hypot(direction - ball_x, ball_y),
+                          values.get(adr.KEEPER_MARGIN))
+  reached = _race_for_the_ball(positions, roles, ball_x, ball_y, fetch,
+                               head_start, rng)
   held = [0] * 22
   held_share = float(settings['held_share'])
   for row in outfield:
     if rng.random() < held_share:
       held[(0 if row[0] == Team.e_Left else 11) + row[1]] = rng.choice(
           _DIRECTION_ACTIONS)
-  racing = float(settings['fetch_distance']) > 0.035
+  racing = fetch > 0.035
   values[adr.LOOSE_BALL] = racing
   values[adr.HELD_DIRECTIONS] = held
-  spaced = _separate([tuple(p) for p in positions])
+  # The scene is relative to the pitch, but two players still need a body's
+  # width between them: on a smaller pitch that is a larger share of it.
+  spaced = _separate([tuple(p) for p in positions],
+                     min_gap=_MIN_GAP / min(builder.PitchScale()))
   if offsides or (ahead and not racing):
     # In a race only offside matters (the race already placed everyone).
     _keep_attackers_ahead(spaced, roles, [] if racing else ahead, ball_x, ball_y,
                       direction, lane=not racing)
+  values[adr.RACE] = _race_record(spaced, roles, ball_x, ball_y, direction,
+                                  fetch, head_start, reached,
+                                  requested_fetch=requested_fetch)
   for team in (Team.e_Left, Team.e_Right):
     builder.SetTeam(team)
     for index, (_, _, role) in enumerate(_FORMATION):

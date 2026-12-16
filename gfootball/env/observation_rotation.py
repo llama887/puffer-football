@@ -167,6 +167,14 @@ _FLIPPED_ACTION = {
     football_action_set.action_bottom_left:
         football_action_set.action_top_right,
 }
+if football_action_set.DIRECTION16_SUPPORTED:
+  # DIRECTION16_NAMES goes once round the circle, so the opposite of each is
+  # four places on.
+  _DIRECTIONS16 = [getattr(football_action_set, 'action_' + name)
+                   for name in football_action_set.DIRECTION16_NAMES]
+  _FLIPPED_ACTION.update(
+      (action, _DIRECTIONS16[(i + 4) % 8])
+      for i, action in enumerate(_DIRECTIONS16))
 
 
 def flip_single_action(action, config):

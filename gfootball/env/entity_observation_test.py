@@ -5,6 +5,7 @@ import numpy as np
 
 from gfootball.env import entity_observation as entity
 from gfootball.env import football_action_set
+from gfootball.env import kick_hold
 
 
 ACTIONS = [str(action) for action in
@@ -236,6 +237,67 @@ class EntityObservationTest(absltest.TestCase):
     self.assertEqual(press('release_sprint'), {'dribble'})
     self.assertEqual(press('release_dribble'), set())
     self.assertEqual(press('idle'), set())
+
+  def test_a_sixteen_direction_holds_half_of_each_neighbour(self):
+    """An in-between direction replaces the held direction with 0.5 on the
+    two default directions it lies between; a default one replaces it back
+    with a single 1."""
+    sticky = np.zeros((1, entity.STICKY_ACTIONS), np.float32)
+    sticky_names = [str(action) for action in
+                    football_action_set.get_sticky_actions(
+                        {'action_set': 'default'})]
+    names = entity._ACTION_NAMES
+
+    def press(name):
+      entity.press_buttons(sticky, np.array([names.index(name)]))
+      return {sticky_names[i]: float(sticky[0, i])
+              for i in np.flatnonzero(sticky[0])}
+
+    self.assertEqual(press('left'), {'left': 1.0})
+    self.assertEqual(press('sprint'), {'left': 1.0, 'sprint': 1.0})
+    self.assertEqual(press('top_top_right'),
+                     {'top_right': 0.5, 'top': 0.5, 'sprint': 1.0})
+    self.assertEqual(press('shot'),
+                     {'top_right': 0.5, 'top': 0.5, 'sprint': 1.0})
+    self.assertEqual(press('right_bottom_right'),
+                     {'bottom_right': 0.5, 'right': 0.5, 'sprint': 1.0})
+    self.assertEqual(press('bottom'), {'bottom': 1.0, 'sprint': 1.0})
+    self.assertEqual(press('left_top_left'),
+                     {'top_left': 0.5, 'left': 0.5, 'sprint': 1.0})
+    self.assertEqual(press('release_direction'), {'sprint': 1.0})
+
+  def test_an_angle_code_splits_by_closeness_to_each_neighbour(self):
+    """A direction between the 16 (an angle code) replaces the held
+    direction with its share of the two default directions it lies
+    between, the nearer one getting more; codes on a 16-direction angle
+    match that direction's row."""
+    sticky_names = [str(action) for action in
+                    football_action_set.get_sticky_actions(
+                        {'action_set': 'default'})]
+
+    def press(turns):
+      sticky = np.zeros((1, entity.STICKY_ACTIONS), np.float32)
+      sticky[0, sticky_names.index('left')] = 1
+      sticky[0, sticky_names.index('dribble')] = 1
+      entity.press_buttons(sticky, np.array([kick_hold.angle_code(turns)]))
+      return {sticky_names[i]: round(float(sticky[0, i]), 4)
+              for i in np.flatnonzero(sticky[0])}
+
+    self.assertEqual(press(7.5 / 360), {'right': round(5 / 6, 4),
+                                        'top_right': round(1 / 6, 4),
+                                        'dribble': 1.0})
+    self.assertEqual(press(-7.5 / 360), {'right': round(5 / 6, 4),
+                                         'bottom_right': round(1 / 6, 4),
+                                         'dribble': 1.0})
+    self.assertEqual(press(0.25), {'top': 1.0, 'dribble': 1.0})
+    names = entity._ACTION_NAMES
+    for name, turns in (('top_top_right', 67.5 / 360),
+                        ('right_bottom_right', 337.5 / 360)):
+      code = kick_hold.angle_code(turns)
+      np.testing.assert_array_equal(entity._PRESS_BUTTONS[code],
+                                    entity._PRESS_BUTTONS[names.index(name)])
+      np.testing.assert_array_equal(entity._KEEP_BUTTONS[code],
+                                    entity._KEEP_BUTTONS[names.index(name)])
 
 
 if __name__ == '__main__':

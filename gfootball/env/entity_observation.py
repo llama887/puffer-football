@@ -27,13 +27,15 @@ tokens (better generalization) and only the landmark offsets say where it
 is.  Offsets are divided by the pitch's length and width (PITCH_SIZE), so
 they lie in [-1, 1].  The axes stay aligned with the pitch, +x toward the
 goal the agent attacks (the engine turns the pitch for the right team):
-the eight movement actions are pitch directions, so a frame that turned
-with the player would no longer match what an action does.
+the movement actions (8, or 16 with the in-between ones) are pitch
+directions, so a frame that turned with the player would no longer match
+what an action does.
 """
 
 import numpy as np
 
 from gfootball.env import football_action_set
+from gfootball.env import kick_hold
 
 TEAM = 11
 PLAYERS = 2 * TEAM
@@ -44,11 +46,17 @@ STEPS_LEFT_SCALE = 100.0
 _PLAYER_VELOCITY_SCALE = 0.02
 _BALL_VELOCITY_SCALE = 0.05
 # Pitch length and width in observation units (x in [-1, 1], y in
-# [-0.42, 0.42]); offsets are divided by these.
+# [-0.42, 0.42]); offsets are divided by these.  They are the full-size
+# pitch's at every pitch size (gfootball/env/pitch.py): observations keep
+# their units on a smaller pitch, where only the goals and touchlines the
+# context block points at are closer.
 PITCH_SIZE = np.array([2.0, 0.84], dtype=np.float32)
 
+# The engine's actions, with the 16-direction ones (football_action_set.
+# DIRECTION16_NAMES) after the default 19, so the button tables cover both.
 _ACTION_NAMES = [str(action) for action in
-                 football_action_set.action_set_dict['default']]
+                 football_action_set.action_set_dict['default']] + list(
+                     football_action_set.DIRECTION16_NAMES)
 _STICKY_NAMES = [str(action) for action in
                  football_action_set.get_sticky_actions(
                      {'action_set': 'default'})]
@@ -87,27 +95,63 @@ PLAYERS_START = CONTEXT_FEATURES + BALL_FEATURES
 SIZE = PLAYERS_START + PLAYERS * PLAYER_FEATURES
 
 
+# The two default directions each 16-direction one lies between.
+_BETWEEN = {
+    'right_top_right': ('right', 'top_right'),
+    'top_top_right': ('top_right', 'top'),
+    'top_top_left': ('top', 'top_left'),
+    'left_top_left': ('top_left', 'left'),
+    'left_bottom_left': ('left', 'bottom_left'),
+    'bottom_bottom_left': ('bottom_left', 'bottom'),
+    'bottom_bottom_right': ('bottom', 'bottom_right'),
+    'right_bottom_right': ('bottom_right', 'right'),
+}
+
+
 def _button_tables():
-  """Per action: which sticky buttons it keeps and which it presses.
+  """Per action, then per angle code (kick_hold.ANGLE_CODES on): which
+  sticky buttons it keeps and what it presses.
 
   A direction replaces the held direction; release_direction drops it;
   sprint/dribble and their releases set or clear their own button; every
-  other action leaves the buttons alone.
+  other action leaves the buttons alone.  A 16-direction one holds 0.5 on
+  each of the two default directions it lies between, so the row keeps its
+  size and an 8-direction policy reads it as the nearest directions.  An
+  angle code splits the same way by how close it is to each of the two
+  (0.5 each halfway, as for the 16).
   """
-  keep = np.ones((len(_ACTION_NAMES), STICKY_ACTIONS), dtype=bool)
-  press = np.zeros((len(_ACTION_NAMES), STICKY_ACTIONS), dtype=bool)
+  rows = kick_hold.ANGLE_CODES + kick_hold.ANGLE_GRID
+  assert kick_hold.ANGLE_CODES == len(_ACTION_NAMES)
+  keep = np.ones((rows, STICKY_ACTIONS), dtype=np.float32)
+  press = np.zeros((rows, STICKY_ACTIONS), dtype=np.float32)
   directions = [i for i, name in enumerate(_STICKY_NAMES)
                 if name not in ('sprint', 'dribble')]
+  # The default directions counter-clockwise from right, 45 degrees apart.
+  around = [_STICKY_NAMES.index(name) for name in (
+      'right', 'top_right', 'top', 'top_left', 'left', 'bottom_left',
+      'bottom', 'bottom_right')]
+  for step in range(kick_hold.ANGLE_GRID):
+    code = kick_hold.ANGLE_CODES + step
+    keep[code, directions] = 0
+    eighths = 8 * kick_hold.angle_code_turns(code)
+    lower = int(np.floor(eighths))
+    share = eighths - lower
+    press[code, around[lower % 8]] += 1 - share
+    press[code, around[(lower + 1) % 8]] += share
   for action, name in enumerate(_ACTION_NAMES):
     if name in _STICKY_NAMES:
       button = _STICKY_NAMES.index(name)
       if button in directions:
-        keep[action, directions] = False
-      press[action, button] = True
+        keep[action, directions] = 0
+      press[action, button] = 1
+    elif name in _BETWEEN:
+      keep[action, directions] = 0
+      for neighbour in _BETWEEN[name]:
+        press[action, _STICKY_NAMES.index(neighbour)] = 0.5
     elif name == 'release_direction':
-      keep[action, directions] = False
+      keep[action, directions] = 0
     elif name in ('release_sprint', 'release_dribble'):
-      keep[action, _STICKY_NAMES.index(name[len('release_'):])] = False
+      keep[action, _STICKY_NAMES.index(name[len('release_'):])] = 0
   return keep, press
 
 
@@ -123,7 +167,7 @@ def press_buttons(sticky, actions):
   engine queries per player per step of asking the engine.
   """
   sticky *= _KEEP_BUTTONS[actions]
-  sticky[_PRESS_BUTTONS[actions]] = 1
+  np.maximum(sticky, _PRESS_BUTTONS[actions], out=sticky)
   return sticky
 
 
@@ -141,7 +185,7 @@ def _team_block(view, team, length):
   return positions, velocities, keepers, tired
 
 
-def _build_side(views, sticky, out):
+def _build_side(views, sticky, out, pitch_scale):
   """Rows for the agents of one team, which all share one view of the pitch."""
   view = views[0]
   own_count = len(view['left_team'])
@@ -226,18 +270,19 @@ def _build_side(views, sticky, out):
       sticky[agents])
   out[agents, context['game_mode'] + int(view['game_mode'])] = 1
   out[agents, context['steps_left']] = view['steps_left'] / STEPS_LEFT_SCALE
-  for name, landmark in (('attacked_goal', (1.0, 0.0)),
-                         ('own_goal', (-1.0, 0.0))):
+  length, width = (1.0, 1.0) if pitch_scale is None else pitch_scale
+  for name, landmark in (('attacked_goal', (1.0 * length, 0.0)),
+                         ('own_goal', (-1.0 * length, 0.0))):
     out[agents, context[name]:context[name] + 2] = (
         (np.asarray(landmark, dtype=np.float32) - self_positions) / PITCH_SIZE)
-  half_width = PITCH_SIZE[1] / 2
+  half_width = np.float32(PITCH_SIZE[1] / 2 * width)
   out[agents, context['touchlines']] = (
       (half_width - self_positions[:, 1]) / PITCH_SIZE[1])
   out[agents, context['touchlines'] + 1] = (
       (-half_width - self_positions[:, 1]) / PITCH_SIZE[1])
 
 
-def build(views, sticky, out=None):
+def build(views, sticky, out=None, pitch_scale=None):
   """Entity rows for the 22 agents of one match.
 
   `views` are the engine's raw per-agent observations in agent order (11
@@ -245,6 +290,9 @@ def build(views, sticky, out=None):
   the controlled player, -1 for an agent without one), `sticky` the (22,
   STICKY_ACTIONS) buttons each agent holds (press_buttons).  Writes into
   `out` (22, SIZE) when given; agents without a player get all-zero rows.
+  `pitch_scale` is the pitch's (length, width) as fractions of full size
+  (None: full size): the goals and touchlines of the context block are
+  that pitch's; everything keeps its units.
   """
   if len(views) != PLAYERS:
     raise ValueError('expected 22 agent views, got {}'.format(len(views)))
@@ -253,5 +301,5 @@ def build(views, sticky, out=None):
   else:
     out.fill(0)
   for side in (slice(0, TEAM), slice(TEAM, PLAYERS)):
-    _build_side(views[side], np.asarray(sticky)[side], out[side])
+    _build_side(views[side], np.asarray(sticky)[side], out[side], pitch_scale)
   return out

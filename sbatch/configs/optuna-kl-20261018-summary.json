@@ -1,0 +1,121 @@
+{
+  "counts": {
+    "COMPLETE": 7,
+    "PRUNED": 17
+  },
+  "top": [
+    {
+      "number": 17,
+      "value": 0.17595108695652173,
+      "params": {
+        "learning_rate": 0.0006395815221313253,
+        "gamma": 0.99,
+        "gae_lambda": 0.937263423853999,
+        "clip_coef": 0.16696630523056896,
+        "vf_coef": 0.2693267783346845,
+        "update_epochs": 2,
+        "past_kl_coef": 0.0324568502889396,
+        "uniform_kl_base_coef": 0.01310136197397643,
+        "uniform_kl_power": 0.16107142185899578
+      }
+    },
+    {
+      "number": 2,
+      "value": 0.17074275362318841,
+      "params": {
+        "learning_rate": 0.00019133066490608142,
+        "gamma": 0.99,
+        "gae_lambda": 0.9787567794489764,
+        "clip_coef": 0.23092463303222344,
+        "vf_coef": 0.22134329066885236,
+        "update_epochs": 3,
+        "past_kl_coef": 0.012458330782091463,
+        "uniform_kl_base_coef": 0.009235684544039273,
+        "uniform_kl_power": 0.13562911024888452
+      }
+    },
+    {
+      "number": 0,
+      "value": 0.15534420289855072,
+      "params": {
+        "learning_rate": 0.000543,
+        "gamma": 0.995,
+        "gae_lambda": 0.927,
+        "clip_coef": 0.132,
+        "vf_coef": 0.428,
+        "update_epochs": 3,
+        "past_kl_coef": 0.1,
+        "uniform_kl_base_coef": 0.05,
+        "uniform_kl_power": 0.3
+      }
+    },
+    {
+      "number": 1,
+      "value": 0.14039855072463767,
+      "params": {
+        "learning_rate": 0.0009851681234002336,
+        "gamma": 0.995,
+        "gae_lambda": 0.8890085477767008,
+        "clip_coef": 0.29625167532468927,
+        "vf_coef": 0.6820858952242588,
+        "update_epochs": 2,
+        "past_kl_coef": 0.0530325023981609,
+        "uniform_kl_base_coef": 0.23100984173243336,
+        "uniform_kl_power": 0.49532858457918466
+      }
+    },
+    {
+      "number": 3,
+      "value": 0.0806159420289855,
+      "params": {
+        "learning_rate": 0.00030672159480456333,
+        "gamma": 0.99,
+        "gae_lambda": 0.9226697251298965,
+        "clip_coef": 0.2595767585874879,
+        "vf_coef": 0.9762987014628937,
+        "update_epochs": 5,
+        "past_kl_coef": 0.016356554791991364,
+        "uniform_kl_base_coef": 0.052973953346357495,
+        "uniform_kl_power": 0.07693309820811894
+      }
+    },
+    {
+      "number": 5,
+      "value": 0.06997282608695653,
+      "params": {
+        "learning_rate": 0.00041052024896933256,
+        "gamma": 0.99,
+        "gae_lambda": 0.9502936355265541,
+        "clip_coef": 0.2930248521282063,
+        "vf_coef": 0.36832290341793716,
+        "update_epochs": 5,
+        "past_kl_coef": 0.007236186889496466,
+        "uniform_kl_base_coef": 0.3010358593660965,
+        "uniform_kl_power": 0.048689856580126534
+      }
+    },
+    {
+      "number": 4,
+      "value": 0.020153985507246376,
+      "params": {
+        "learning_rate": 0.0009475185890441303,
+        "gamma": 0.999,
+        "gae_lambda": 0.859224195228519,
+        "clip_coef": 0.11337022921128301,
+        "vf_coef": 0.39732809790154766,
+        "update_epochs": 1,
+        "past_kl_coef": 0.003447754555923777,
+        "uniform_kl_base_coef": 0.30575088401515627,
+        "uniform_kl_power": 0.37969461077418565
+      }
+    }
+  ],
+  "baseline": [
+    {
+      "number": 0,
+      "value": 0.15534420289855072,
+      "state": "COMPLETE"
+    }
+  ],
+  "importances": null
+}

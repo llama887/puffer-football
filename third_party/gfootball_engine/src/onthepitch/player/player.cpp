@@ -106,7 +106,7 @@ void Player::Activate(boost::intrusive_ptr<Node> humanoidSourceNode,
   buf_nameCaptionShowCondition = false;
   nameCaption->Show();
   CastHumanoid()->ResetPosition(
-      GetFormationEntry().position * 25 *
+      GetFormationEntry().position * GetPitch().R(25.0f) *
           Vector3(-team->GetDynamicSide(), -team->GetDynamicSide(), 0),
       Vector3(0));
   SetDynamicFormationEntry(GetFormationEntry());
@@ -502,6 +502,7 @@ void Player::ResetSituation(const Vector3 &focusPos) {
 
 void Player::_CalculateTacticalSituation() {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
   const MentalImage *mentalImage = static_cast<PlayerController*>(GetController())->GetMentalImage();
   assert(mentalImage);
   assert(IsActive());
@@ -520,10 +521,10 @@ void Player::_CalculateTacticalSituation() {
 
   // distance to opponent goal 0 .. 1 == farthest .. closest
   tacticalSituation.forwardRating =
-      1.0f - clamp((Vector3(pitchHalfW * -team->GetDynamicSide(), 0, 0) -
+      1.0f - clamp((Vector3(pitch.halfW * -team->GetDynamicSide(), 0, 0) -
                     GetPosition())
                            .GetLength() /
-                       (pitchHalfW * 2.0f),
+                       (pitch.halfW * 2.0f),
                    0.0f, 1.0f);
   tacticalSituation.forwardRating =
       std::pow(tacticalSituation.forwardRating,

@@ -229,6 +229,16 @@ done
 `sbatch/smoke_train.sbatch` trains seven epochs on CPUs only, with an
 evaluation every three, to check the whole loop end to end.
 
+The policy loss is Eq. 6 of Sokota, Vinitsky et al., "Scalable Decision
+Making for Games of Imperfect Information" (arXiv 2511.07312): PPO's clipped
+surrogate plus `PAST_KL_COEF` (0.1) x KL(pi || pi_data), pi_data being the
+policy that collected the rollout (every stored step keeps the distribution
+its action was sampled from), plus alpha_t x KL(pi || uniform) with alpha_t
+= `UNIFORM_KL_BASE_COEF` (0.05) / t^`UNIFORM_KL_POWER` (0.3), t the number of
+training epochs so far.  KL(pi || uniform) is log(19) minus the entropy, so
+it is an annealed entropy bonus, and `ENT_COEF` (a constant one on top) is 0
+by default.  Each KL, and `uniform_kl_coef` (alpha_t), is logged.
+
 Every setting is an environment variable passed with `--export=ALL,...`.
 The throughput-related ones (defaults in brackets):
 
@@ -302,10 +312,13 @@ meanwhile, so no kick is provably a no-op from the observation.
 #### Reward shaping
 
 `BALL_POTENTIAL=k` adds potential-based reward shaping on the ball's progress:
-every step pays `gamma * Phi(s') - Phi(s)` with `Phi = k * x`, where `x` is
-the ball's position toward the goal that side attacks (in [-1, 1]), and
-`Phi = 0` in the absorbing state.  The other team gets exactly `-Phi`, so
-shaping is zero-sum like the score, and by Ng, Harada and Russell (1999,
+every step pays `gamma * Phi(s') - Phi(s)` with `Phi = k * (1 - d)`, where `d`
+is the ball's distance to the centre of the goal that side attacks (x in
+[-1, 1], y converted to the same physical units), and `Phi = 0` in the
+absorbing state.  On the centre line this is `k * x`; off it, carrying the
+ball in from the wing pays, where an x-only potential paid a straight run
+wide of the posts as much as one between them.  The other team gets exactly
+`-Phi`, so shaping is zero-sum like the score, and by Ng, Harada and Russell (1999,
 Theorem 1) it leaves the optimal policy unchanged.  The trainer's `--gamma`
 is used for the whole potential difference; it must match PPO's discount for
 that guarantee.  Rewards are stored unclipped: clipping to [-1, 1] would cut
@@ -328,7 +341,10 @@ speed reaches `v` (ball-direction units: a dribbled ball stays under about
 
 Training scenes come from automatic domain randomization (OpenAI, "Solving
 Rubik's Cube with a Robot Hand", 2019, Section 5; `gfootball/adr.py`).  Eight
-scene settings each get a range that starts at a single start value: ball
+scene settings each get a range that starts at the start scene, a single
+value for every setting except the ball's lateral position, which starts at
++-0.08, wider than the posts (+-0.044), so the carrier has to angle in from
+the first episode.  The settings are ball
 distance from the goal line, ball lateral position, goal-side blockers, fetch
 distance to a still ball, the defence's head start in the race for it,
 attackers ahead of the ball, how far the formations are from packed around
@@ -339,19 +355,127 @@ ends as soon as the ball goes out of play: with the magnet off the engine
 never completes a set piece for agent-controlled players, so a goal kick,
 corner or throw-in would otherwise freeze the match until the timeout.
 
+`KICK_HOLD_STEPS=k` makes one kick press count as `k` held steps.  The engine
+sets a kick's power from how long its button is held (100 ms per env step)
+and an agent's press lasts one step, so a single press gives a shot power of
+about 0.15 of full; trained policies almost never press twice in a row, so
+their kicks are weak.  With `k` > 1 the same button is pressed for the agent
+on the next `k - 1` steps whatever it chooses (its direction is sticky, so
+the aim holds); 5, the most before the engine fires a held kick by itself,
+gives about 0.63.  The evaluation pools, `scripts/attack_vs_defence.py
+--kick-hold` and the trace script use the same rule
+(`gfootball/env/kick_hold.py`).  Forcing every kick to wait `k` steps cost
+more than it gained against trained defenders (2026-10-21, `pr3-hold`), so
+`POWER_KICKS=1` instead adds four actions after the 19 default ones
+(`power_long_pass`, `power_high_pass`, `power_short_pass`, `power_shot`, 23
+actions in all): each presses its kick for 5 held steps (full power) while
+the default kicks stay quick single presses, so the policy chooses.  The
+engine only ever receives the 19 default actions, snapshots load with their
+own action head, and the scoring scripts handle either.  `WIDE_PRACTICE_FRACTION=f` draws that share
+of training (non-probe) episodes' `ball_lateral` over ±1.6 one-kick reaches
+(`adr.WIDE_PRACTICE_REACHES`), so balls one kick cannot score from are
+practised whatever the lateral range; infos mark them `wide_practice`.
+
+`DIRECTIONS=16` adds a movement direction between every two of the default
+eight (`right_top_right`, `top_top_right`, ... 22.5° apart; 27 actions, 31
+with power kicks), and a kick goes along the held direction, so kicks can
+aim 16 ways too.  The stock engine does not have them: build an engine with
+the eight extra cases in `game_env.cpp` and `ai.cpp` and point `ENGINE_DIR`
+at the directory holding that `gfootball_engine`, which the launcher puts
+ahead of the repo's on `PYTHONPATH` (the env refuses `directions=16`
+otherwise).  The entity observation keeps its size: an in-between direction
+shows as 0.5 on each of the two default directions it lies between.
+
+`DIRECTIONS=32`, `48` or `64` (with `FACTORED_ACTIONS=1`) put more
+directions between those 16 (11.25°, 7.5° or 5.625° apart), so kicks can be
+aimed between them. With 16, a shot from 15–20 m can only go at the
+centre of the goal (where the keeper stands) or outside a post. The extra
+directions have no engine action of their own: the engine needs
+`game_direction_angle` (`game_env.cpp`: action 1000 + k holds the direction
+k/5760 of a turn), and the env presses them by angle
+(`kick_hold.angle_code`, `puffer_env.press_engine_directions`). With the
+magnet off a shot flies along the held direction exactly
+(`AI_GetShotDirection` with no auto-direction), so the angle is the aim.
+They show on the sticky buttons as their share of the two default
+directions they lie between. With `DIRECTION_HARMONICS` the head adds the
+order-16 term to the Fourier series. That term picks a direction within
+each 22.5° sector, while the low orders keep the direction choice smooth.
+
+`LATERAL_SCALING=reach` couples the lateral position to the distance.  With
+the magnet off a kick goes along the pressed direction (straight or a ~37°
+diagonal), so one kick scores from |y| up to about `0.044 + 0.49 * distance`
+(`adr.one_kick_reach`): a lateral edge that is easy 0.3 from the goal line
+is out of reach 0.1 from it, and probes at that edge, which draw the
+distance at random, mix the two.  Under `reach`, a training scene's
+`ball_lateral` is its y at 0.1 from the goal line, scaled by
+`one_kick_reach(distance) / one_kick_reach(0.1)` (`adr.ball_y`), so an edge
+is the same share of one-kick reach at every distance.  ADR, its logged
+ranges and the test difficulties are unchanged (test scenes always place
+the ball at `ball_lateral` itself, so scores compare across runs); the bot
+checks on training's ranges place it as training does.  The default,
+`absolute`, puts the ball at `ball_lateral`.
+
 `ADR_PROBE_FRACTION` (0.2) of episodes are probes: one setting is pinned at
 one edge of its range, and the attack plays against the probe defence, whose
-rows are hidden from training.  After `ADR_BUFFER_SIZE` (64) probes at an
-edge, a success rate of at least `ADR_HIGH_THRESHOLD` (0.6) moves that edge
-outward one step and at most `ADR_LOW_THRESHOLD` (0.3) moves it inward.
+rows are hidden from training.  Every `ADR_BUFFER_SIZE` (64) probes at an
+edge make a tally, and `ADR_RULE` decides whether the edge moves one step:
+
+- `relative` (the default): each tally is compared with the edge's
+  reference tally (one-sided two-proportion z-test at `ADR_SIGNIFICANCE`,
+  0.05): the first tally at its position, kept until the edge moves.  A
+  fixed reference lets slow, steady gains add up; against the previous
+  tally (runs on 2026-10-28) they were too small to show from one tally to
+  the next, and the ranges stayed far narrower than the absolute rule's.  A significant gain of at least `ADR_MIN_IMPROVEMENT` (0.15) moves
+  the edge outward; a smaller or insignificant gain leaves it; a
+  significant decline moves it inward (and so, with `ADR_PATIENCE` above 0,
+  do that many tallies in a row without a significant gain; 0, the
+  default, keeps a flat edge where it is).  After a move the next tally is
+  the new reference, so a harder new edge is not judged against the easier
+  old one; a decision the edge cannot act on (at a limit or the start
+  range) makes that tally the reference.  An edge grows when the policy is
+  clearly getting better at it, whatever its success rate, instead of
+  waiting for a fixed bar that other settings may keep it under.  A bot
+  raise clears the reference tallies.  (With patience 4, runs on 2026-10-27
+  pulled almost every range back to the start scene: gains between
+  consecutive 64-probe tallies are rarely significant, so edges kept
+  shrinking.)
+- `absolute`: a success rate of at least `ADR_HIGH_THRESHOLD` (0.6) moves
+  the edge outward, at most `ADR_LOW_THRESHOLD` (0.3) inward.
+
+Either way an edge never moves inside its start range or past its limits.
+The ADR log line also reports each edge's last tally (`adr/<setting>/<low|
+high>_rate`) and its count of tallies without a significant gain
+(`..._stale`).
 
 The probe defence matters.  With `ADR_PROBE_DEFENCE=random` (uniform random
 defenders, which score the same as defenders standing still), the October 4
 runs pushed every defensive setting to its limit by epoch ~12k of 154k:
 against random defenders, five blockers cost the attack nothing (0.61 with 0
 or 5) and real formations even look easier.  Against a trained defence the
-same edges separate (formation 0.55 vs 0.34, head start 0.56 vs 0.25).  So
-the default, `ADR_PROBE_DEFENCE=self`, grows the probe defence with the run:
+same edges separate (formation 0.55 vs 0.34, head start 0.56 vs 0.25).
+
+The default, `ADR_PROBE_DEFENCE=bot`, has the engine's built-in AI defend the
+probes, starting at the easy bot (difficulty 0.05; `adr.BOT_LADDER` climbs
+0.05, 0.2, ..., 0.95).  The engine's AI only defends for a team with no
+agents (players handed to it with the `builtin_ai` action walk to the
+halfway line when the magnet is off), so each env worker plays probes in a
+second engine where agents control the left team only and the left team
+always attacks.  The bot's difficulty is set on the defending team only:
+the engine also scales every player's stats on a team by its difficulty
+(x(0.3 + 0.7 d)), agents included, so the attack keeps the default 1.0.
+A bot that no longer costs the attack goals is a bad check,
+so every `BOT_CHECK_INTERVAL` epochs (1000, a multiple of
+`EVALUATION_INTERVAL`) the learner attacks the bot and idle defenders on
+the ranges the run has reached, `BOT_CHECK_EPISODES` (128) each on the same
+scenes.  The bot's bite is `1 - goals vs bot / goals vs idle`; after
+`BOT_TOOTHLESS_CHECKS` (2) checks in a row below `BOT_SATURATION_BITE`
+(0.2), the next bot takes over and the probe tallies gathered against the
+old one are dropped.  Checks with under `BOT_MINIMUM_IDLE_RATE` (0.15) goals
+against idle defenders are skipped as too noisy.  The bot never gets easier
+again.  Every evaluation also scores the current bot at each test
+difficulty (`vs_bot/difficulty_<d>/success_rate`, with `bot/difficulty`).
+
+`ADR_PROBE_DEFENCE=self` grows a policy probe defence with the run instead:
 the learner's starting weights are saved to
 `<run>/checkpoints/adr_probe_defence.pt` and, every
 `ADR_PROBE_REFRESH_INTERVAL` epochs (1000, a multiple of
@@ -364,7 +488,58 @@ probe.  `ADR_PROBE_DEFENCE` can also be a policy file, copied to the same
 place and refreshed the same way; `FROZEN_DEFENCE_HORIZON` sets the memory
 window such a defence trained by another run used (0: whole episodes).
 `random` and `idle` are never refreshed: they stay random and idle for the
-whole run.
+whole run.  Evaluation pools always have the left team attack, as the bot's
+engine must, so every defence is scored on the same scenes.
+
+The launcher's PPO defaults predate the 2026-10-18 Optuna study.  Every run
+since 2026-10-21 used the study's best trial (17); its settings and each later
+experiment's changes are in `sbatch/configs/` (see its README).
+
+`ADR_START_FULL=ball_lateral` starts the named settings at their full valid
+range (ball_lateral ±0.36) instead of their start range, so the policy meets
+balls across the whole width from the first episode.  Such an edge can only
+move inward, no further than its start range; under the relative rule that
+takes a significant decline from its first tally.  Test difficulties keep
+the usual start ranges, so scores compare with other runs.
+
+`TOUCH_REWARD` (off by default) pays an agent for gaining the ball from a
+loose ball or the other team, at most once per agent per episode, annealed
+linearly to 0 at `TOUCH_REWARD_ANNEAL_END` (0.8) of the run.  It is not
+potential-based, so the last stretch trains on goals alone.  In the fetch
+drill (`FETCH_REWARD`, 2026-10-30) a touch reward taught players to go to a
+still ball where no reward and team potential did not; per-agent potential
+rose and collapsed repeatedly.  The ADR line adds `touch/scale` and
+`touch/per_episode`.  `TOUCH_REWARD_FLOOR` (0) is where the anneal settles
+instead of 0, and `TOUCH_REWARD_TEAM=attack` pays the attacking team only
+(default `both`).  In the 48-direction pool run (2026-11-11) possession fell
+by two-thirds once the reward reached 0, and 44% of self-play test episodes
+of the 4B checkpoint ended in a foul: the reward also pays defenders for
+winning the ball, and a foul ends an episode at no cost.
+
+`RESUME_STATE` carries on an earlier run from one of its saved checkpoints:
+a JSON file with the checkpoint, its epoch and agent steps, the earlier
+run's `opponents` directory and that epoch's `ADR` log line (see
+`load_resume_state` in `train_puffer.py`).  The run restores the weights,
+every ADR range, the pool snapshots saved before that epoch, and the epoch,
+step and update counts that the touch and uniform-KL schedules read.  The
+optimizer starts fresh, because PufferLib keeps its state only for the
+latest checkpoint.  A literal `{task}` in the path becomes the array task
+index.
+
+`ADR_PROBE_DEFENCE=pool` makes the probe opponent an ADR setting instead.
+The learner's starting weights are snapshot 0 of a pool in
+`<run>/checkpoints/opponents/`, and every `OPPONENT_SNAPSHOT_INTERVAL` (1000)
+epochs the learner's current weights are added as the next snapshot
+(`opponent_<index>.pt`; the pool never loses one).  The `opponent` setting is
+a range of snapshot indices, assumed to get stronger with the index.  It
+starts at snapshot 0, can reach up to the newest snapshot, and moves by the
+same `ADR_RULE` as every other range, judged by the probes pinned at its
+edges.  Each probe draws its opponent from the range with more weight on
+the newest end: with `OPPONENT_RECENCY` 3 (1 is uniform) about 70% come from
+its newest third.  It is only probed once the pool holds two snapshots.
+The ADR line adds `adr/opponent/low`, `.../high` and
+`adr/opponent_snapshots`, and each env worker keeps the 8 snapshots it
+loaded most recently.  There is no bot check or refresh with the pool.
 
 To start the probe defence from the October 4 ADR seed-0 final
 (`defences/adr_probe_defence_init.pt`, as the October 7 runs did) instead,
@@ -382,7 +557,9 @@ entropy (mean log range width), `vs_random/difficulty_<d>/success_rate`
 against uniform random defenders at each `EVALUATION_DIFFICULTIES` test
 difficulty (0.25, 0.5, 1.0; `EVALUATION_EPISODES` episodes each), and on
 refresh epochs `adr_probe/vs_probe`, `adr_probe/vs_self` and
-`adr_probe/replaced`.  A test difficulty `d` draws every setting uniformly
+`adr_probe/replaced`; with bot probes also `vs_bot/difficulty_<d>/...` and
+`bot/difficulty`, and on bot-check epochs `bot/bite`, `bot/vs_bot`,
+`bot/vs_idle`, `bot/toothless_checks` and `bot/raised`.  A test difficulty `d` draws every setting uniformly
 from its start value out to `d` of the way to its valid limits
 (`set_difficulty` in `gfootball/adr.py`): the scenes depend on `d` and the
 seed alone, never on the ranges a run has reached, so the numbers compare
@@ -400,7 +577,10 @@ Results of the October runs, against the fixed defender on the old level
 The level curriculum these were compared with has been removed; the commit
 before the removal is tagged `pre-adr-only`.  The ADR policies only score
 with the ball starting between the posts, and the ball's lateral range never
-grew past about 0.06 (2026-10-09 analysis, outside this repo).
+grew past about 0.06 (2026-10-09 analysis, outside this repo): they had
+learned only to go straight, and gave the moves toward the goal centre a
+probability of 1e-9 to 1e-3 (2026-10-14).  Hence the goal-centre ball
+potential and the wider lateral start.
 
 #### Scoring runs against a fixed defence
 

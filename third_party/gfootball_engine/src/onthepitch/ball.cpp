@@ -134,6 +134,7 @@ void Ball::SetRotation(real x, real y, real z, float bias) {
 
 BallSpatialInfo Ball::CalculatePrediction() {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   Vector3 newMomentum;
   Quaternion newRotation_ms;
@@ -257,7 +258,7 @@ BallSpatialInfo Ball::CalculatePrediction() {
 
       if (nextPos.coords[2] < goalHeight + ballRadius + postRadius &&
           (nextPos.Get2D().GetAbsolute() -
-           Vector3(pitchHalfW, goalHalfWidth, 0))
+           Vector3(pitch.halfW, goalHalfWidth, 0))
                   .GetLength() < ballRadius + postRadius) {
         DO_VALIDATION;
         Vector3 normal;
@@ -268,17 +269,17 @@ BallSpatialInfo Ball::CalculatePrediction() {
           if (nextPos.coords[1] < 0) {
             DO_VALIDATION;
             // 'lower' side of pitch
-            normal = (nextPos.Get2D() - Vector3(-pitchHalfW, -goalHalfWidth, 0)).GetNormalized(Vector3(1, 0, 0));
+            normal = (nextPos.Get2D() - Vector3(-pitch.halfW, -goalHalfWidth, 0)).GetNormalized(Vector3(1, 0, 0));
             float nextPosZ = nextPos.coords[2];
-            nextPos = Vector3(-pitchHalfW, -goalHalfWidth, 0) + normal * (postRadius + ballRadius);
+            nextPos = Vector3(-pitch.halfW, -goalHalfWidth, 0) + normal * (postRadius + ballRadius);
             nextPos.coords[2] = nextPosZ;
             woodwork = true;
 
           } else {
             // 'upper' side of pitch
-            normal = (nextPos.Get2D() - Vector3(-pitchHalfW, goalHalfWidth, 0)).GetNormalized(Vector3(1, 0, 0));
+            normal = (nextPos.Get2D() - Vector3(-pitch.halfW, goalHalfWidth, 0)).GetNormalized(Vector3(1, 0, 0));
             float nextPosZ = nextPos.coords[2];
-            nextPos = Vector3(-pitchHalfW, goalHalfWidth, 0) + normal * (postRadius + ballRadius);
+            nextPos = Vector3(-pitch.halfW, goalHalfWidth, 0) + normal * (postRadius + ballRadius);
             nextPos.coords[2] = nextPosZ;
             woodwork = true;
           }
@@ -287,18 +288,18 @@ BallSpatialInfo Ball::CalculatePrediction() {
           if (nextPos.coords[1] < 0) {
             DO_VALIDATION;
             // 'lower' side of pitch
-            normal = (nextPos.Get2D() - Vector3(pitchHalfW, -goalHalfWidth, 0)).GetNormalized(Vector3(-1, 0, 0));
+            normal = (nextPos.Get2D() - Vector3(pitch.halfW, -goalHalfWidth, 0)).GetNormalized(Vector3(-1, 0, 0));
             float nextPosZ = nextPos.coords[2];
-            nextPos = Vector3(pitchHalfW, -goalHalfWidth, 0) + normal * (postRadius + ballRadius);
+            nextPos = Vector3(pitch.halfW, -goalHalfWidth, 0) + normal * (postRadius + ballRadius);
             nextPos.coords[2] = nextPosZ;
             woodwork = true;
 
           } else {
             // 'upper' side of pitch
-            normal = (nextPos.Get2D() - Vector3(pitchHalfW, goalHalfWidth, 0)).GetNormalized(Vector3(-1, 0, 0));
+            normal = (nextPos.Get2D() - Vector3(pitch.halfW, goalHalfWidth, 0)).GetNormalized(Vector3(-1, 0, 0));
             //match->SetDebugPilon(Vector3(55, 3.8, 0) + normal * 5);
             float nextPosZ = nextPos.coords[2];
-            nextPos = Vector3(pitchHalfW, goalHalfWidth, 0) + normal * (postRadius + ballRadius);
+            nextPos = Vector3(pitch.halfW, goalHalfWidth, 0) + normal * (postRadius + ballRadius);
             nextPos.coords[2] = nextPosZ;
             woodwork = true;
           }
@@ -310,7 +311,7 @@ BallSpatialInfo Ball::CalculatePrediction() {
       // crossbar
 
       Vector3 nextPosXZ = nextPos * Vector3(1, 0, 1);
-      if ((nextPosXZ.GetAbsolute() - Vector3(pitchHalfW, 0, goalHeight))
+      if ((nextPosXZ.GetAbsolute() - Vector3(pitch.halfW, 0, goalHeight))
                   .GetLength() < ballRadius + postRadius &&
           fabs(nextPos.coords[1]) < goalHalfWidth + ballRadius + postRadius) {
         DO_VALIDATION;
@@ -319,17 +320,17 @@ BallSpatialInfo Ball::CalculatePrediction() {
         if (nextPos.coords[0] < 0) {
           DO_VALIDATION;
           // left side of pitch
-          normal = (nextPosXZ - Vector3(-pitchHalfW, 0, goalHeight)).GetNormalized(Vector3(0, 0, 1));
+          normal = (nextPosXZ - Vector3(-pitch.halfW, 0, goalHeight)).GetNormalized(Vector3(0, 0, 1));
           float nextPosY = nextPos.coords[1];
-          nextPos = Vector3(-pitchHalfW, 0, goalHeight) + normal * (postRadius + ballRadius);
+          nextPos = Vector3(-pitch.halfW, 0, goalHeight) + normal * (postRadius + ballRadius);
           nextPos.coords[1] = nextPosY;
           woodwork = true;
 
         } else {
           // right side of pitch
-          normal = (nextPosXZ - Vector3(pitchHalfW, 0, goalHeight)).GetNormalized(Vector3(0, 0, -1));
+          normal = (nextPosXZ - Vector3(pitch.halfW, 0, goalHeight)).GetNormalized(Vector3(0, 0, -1));
           float nextPosY = nextPos.coords[1];
-          nextPos = Vector3(pitchHalfW, 0, goalHeight) + normal * (postRadius + ballRadius);
+          nextPos = Vector3(pitch.halfW, 0, goalHeight) + normal * (postRadius + ballRadius);
           nextPos.coords[1] = nextPosY;
           woodwork = true;
         }
@@ -347,9 +348,9 @@ BallSpatialInfo Ball::CalculatePrediction() {
       bool ballIsInGoal = match->IsBallInGoal();
       signed int inGoal = ballIsInGoal ? 1 : -1;
 
-      bool behindBackline = fabs(nextPos.coords[0]) > pitchHalfW + 0.11f;
-      bool behindGoalBack = fabs(nextPos.coords[0]) > pitchHalfW + goalDepth + 0.11f;
-      bool beforeGoalBack = fabs(nextPos.coords[0]) < pitchHalfW + goalDepth - 0.11f;
+      bool behindBackline = fabs(nextPos.coords[0]) > pitch.halfW + 0.11f;
+      bool behindGoalBack = fabs(nextPos.coords[0]) > pitch.halfW + goalDepth + 0.11f;
+      bool beforeGoalBack = fabs(nextPos.coords[0]) < pitch.halfW + goalDepth - 0.11f;
       bool belowGoalHeight = nextPos.coords[2] < goalHeight + 0.11f;
       bool aboveGoalHeight = nextPos.coords[2] > goalHeight - 0.11f;
       bool betweenGoalWidth = fabs(nextPos.coords[1]) < goalHalfWidth - 0.11f;
@@ -368,7 +369,7 @@ BallSpatialInfo Ball::CalculatePrediction() {
                       -signSide(nextPos.coords[1]) * inGoal;
 
         // net is stuck to woodwork so lay off there
-        float woodworkTensionBiasInv = clamp((fabs(momentumPredict.coords[0]) - pitchHalfW) * 2.0f, 0.0f, 1.0f);
+        float woodworkTensionBiasInv = clamp((fabs(momentumPredict.coords[0]) - pitch.halfW) * 2.0f, 0.0f, 1.0f);
         float adaptedPowerFac = powerFac + (1.0f - woodworkTensionBiasInv) * 3.0f;
 
         momentumPredict.coords[1] = momentumPredict.coords[1] * netAbsorbInv + power * adaptedPowerFac * (100 * timeStep);// + -momentumPredict.coords[1] * netDist;
@@ -378,9 +379,9 @@ BallSpatialInfo Ball::CalculatePrediction() {
 
       // rear netting
 
-      //      if ((fabs(nextPos.coords[0]) > (pitchHalfW + 2.5) - 0.11 &&
+      //      if ((fabs(nextPos.coords[0]) > (pitch.halfW + 2.5) - 0.11 &&
       //      ballIsInGoal)/* ||
-      //          (fabs(nextPos.coords[0]) < (pitchHalfW + 2.5) + 0.11 &&
+      //          (fabs(nextPos.coords[0]) < (pitch.halfW + 2.5) + 0.11 &&
       //          !ballIsInGoal) todo disabled: too hard to code :p */) {
       //          DO_VALIDATION;
 
@@ -389,7 +390,7 @@ BallSpatialInfo Ball::CalculatePrediction() {
         DO_VALIDATION;
 
         float netDist = 0.0f;
-        netDist = fabs(fabs(nextPos.coords[0]) - (pitchHalfW + goalDepth));
+        netDist = fabs(fabs(nextPos.coords[0]) - (pitch.halfW + goalDepth));
         netDist = clamp(netDist, 0, 1);
         float power = std::pow(netDist, powFactor) *
                       -signSide(nextPos.coords[0]) * inGoal;
@@ -403,7 +404,7 @@ BallSpatialInfo Ball::CalculatePrediction() {
       //      if (((nextPos.coords[2] > 2.5 - 0.11 && ballIsInGoal)/*( ||
       //           (nextPos.coords[2] < 2.5 + 0.11 && !ballIsInGoal) todo
       //           disabled: too hard to code :p */) &&
-      //          fabs(nextPos.coords[0]) > pitchHalfW) { DO_VALIDATION;
+      //          fabs(nextPos.coords[0]) > pitch.halfW) { DO_VALIDATION;
 
       if ((ballIsInGoal && !belowGoalHeight && behindBackline)) {
         DO_VALIDATION;
@@ -414,7 +415,7 @@ BallSpatialInfo Ball::CalculatePrediction() {
         float power = std::pow(netDist, powFactor) * -inGoal;
 
         // net is stuck to woodwork so lay off there
-        float woodworkTensionBiasInv = clamp((fabs(momentumPredict.coords[0]) - pitchHalfW) * 2.0f, 0.0f, 1.0f);
+        float woodworkTensionBiasInv = clamp((fabs(momentumPredict.coords[0]) - pitch.halfW) * 2.0f, 0.0f, 1.0f);
         float adaptedPowerFac = powerFac + (1.0f - woodworkTensionBiasInv) * 3.0f;
 
         momentumPredict.coords[2] = momentumPredict.coords[2] * netAbsorbInv + power * adaptedPowerFac * (100 * timeStep);

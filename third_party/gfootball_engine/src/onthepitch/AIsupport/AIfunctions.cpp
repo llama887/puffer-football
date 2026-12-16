@@ -39,6 +39,7 @@ Vector3 AI_GetAdaptedFormationPosition(
     float microFocusStrength, float midfieldFocus, float midfieldFocusStrength,
     bool useDynamicFormationPosition) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
   Team *team = player->GetTeam();
   int side = team->GetDynamicSide();
 
@@ -87,7 +88,7 @@ Vector3 AI_GetAdaptedFormationPosition(
     float distance = clamp( fabs(yFocus - position.coords[1]) / fabs(highYBound - lowYBound) , 0.0f, 1.0f);
 
     float bias = 1.0f - distance;
-    bias *= 0.2f + 0.8f * fabs(yFocus) / pitchHalfH;
+    bias *= 0.2f + 0.8f * fabs(yFocus) / pitch.halfH;
     bias *= yFocusStrength;
 
     position.coords[1] = position.coords[1] * (1.0f - bias) + yFocus * bias;
@@ -193,6 +194,7 @@ float AI_CalculateFreeSpace(Match *match, const MentalImage *mentalImage,
 float AI_GetOffsideLine(Match *match, const MentalImage *mentalImage,
                         int teamID, unsigned int futureSim_ms) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
   signed int side = match->GetTeam(teamID)->GetDynamicSide();
 
   auto opponentPlayerImages = mentalImage->GetTeamPlayerImages(teamID);
@@ -230,7 +232,7 @@ float AI_GetOffsideLine(Match *match, const MentalImage *mentalImage,
     offsideLine = mentalImage->GetBallPrediction(0).coords[0];
   }
   if (offsideLine * side < 0) offsideLine = 0;
-  offsideLine = clamp(offsideLine, -pitchHalfW, pitchHalfW);
+  offsideLine = clamp(offsideLine, -pitch.halfW, pitch.halfW);
 
   return offsideLine;
 }
@@ -241,6 +243,7 @@ void AI_GetBestDribbleMovement(Match *match, PlayerBase *p,
                                float &desiredVelocity,
                                const TeamTactics &teamTactics) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   Player* player = static_cast<Player*>(p);
   Vector3 myPos = player->GetPosition();
@@ -265,13 +268,13 @@ void AI_GetBestDribbleMovement(Match *match, PlayerBase *p,
     opponentPlayerImages.push_back(mentalImage->GetPlayerImage(opponents[i]));
   }
 
-  float nearBackline = NormalizedClamp(fabs(player->GetPosition().coords[0]) / pitchHalfW, 0.0f, 1.0f);
+  float nearBackline = NormalizedClamp(fabs(player->GetPosition().coords[0]) / pitch.halfW, 0.0f, 1.0f);
   float centerModifierInv =
       1.0f -
       std::pow(nearBackline,
                2.0f);  // near the end of the pitch, we want to get inside again
   centerModifierInv *= 0.5f; // stop going to the sides! wtf, todo, why does it prefer the sideline so much (probably because of no opponents :P)
-  Vector3 oppGoalPos = Vector3(-side * pitchHalfW, myPos.coords[1] * (1.0f - teamTactics.userProperties.GetReal("dribble_centermagnet", 0.5f)) * centerModifierInv, 0);
+  Vector3 oppGoalPos = Vector3(-side * pitch.halfW, myPos.coords[1] * (1.0f - teamTactics.userProperties.GetReal("dribble_centermagnet", 0.5f)) * centerModifierInv, 0);
 
 
   std::vector<ForceSpot> forceField;
@@ -295,7 +298,7 @@ void AI_GetBestDribbleMovement(Match *match, PlayerBase *p,
   // sideline / backline
   {
     ForceSpot spot;
-    spot.origin = Vector3(myPos.coords[0], (pitchHalfH + 5.0f) * signSide(myPos.coords[1]), 0);
+    spot.origin = Vector3(myPos.coords[0], (pitch.halfH + 5.0f) * signSide(myPos.coords[1]), 0);
     spot.magnetType = e_MagnetType_Repel;
     spot.decayType = e_DecayType_Variable;
     spot.power = 4.0f * powerMultiplier;
@@ -303,7 +306,7 @@ void AI_GetBestDribbleMovement(Match *match, PlayerBase *p,
     spot.exp = 0.7f;
     forceField.push_back(spot);
 
-    spot.origin = Vector3((pitchHalfW + 5.0f) * signSide(myPos.coords[0]), myPos.coords[1], 0);
+    spot.origin = Vector3((pitch.halfW + 5.0f) * signSide(myPos.coords[0]), myPos.coords[1], 0);
     spot.magnetType = e_MagnetType_Repel;
     spot.decayType = e_DecayType_Variable;
     spot.power = 4.0f * powerMultiplier;
@@ -526,6 +529,7 @@ unsigned int AI_GetToBallMovement(Match *match, const MentalImage *mentalImage,
                                   float &bestVelocityFloat, Vector3 &bestLookAt,
                                   float haste) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   Vector3 playerPos = player->GetPosition();
 
@@ -609,8 +613,8 @@ unsigned int AI_GetToBallMovement(Match *match, const MentalImage *mentalImage,
   unsigned int startTime_ms = clamp(player->GetTimeNeededToGetToBall_ms(), 40, ballPredictionSize_ms - 10);
   // we can't start optimized at a later moment, because that would mean we'd aim outside the pitch to start with
   Vector3 ballPrediction = mentalImage->GetBallPrediction(startTime_ms);
-  if (fabs(ballPrediction.coords[0]) > pitchHalfW - 0.2f ||
-      fabs(ballPrediction.coords[1]) > pitchHalfH - 0.2f) {
+  if (fabs(ballPrediction.coords[0]) > pitch.halfW - 0.2f ||
+      fabs(ballPrediction.coords[1]) > pitch.halfH - 0.2f) {
     DO_VALIDATION;
     startTime_ms = 80;
   }
@@ -633,8 +637,8 @@ unsigned int AI_GetToBallMovement(Match *match, const MentalImage *mentalImage,
     bool forced = false;
 
     Vector3 targetPos = mentalImage->GetBallPrediction(time_ms);
-    if (fabs(targetPos.coords[0]) > pitchHalfW - 0.2f ||
-        fabs(targetPos.coords[1]) > pitchHalfH - 0.2f) {
+    if (fabs(targetPos.coords[0]) > pitch.halfW - 0.2f ||
+        fabs(targetPos.coords[1]) > pitch.halfH - 0.2f) {
       DO_VALIDATION;
       forced = true;
     }
@@ -929,6 +933,7 @@ void AI_GetClosestPlayers(Team *team, const Vector3 &position,
 Player *AI_GetBestSwitchTargetPlayer(Match *match, Team *team,
                                      const Vector3 &desiredMovement) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   // find most interesting position on pitch
 
@@ -980,7 +985,7 @@ Player *AI_GetBestSwitchTargetPlayer(Match *match, Team *team,
   if (designated->GetTeam() != team) {
     DO_VALIDATION;
     Player *opp = designated;
-    Vector3 goalPos = Vector3(team->GetDynamicSide() * pitchHalfW, 0.0f, 0.0f);
+    Vector3 goalPos = Vector3(team->GetDynamicSide() * pitch.halfW, 0.0f, 0.0f);
     float oppGoalDist = (goalPos - (opp->GetPosition() + opp->GetMovement() * 0.5f)).GetLength();
     for (unsigned int i = 0; i < teamPlayers.size(); i++) {
       DO_VALIDATION;
@@ -1190,11 +1195,12 @@ void AI_GetPass(Player *player, e_FunctionType passType,
 Vector3 AI_GetShotDirection(Player *player, const Vector3 &inputDirection,
                             float autoDirectionBias) {
   DO_VALIDATION;
+  const Pitch &pitch = GetPitch();
 
   Vector3 manualDirection = inputDirection;
 
   Vector3 goalPos =
-      Vector3(player->GetTeam()->GetDynamicSide() * -pitchHalfW, 0, 0);
+      Vector3(player->GetTeam()->GetDynamicSide() * -pitch.halfW, 0, 0);
   Vector3 toGoal = (goalPos - (player->GetPosition() + player->GetMovement() * 0.12f)).GetNormalized(0);
   // if inputDirection ~== toGoal, it is considered as aiming 'through the middle'. so, get the deviation from inputDirection to toGoal, and make 90 degrees the maximum
   radian relAngle = toGoal.GetAngle2D(inputDirection);

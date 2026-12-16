@@ -2,6 +2,9 @@
 
 A defence is named by a spec: RANDOM (uniform random actions, the base
 random policy), IDLE (no action at all) or the path of a policy snapshot.
+BOT, the engine's built-in AI, is a spec too, but no Defence plays it: its
+team must have no agents at all, so the env plays bot episodes in an engine
+of their own (puffer_env.FootballPufferEnv).
 It turns the defending side's rows of the latest observation into 11
 actions inside the env worker; the env hides those rows from the learner, so
 they are never trained.
@@ -29,6 +32,9 @@ import numpy as np
 
 RANDOM = 'random'
 IDLE = 'idle'
+BOT = 'bot'
+# Probe defence only: the saved snapshot ADR's opponent setting names.
+POOL = 'pool'
 _SIMPLE115 = 115
 # The PolicyPlayer noise stream of a snapshot side: an evaluation pool's
 # match 0 has the evaluation seed, so its defence and the evaluated policy
@@ -44,6 +50,9 @@ class Defence:
                sort_players=True):
     if memory_window is not None and memory_window < 1:
       raise ValueError('memory_window must be positive or None')
+    if spec in (BOT, POOL):
+      raise ValueError('the bot and the pool are played by the env, not by '
+                       'a Defence')
     self._spec = spec
     self._action_count = int(action_count)
     self._memory_window = memory_window
@@ -74,6 +83,16 @@ class Defence:
       self._source = source
     elif self._player is not None:
       self._player.clear(0)
+
+  @property
+  def layout(self):
+    """The kick_hold.ActionLayout of the actions `act` returns: random and
+    idle play `action_count` flat actions, a snapshot its own head's (so a
+    factored snapshot's actions can be split into direction and button)."""
+    from gfootball.env import kick_hold
+    if self._spec in (RANDOM, IDLE):
+      return kick_hold.layout(self._action_count)
+    return kick_hold.layout(self._load().policy.action_count)
 
   def act(self, rows, frames):
     """Actions for the side's 11 agents.

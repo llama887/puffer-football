@@ -47,7 +47,24 @@ enum Action {
   game_release_switch = 29,
   game_release_sprint = 30,
   game_release_dribble = 31,
-  game_builtin_ai = 32
+  game_builtin_ai = 32,
+  // 22.5 degrees off the default eight (DIRECTIONS=16)
+  game_right_top_right = 33,
+  game_top_top_right = 34,
+  game_top_top_left = 35,
+  game_left_top_left = 36,
+  game_left_bottom_left = 37,
+  game_bottom_bottom_left = 38,
+  game_bottom_bottom_right = 39,
+  game_right_bottom_right = 40,
+  // The first of game_direction_angle_units directions at any angle
+  // (DIRECTIONS above 16): game_direction_angle + k holds the direction
+  // k / game_direction_angle_units of a turn counter-clockwise from right.
+  game_direction_angle = 1000
 };
+
+// 1/16 degree, so 8, 16, 32, 48 and 64 evenly spaced directions all land on
+// whole steps.
+const int game_direction_angle_units = 5760;
 
 #endif
