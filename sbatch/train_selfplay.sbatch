@@ -182,6 +182,14 @@ fi
 # one step, so kicks are aimed in the step they are made; the policy scores
 # directions and buttons separately.  DIRECTION_HARMONICS=M (with it) scores
 # the directions as an order-M Fourier series over their angles.
+# 'oldest' is the default only with pool probes: the trainer refuses anything
+# but 'range' for the other probe defences (bot, self, a policy file), which
+# have no snapshot range to pick from.
+if [[ ${ADR_PROBE_DEFENCE:-bot} == pool ]]; then
+  ADR_PROBE_OPPONENT=${ADR_PROBE_OPPONENT:-oldest}
+else
+  ADR_PROBE_OPPONENT=${ADR_PROBE_OPPONENT:-range}
+fi
 FACTORED_ARGS=(--no-factored-actions)
 if [[ ${FACTORED_ACTIONS:-0} == 1 ]]; then
   FACTORED_ARGS=(--factored-actions
@@ -214,7 +222,7 @@ ADR_ARGS=("${POWER_KICK_ARGS[@]}" "${FACTORED_ARGS[@]}"
           --adr-start-full "${ADR_START_FULL:-}"
           --adr-mirror "${ADR_MIRROR:-}"
           --adr-probe-defence "${ADR_PROBE_DEFENCE:-bot}"
-          --adr-probe-opponent "${ADR_PROBE_OPPONENT:-oldest}"
+          --adr-probe-opponent "$ADR_PROBE_OPPONENT"
           --adr-probe-refresh-interval "${ADR_PROBE_REFRESH_INTERVAL:-1000}"
           --adr-probe-refresh-margin "${ADR_PROBE_REFRESH_MARGIN:-0.1}"
           --opponent-snapshot-interval "${OPPONENT_SNAPSHOT_INTERVAL:-1000}"
