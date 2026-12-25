@@ -25,8 +25,6 @@
 #include <iostream>
 #include "../log.hpp"
 
-
-
 namespace blunted {
   typedef float real;
 
@@ -90,8 +88,6 @@ namespace blunted {
 
   radian ModulateIntoRange(real min, real max, radian value);
 
-  // std::atan2 to within rounding (2e-7), inline: players ask for angles
-  // hundreds of times a step.
   inline float ArcTangent(float y, float x) {
     const float absX = std::fabs(x), absY = std::fabs(y);
     const float ratio = std::min(absX, absY) / std::max(std::max(absX, absY), 1e-30f);

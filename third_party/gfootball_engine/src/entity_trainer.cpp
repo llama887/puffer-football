@@ -21,7 +21,6 @@
 #endif
 
 namespace entity_trainer {
-
 #ifdef ENTITY_NETWORK_AMX
 
 using namespace entity_network;
@@ -32,34 +31,20 @@ using namespace entity_network;
     "amx-bf16")
 
 namespace {
-
-// How numbers are laid out.  Activations and gradients are matrices with a row
-// per feature and a column (a lane of the registers) per token, so that sums
-// over a token's features are plain sums of registers.  The matrix unit adds
-// up pairs of bfloat16 values: its left operand has the pairs side by side,
-// its right operand has them on top of each other, in one 32-bit lane.
-//
-// Two agents are encoded at a time.  Their 48 tokens fill three registers: the
-// first 16 tokens of the one, the first 16 of the other, and the last eight of
-// each.
 constexpr int kBatch = 2;
 constexpr int kLast = kTokens - kLanes;
 constexpr int kTokenLanes = kBatch * kTokens;
 constexpr int kRegisters = kTokenLanes / kLanes;
 static_assert(kRegisters == 3 && kLast == 8, "the layout described above");
-constexpr __mmask16 kOne = 0x00ff, kOther = 0xff00;  // whose last tokens
+constexpr __mmask16 kOne = 0x00ff, kOther = 0xff00;
 typedef float Lanes[kTokenLanes];
 
-// Rows of a segment encoded one after the other, and batches whose weight
-// gradients are added up in one go.
 constexpr int kRows = 32;
 constexpr int kTogether = 4;
 constexpr int kInner = kTogether * kTokenLanes;
 
-// Steps of a segment: a multiple of kRows, at most this.
 constexpr int kMaxHorizon = 256;
 
-// The inputs of a player token, rounded up for the gradient's operands.
 constexpr int kPlayerRows = RoundUp(kPlayerInputs, kPairs);
 static_assert(kContextInputs == kPairs && kBallInputs == kLanes,
               "gradients of these weights are added up in place");
@@ -68,12 +53,10 @@ INLINE __m512 Load(const float* x) { return _mm512_load_ps(x); }
 INLINE __m512 Zero() { return _mm512_setzero_ps(); }
 INLINE __m512 All(float x) { return _mm512_set1_ps(x); }
 
-// The first `count` lanes.
 INLINE __mmask16 UpTo(int count) {
   return count >= 16 ? 0xffff : count <= 0 ? 0 : (1 << count) - 1;
 }
 
-// Two registers as pairs of bfloat16 values, one pair per lane.
 constexpr __mmask32 kSecondOfPairs = 0xaaaaaaaa;
 INLINE __m512i Rounded(__m512 x) {
   return _mm512_add_epi32(_mm512_castps_si512(x), _mm512_set1_epi32(0x8000));
@@ -122,7 +105,6 @@ INLINE void Transpose(__m512* x) {
   for (int i = 0; i < 16; i++) x[i] = _mm512_castsi512_ps(y[i]);
 }
 
-// Eight registers to 16 rows of eight lanes, each followed by zeros.
 INLINE void TransposeEight(const __m512i* x, Half* out) {
   __m512i a[8], b[8];
 #pragma GCC unroll 4
@@ -154,7 +136,6 @@ INLINE void TransposeEight(const __m512i* x, Half* out) {
   }
 }
 
-// ln(x) for positive x.
 INLINE __m512 Log(__m512 x) {
   const __m512 part = _mm512_getmant_ps(x, _MM_MANT_NORM_p75_1p5,
                                         _MM_MANT_SIGN_src);
@@ -171,18 +152,14 @@ INLINE __m512 Log(__m512 x) {
   return _mm512_fmadd_ps(power, All(0.693147181f), y);
 }
 
-// An operand of the matrix unit: where its tiles are, in values from a tile to
-// the one below it, to the one beside it, and from one of its rows to the next.
 struct Operand {
   const Half* data;
   long below, beside, row;
   Operand() {}
   Operand(const Half* data, long below, long beside, long row)
       : data(data), below(below), beside(beside), row(row) {}
-  // Plain rows in memory, `row` values apart.
   Operand(const Half* data, long row)
       : data(data), below(16 * row), beside(kPairs), row(row) {}
-  // What is left below its first `tiles`.
   INLINE_MEMBER Operand Down(int tiles) const {
     return Operand(data + tiles * below, below, beside, row);
   }
@@ -225,8 +202,6 @@ INLINE void Block(const Operand& a, const Operand& b, int depth, float* out,
   if (tall > 1 && wide > 1) _tile_stored(3, out + 16 * stride + kLanes, bytes);
 }
 
-// out = a b, or with `add` out += a b.  In tiles: `rows` x `depth` times
-// `depth` x `columns`; the rows of `out` are `stride` numbers apart.
 template <bool add>
 __attribute__((noinline)) void Multiply(Operand a, Operand b, int rows,
                                         int columns, int depth, float* out,
@@ -248,12 +223,9 @@ __attribute__((noinline)) void Multiply(Operand a, Operand b, int rows,
   }
 }
 
-// One tile row of a weight matrix to be packed for the matrix unit: as a left
-// operand that turns inputs into outputs, transposed (`back`) for the
-// gradients' way, or as right operands that do the same to rows.
 struct Piece {
   const float* from;
-  long stride;  // from an output's weights to the next's
+  long stride;
   int out, in;
   bool back, right;
   Operand to;
@@ -302,13 +274,10 @@ void Pack(const Piece& piece) {
   }
 }
 
-// The players of one agent, by token.
 struct Players {
   uint32_t present, self, mates, opponents;
 };
 
-// The inputs of the player tokens of two agents (`rows`, observations), by
-// lane; those of the other tokens and of absent players are zero.
 INLINE void PlayerInputs(const float* const* rows, Lanes* x,
                          Players* players) {
   constexpr __mmask16 kFeatures = (1 << entity_rows::kPlayerFeatures) - 1;
@@ -375,20 +344,15 @@ INLINE void PlayerInputs(const float* const* rows, Lanes* x,
   }
 }
 
-// The lane of a token of one of the two agents.
 INLINE int Lane(int agent, int token) {
   return token < kLanes ? agent * kLanes + token
                         : 2 * kLanes + agent * kLast + token - kLanes;
 }
 
-// A layer norm over the features of each token: x becomes
-// (x scale - less) gain + bias.
 struct Norm {
   alignas(64) Lanes scale, less;
 };
 
-// next = x + change + bias (without a change: x, which must be next), and what
-// the layer norm of that needs.
 INLINE void Advance(const Lanes* x, const Lanes* change, const float* bias,
                     Lanes* next, Norm* norm) {
   __m512 sum[3] = {Zero(), Zero(), Zero()};
@@ -431,15 +395,8 @@ INLINE void PutPairs(const __m512 (*value)[kRegisters], Half* row) {
   }
 }
 
-// Has the cache line at `p` ready for writing soon.  Whatever is kept for later
-// is out of the first-level cache by the time it is written again, and stores
-// wait for one another.
 INLINE void WillWrite(const void* p) { _mm_prefetch(p, _MM_HINT_ET0); }
 
-// The gradient of a weight is a product over tokens, and what the matrix unit
-// pairs are tokens a register apart.  The last registers of two batches make
-// the pairs of a block between those of their first two.  These are the
-// operands for kTogether batches, tile after tile.
 constexpr int kBlocks = kInner / kPairs;
 template <int height>
 struct LeftRows {
@@ -484,7 +441,6 @@ template <int width>
 class RightOperand {
  public:
   RightOperand(RightRows<width>* to, int batch) : to_(to), batch_(batch) {}
-  // Features come in order.
   INLINE_MEMBER void Put(int f, __m512 a, __m512 b, __m512 last) {
     const int i = f % 16, block = batch_ / 2 * 3;
     Half (*const first)[kPairs] =
@@ -512,7 +468,6 @@ class RightOperand {
   __m512i first_[16], last_[16];
 };
 
-// For inputs whose gradient is not wanted.
 struct Nowhere {
   template <typename To>
   Nowhere(To*, int) {}
@@ -522,8 +477,6 @@ template <bool keep, int width>
 using Kept =
     typename std::conditional<keep, RightOperand<width>, Nowhere>::type;
 
-// The layer norm of x as a right operand and, unless `kept` is Nowhere, for the
-// gradient of the weights that it is multiplied with.
 template <typename Kept>
 INLINE void Normalize(const Lanes* x, const Norm& norm, const float* gain,
                       const float* bias, PairedRows* out, Kept&& kept) {
@@ -542,7 +495,6 @@ INLINE void Normalize(const Lanes* x, const Norm& norm, const float* gain,
   }
 }
 
-// Rows as a right operand and, unless `kept` is Nowhere, for a gradient too.
 template <typename Kept>
 INLINE void PairRows(const Lanes* x, int rows, PairedRows* out, Kept&& kept) {
   for (int f = 0; f < rows; f += 2) {
@@ -559,8 +511,6 @@ INLINE void PairRows(const Lanes* x, int rows, PairedRows* out, Kept&& kept) {
   }
 }
 
-// The same of max(x + bias, 0), rows `first` and on of what it is part of;
-// `on` notes where that is x + bias.
 template <typename Kept>
 INLINE void PairRectified(const Lanes* x, const float* bias, int rows,
                           int first, PairedRows* out,
@@ -583,10 +533,6 @@ INLINE void PairRectified(const Lanes* x, const float* bias, int rows,
   }
 }
 
-// Reads `rows` of the gradient of a linear layer's outputs, starting with
-// output `first`; where the outputs were rectified, only what is `on`.  Adds
-// them up over the tokens for the bias, keeps them for the weights' gradient
-// (`left`) and writes them as a right operand.
 INLINE void TakeGradient(const Lanes* x, const __mmask16 (*on)[kRegisters],
                          int rows, int first, __m512* sums,
                          const LeftOperand& left, PairedRows* out) {
@@ -609,9 +555,6 @@ INLINE void TakeGradient(const Lanes* x, const __mmask16 (*on)[kRegisters],
   }
 }
 
-// Turns `grad`, the gradient of a layer norm's outputs, into that of its
-// inputs `x`, plus `skip`, what reaches them past it (null: nothing).  Adds to
-// the gradients of the gain and the bias.
 INLINE void NormBackward(const Lanes* x, const Norm& norm, const float* gain,
                          Lanes* grad, const Lanes* skip, __m512* gain_sum,
                          __m512* bias_sum) {
@@ -634,7 +577,6 @@ INLINE void NormBackward(const Lanes* x, const Norm& norm, const float* gain,
     gain_sum[f] = to_gain;
     bias_sum[f] = to_bias;
   }
-  // scale (d - mean(d) - z mean(d z)), with z = x scale - less.
   __m512 constant[3], slope[3], scale[3];
   for (int r = 0; r < kRegisters; r++) {
     scale[r] = Load(norm.scale + r * kLanes);
@@ -656,10 +598,6 @@ INLINE void NormBackward(const Lanes* x, const Norm& norm, const float* gain,
   }
 }
 
-// The products of the attention.  Each is made of two agents' products, with
-// what belongs to the last tokens of both in one register.  Operands with
-// tokens in their columns have four tiles: the first tokens of the one agent,
-// those of the other, and the last tokens of each with zeros for the other's.
 typedef Half Wide[4 * kPairs];
 typedef Half Narrow[kPairs];
 
@@ -670,17 +608,12 @@ INLINE void PutWide(Half* row, __m512i a, __m512i b, __m512i last) {
   _mm512_store_si512(row + 3 * kPairs, _mm512_maskz_mov_epi32(kOther, last));
 }
 
-// The tokens of each agent as pairs, t and t + 16, side by side.
 INLINE void AgentPairs(__m512 a, __m512 b, __m512 last, __m512i* one,
                        __m512i* other) {
   *one = Pairs(a, _mm512_maskz_mov_ps(kOne, last));
   *other = Pairs(b, _mm512_maskz_shuffle_f32x4(kOne, last, last, 0xee));
 }
 
-// A head's 16 features (plus `bias`) in the arrangements that are asked for:
-// features d and d + 8 as pairs, in eight rows with a column per token
-// (by_feature) or side by side with a row per token (by_token); and tokens t
-// and t + 16 as pairs side by side, a row per feature (by_agent).
 INLINE void Arrange(const Lanes* x, const float* bias, Wide* by_feature,
                     Narrow* by_token, Narrow (*by_agent)[16]) {
   __m512i pairs[kRegisters][8];
@@ -718,8 +651,6 @@ INLINE void Arrange(const Lanes* x, const float* bias, Wide* by_feature,
   }
 }
 
-// A row per pair of queries, q and q + 16, and a column per key, from rows
-// that come by key.
 class ByQuery {
  public:
   INLINE_MEMBER void Put(int key, __m512 a, __m512 b, __m512 last) {
@@ -745,8 +676,6 @@ class ByQuery {
 
 constexpr long kWideBytes = sizeof(Wide), kLaneBytes = sizeof(Lanes);
 
-// A row per key (and eight without meaning), a column per query: the keys
-// by_token times the queries by_feature.
 INLINE void KeysTimesQueries(const Narrow* keys, const Wide* queries,
                              Lanes* out) {
   for (int part = 0; part < 2; part++) {
@@ -772,8 +701,6 @@ INLINE void KeysTimesQueries(const Narrow* keys, const Wide* queries,
   }
 }
 
-// A row per feature, a column per token: each agent's own rows (by_agent)
-// times its columns, a row per pair of keys or of queries.
 INLINE void AgentTimesTokens(const Narrow (*rows)[16], const Wide* columns,
                              Lanes* out) {
   _tile_zero(0);
@@ -794,14 +721,9 @@ INLINE void AgentTimesTokens(const Narrow (*rows)[16], const Wide* columns,
   _tile_stored(2, out[0] + 2 * kLanes, kLaneBytes);
 }
 
-// Turns the scores of every key (rows) for every query into shares that add up
-// to one, among the keys that are there; `by_key` gets rows of keys k and
-// k + 16 as pairs.  Without `safe` it returns false if the scores of a query
-// are so large, or all so small, that their powers leave the range of a float.
 template <bool safe>
 INLINE bool Shares(const Lanes* scores, const Players* players, Lanes* shares,
                    Wide* by_key) {
-  // As powers of two, over sqrt(head width) = 4.
   const __m512 unit = All(1.44269504f * 0.25f);
   __mmask16 here[kTokens][3];
   for (int k = 0; k < kTokens; k++) {
@@ -827,7 +749,6 @@ INLINE bool Shares(const Lanes* scores, const Players* players, Lanes* shares,
       __m512 x = Load(scores[k] + r * kLanes);
       if (safe) x = _mm512_sub_ps(x, top[r]);
       x = _mm512_mul_ps(x, unit);
-      // 2^x = 2^floor(x) (a polynomial in what is left)
       const __m512 rest = _mm512_reduce_ps(x, 1);
       __m512 y = All(1.3534167e-2f);
       y = _mm512_fmadd_ps(y, rest, All(5.2011464e-2f));
@@ -866,8 +787,6 @@ INLINE bool Shares(const Lanes* scores, const Players* players, Lanes* shares,
   return true;
 }
 
-// From the gradient of the shares, `grad`, that of the scores, in the two
-// arrangements it is needed in, and the shares in the second one.
 INLINE void SharesBackward(const Lanes* shares, const Lanes* grad, Wide* by_key,
                            Wide* by_query, Wide* shares_by_query) {
   __m512 mean[3] = {Zero(), Zero(), Zero()};
@@ -901,8 +820,6 @@ INLINE void SharesBackward(const Lanes* shares, const Lanes* grad, Wide* by_key,
   turned_shares.Write(shares_by_query);
 }
 
-// The pooled tokens of one agent, kWidth / kLanes registers each: context,
-// ball, self, then mean and maximum of the teammates and the opponents.
 typedef __m512 Pools[7][kWidth / kLanes];
 
 template <typename Visit>
@@ -938,7 +855,6 @@ INLINE void Pool(const float (*tokens)[kWidth], int agent,
   pool(players.opponents, pools[5], pools[6]);
 }
 
-// The gradient of one agent's tokens from that of its pools (7 x kWidth).
 INLINE void PoolBackward(const float (*tokens)[kWidth], int agent,
                          const Players& players, const float* grad,
                          float (*tokens_grad)[kWidth]) {
@@ -971,7 +887,6 @@ INLINE void PoolBackward(const float (*tokens)[kWidth], int agent,
       ForEach(mask, [&](int token) __attribute__((always_inline)) {
         __m512 d = _mm512_add_ps(each, Load(to(token, i)));
         if (top) {
-          // The maximum's gradient goes to the first that has it.
           const __mmask16 mine =
               _mm512_mask_cmp_ps_mask(left, part(token), most, _CMP_EQ_OQ);
           left &= ~mine;
@@ -986,8 +901,6 @@ INLINE void PoolBackward(const float (*tokens)[kWidth], int agent,
   spread(players.opponents, 5, 6);
 }
 
-// Where the parameters are in the flat arrays: a linear layer's weight and
-// bias, or a layer norm's gain and bias.
 struct Place {
   size_t weight, bias;
 };
@@ -1001,7 +914,6 @@ struct Places {
   std::vector<Layer> layers;
 };
 
-// The weights as operands (see Piece).
 struct Weights {
   struct Layer {
     Operand project, mix, widen, narrow;
@@ -1009,36 +921,27 @@ struct Weights {
   };
   std::vector<Layer> layers;
   Operand context, ball, player;
-  Operand output, output_back;  // right operands
-  // The LSTM's gates of (encoded row, memory).
+  Operand output, output_back;
   Operand gates, gates_back;
-  // The scores of directions and buttons, then the value.
   Operand heads, heads_back;
 };
 
-// What two agents leave behind on their way through the encoder, for the way
-// back.
 struct Passed {
   struct Layer {
-    // Before the attention and before the feed-forward part.
     alignas(64) Lanes tokens[2][kWidth];
     Norm norms[2];
     alignas(64) Lanes shares[kHeads][kTokens];
-    // Arrange's; the rows past the last token's stay zero, tiles reach there.
     alignas(64) Narrow queries[kHeads][2][16], keys[kHeads][2][16];
     alignas(64) Narrow values[kHeads][kTokenLanes + kLast];
-    // Which numbers the feed-forward part let pass.
     __mmask16 on[kForward][kRegisters];
   };
   alignas(64) Lanes inputs[kPlayerRows];
   Players players[kBatch];
   alignas(64) Lanes last[kWidth];
   Norm last_norm;
-  // The layer norm of `last`, a row per token.
   alignas(64) float normal[kTokenLanes][kWidth];
 };
 
-// The operands of the encoder's weight gradients, kTogether batches of them.
 struct Products {
   struct Layer {
     LeftRows<3 * kWidth> project;
@@ -1051,39 +954,30 @@ struct Products {
   RightRows<kPlayerRows> player_in;
 };
 
-// Sums over tokens, 16 at a time.
 struct Sums {
   struct Layer {
     __m512 project[3 * kWidth], mix[kWidth], widen[kForward], narrow[kWidth];
     __m512 gain[2][kWidth], bias[2][kWidth];
   };
-  // Of the embedded tokens, the first 16 of an agent and the others.
   __m512 first[kWidth], others[kWidth];
   __m512 gain[kWidth], bias[kWidth];
 };
 
-// Work space of a thread for the encoder.
 struct Bench {
-  // Of kRows rows: the inputs of their context and ball tokens, the tokens and
-  // their gradients.
   alignas(64) float inputs[2][kRows][kPairs];
   alignas(64) float globals[2][kWidth][kRows];
   alignas(64) float globals_grad[2][kWidth][kRows];
   alignas(64) Half rows_left[kWidth][kPairs];
   alignas(64) Half rows_right[16][2 * kPairs];
-  // Of a batch.
   Passed passed;
   Products products;
   Sums sums;
   alignas(64) float normal_grad[kTokenLanes][kWidth];
   alignas(64) Lanes grad[2][kWidth];
   alignas(64) float player_weight_grad[kWidth][kPlayerRows];
-  // What comes out of one product and goes into the next: it stays in the
-  // first-level cache, so what is kept for later goes elsewhere at once.
   alignas(64) Lanes made[kWidth];
   alignas(64) PairedRows pairs[RoundUp(3 * kWidth / 2, 16)];
   alignas(64) PairedRows more_pairs[kForward / 2];
-  // Of the attention, whose heads go through it two by two.
   alignas(64) Narrow by_token[kHeads][kTokenLanes + kLast];
   alignas(64) Wide by_feature[kHeads][16];
   alignas(64) Narrow by_agent[kHeads][2][16];
@@ -1092,7 +986,6 @@ struct Bench {
   alignas(64) Lanes branch[2][3][16];
 };
 
-// Spins for a moment, then lets others have the core.
 class Patience {
  public:
   void Wait() {
@@ -1107,13 +1000,10 @@ class Patience {
   int rounds_ = 0;
 };
 
-// Tells waiting threads that something changed.  They spin for a moment, as it
-// mostly is about to, and then sleep, so that others can have the core.
 class Bell {
  public:
   int rings() const { return rings_.load(std::memory_order_acquire); }
 
-  // Until it has not rung just `heard` times.
   void Wait(int heard) {
     for (int i = 0; i < 1000; i++) {
       if (rings() != heard) return;
@@ -1136,15 +1026,11 @@ class Bell {
   }
 
  private:
-  // On a cache line of its own.
   char before_[64];
   std::atomic<int> rings_{0}, sleepers_{0};
   char after_[64];
 };
 
-// Has each of a team's threads stay on a core of its own, if there are as many
-// as the process may use: whatever else runs there then goes on elsewhere, and
-// no two threads get in each other's way.
 class Cores {
  public:
   explicit Cores(int threads) {
@@ -1173,7 +1059,6 @@ class Cores {
   std::vector<int> cores_;
 };
 
-// Threads that work on the same thing; the caller is the first of them.
 class Team {
  public:
   explicit Team(int threads) : size_(threads), cores_(threads) {
@@ -1193,7 +1078,6 @@ class Team {
 
   int size() const { return size_; }
 
-  // Runs work(thread) on every thread.
   void Run(const std::function<void(int)>& work) {
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -1210,7 +1094,6 @@ class Team {
     done_.wait(lock, [this] { return busy_ == 0; });
   }
 
-  // Waits until every thread is here.
   void Meet() {
     const int meeting = met_.rings();
     if (arrived_.fetch_add(1, std::memory_order_acq_rel) + 1 == size_) {
@@ -1222,7 +1105,6 @@ class Team {
     }
   }
 
-  // Numbers from zero on, each to one thread; every Meet and Run starts over.
   int Next() { return next_.fetch_add(1, std::memory_order_relaxed); }
 
  private:
@@ -1251,7 +1133,6 @@ class Team {
   const std::function<void(int)>* work_ = nullptr;
   int busy_ = 0, round_ = 0;
   bool closing_ = false;
-  // On cache lines of their own.
   char before_[64];
   std::atomic<int> next_{0};
   char between_[64];
@@ -1260,9 +1141,6 @@ class Team {
   std::vector<std::thread> threads_;
 };
 
-// Who does what of a minibatch.  Segments are encoded one by one.  Once the 16
-// of a group are, the LSTM runs over them and back; then each goes back
-// through the encoder.
 class Schedule {
  public:
   enum Task { kEncode, kRecur, kReturn, kDone };
@@ -1284,7 +1162,6 @@ class Schedule {
       Lock();
       Task task = kDone;
       bool wait = false;
-      // The longest first.
       if (!ready_.empty()) {
         task = kRecur;
         *which = ready_.back();
@@ -1343,10 +1220,8 @@ INLINE __m512* Registers(const Buffer<float>& numbers) {
   return reinterpret_cast<__m512*>(numbers.get());
 }
 
-// A number of each of 16 segments.
 typedef float Group[kLanes];
-
-}  // namespace
+}
 
 struct EntityTrainer::Network {
   Network(int layers, int hidden, int directions, int buttons, int horizon,
@@ -1407,9 +1282,6 @@ struct EntityTrainer::Network {
     }
   }
 
-  // --- The weights ---
-
-  // Decides where every weight matrix goes when it is packed.
   void PlaceWeights() {
     size_t used = 0;
     std::vector<std::pair<Operand*, size_t>> operands;
@@ -1451,7 +1323,6 @@ struct EntityTrainer::Network {
         false);
     add(&weights.heads_back, &head_weights, 0, hidden, choices + 1, hidden,
         true, false);
-    // Both matrices of the LSTM as one of twice as many inputs.
     const auto gates = [&](Operand* operand, bool back) {
       const int out = 4 * hidden, in = 2 * hidden;
       const int rows = (back ? in : out) / 16, depth = (back ? out : in) / 32;
@@ -1485,11 +1356,8 @@ struct EntityTrainer::Network {
     }
   }
 
-  // Takes the weights from flat parameters; then each of `pieces` is to be
-  // packed.
   void UseParameters(const float* flat) {
     current = flat;
-    // The role embedding as one-hot inputs of the player projection.
     constexpr int plain = kPlayerInputs - kRoles;
     for (int o = 0; o < kWidth; o++) {
       float* row = player_weight.get() + o * kPlayerRows;
@@ -1520,30 +1388,23 @@ struct EntityTrainer::Network {
 
   const float* Parameter(size_t offset) const { return current + offset; }
 
-  // What each thread works with.
   struct Worker {
     Buffer<Bench> bench;
     Buffer<Passed::Layer> passed;
     Buffer<Products::Layer> products;
     Buffer<Sums::Layer> sums;
-    // The gradient of every parameter, and of the heads as one matrix.
     Buffer<float> gradient, head_weight_grad;
-    // Sums over tokens or segments, a register each (Registers).
     Buffer<float> head_sums, gate_sums, output_sums;
     double statistics[kStatistics];
 
-    // The output layer's gradients on the way back, of kRows rows.
     Buffer<float> output_grad, pooled_grad;
     Buffer<Half> output_left, output_rows, pooled_pairs;
 
-    // Of a group's segments in the LSTM.  By step, then by feature:
     Buffer<Group> gates, cells, squashed, scores_grad;
-    // Of one step or two, by feature:
     Buffer<Group> memories, outputs, theirs, gates_grad, back, from_scores,
         cell_grad;
-    Buffer<float> logs;  // registers too
+    Buffer<float> logs;
     Buffer<Half> inputs, output_pairs, score_pairs, gate_pairs;
-    // The operands of the weights' gradients.
     Buffer<Half> gates_left, inputs_right, scores_left, outputs_right;
 
     void Reserve(const Network& network) {
@@ -1581,9 +1442,6 @@ struct EntityTrainer::Network {
     }
   };
 
-  // --- The encoder ---
-
-  // The context and ball tokens of kRows observations.
   void EmbedGlobals(Bench& bench, const float* observations) {
     for (int r = 0; r < kRows; r++) {
       GlobalInputs(observations + r * kObservation, bench.inputs[0][r],
@@ -1616,9 +1474,6 @@ struct EntityTrainer::Network {
     }
   }
 
-  // Encodes rows 2 * batch and the next, up to the last layer norm.  With
-  // `keep` what Return needs is left in the worker's `passed`, and the inputs
-  // of all weights in its `products`.
   template <bool keep>
   void Encode(Worker& worker, const float* observations, int batch) {
     Bench& bench = *worker.bench.get();
@@ -1654,7 +1509,6 @@ struct EntityTrainer::Network {
     Advance(tokens, nullptr, nullptr, tokens, &passed_layers[0].norms[0]);
 
     for (int i = 0; i < layers; i++) {
-      // Unless they are kept, all layers use the same places.
       Passed::Layer& layer = passed_layers[keep ? i : 0];
       Products::Layer& products = worker.products.get()[i];
       const Weights::Layer& w = weights.layers[i];
@@ -1706,8 +1560,6 @@ struct EntityTrainer::Network {
     }
   }
 
-  // The attention, from the normalized tokens (bench.pairs) to the values each
-  // token gets of the others (bench.made).
   template <bool keep>
   static void Attend(Bench& bench, Passed::Layer& layer,
                      const Operand& project, const float* bias) {
@@ -1731,8 +1583,6 @@ struct EntityTrainer::Network {
         }
       }
     }
-    // What the matrix unit stores takes a while to arrive: meanwhile it is the
-    // other head's turn.
     const Players* players = bench.passed.players;
     for (int h = 0; h < kHeads; h += 2) {
       for (int i = 0; i < 2; i++) {
@@ -1751,8 +1601,6 @@ struct EntityTrainer::Network {
     }
   }
 
-  // And back: from the gradient of `made` to that of the queries, keys and
-  // values, which goes to `sums`, `left` and bench.pairs (TakeGradient).
   static void AttendBackward(Bench& bench, const Passed::Layer& layer,
                              __m512* sums, const LeftOperand& left) {
     for (int h = 0; h < kHeads; h++) {
@@ -1784,16 +1632,11 @@ struct EntityTrainer::Network {
     }
   }
 
-  // Whether the learner played any of `count` rows; what the others would add
-  // to the loss and to its gradient is zero.
   static bool Played(const float* weight, int count) {
     return std::any_of(weight, weight + count,
                        [](float x) { return x != 0.0f; });
   }
 
-  // Encodes kRows rows (with `weight`, only those that it is not zero for, and
-  // perhaps some of the others): `pooled` gets their pooled tokens, `rectified` what
-  // the output layer makes of those and `encoded` its layer norm.
   void EncodeRows(Worker& worker, const float* observations,
                   const float* weight, Half* pooled, float* rectified,
                   float* encoded) {
@@ -1841,7 +1684,6 @@ struct EntityTrainer::Network {
     }
   }
 
-  // The mean of a row of the output layer and one over its deviation.
   void RowNorm(const float* row, float* mean, float* scale) const {
     __m512 sum = Zero(), squares = Zero();
     for (int i = 0; i < hidden; i += kLanes) {
@@ -1855,8 +1697,6 @@ struct EntityTrainer::Network {
     *scale = 1.0f / std::sqrt(Sum(squares) / hidden + 1e-5f);
   }
 
-  // The gradients of kRows rows from that of `encoded`; the arrays are
-  // EncodeRows's.
   void ReturnRows(Worker& worker, const float* observations,
                   const float* weight, const Half* pooled,
                   const float* rectified, const float* encoded_grad) {
@@ -1903,7 +1743,6 @@ struct EntityTrainer::Network {
                            Halves(Load(to + i), Load(to + i + kLanes)));
       }
     }
-    // The gradient of the output layer's weights, rows r and r + 16 as pairs.
     for (int i = 0; i < hidden; i += 16) {
       __m512i pairs[16];
       for (int r = 0; r < 16; r++) {
@@ -1957,7 +1796,6 @@ struct EntityTrainer::Network {
       }
       AddProducts(worker);
     }
-    // The context and ball weights' gradient, over the rows.
     for (int kind = 0; kind < 2; kind++) {
       for (int f = 0; f < kWidth; f++) {
         const float* from = bench.globals_grad[kind][f];
@@ -1981,8 +1819,6 @@ struct EntityTrainer::Network {
     }
   }
 
-  // The way back of what Encode<true> passed last, from the gradient of its
-  // pools.
   void Return(Worker& worker, const float* pooled_grad, int batch) {
     Bench& bench = *worker.bench.get();
     const Passed& passed = bench.passed;
@@ -2064,7 +1900,6 @@ struct EntityTrainer::Network {
     }
   }
 
-  // Adds the products of kTogether batches to the weights' gradients.
   void AddProducts(Worker& worker) {
     float* gradient = worker.gradient.get();
     for (int i = 0; i < layers; i++) {
@@ -2091,9 +1926,6 @@ struct EntityTrainer::Network {
                    kPlayerRows);
   }
 
-  // --- The LSTM, the heads and the loss ---
-
-  // Where a segment of the epoch is.
   struct Segment {
     const float *observations, *log_probabilities, *logprobs, *start_hidden,
         *start_cell;
@@ -2112,16 +1944,13 @@ struct EntityTrainer::Network {
                                          agent * horizon)};
   }
 
-  // A group: up to 16 of the minibatch's segments, a lane each.
   struct Members {
     int first, count;
     Segment segments[kLanes];
     float* encoded[kLanes] = {};
-    // By step, the segments whose memory starts from zero there.
     __mmask16 fresh[kMaxHorizon + 1] = {};
   };
 
-  // Their rows, `offset` numbers on, as a row per number.
   static INLINE_MEMBER void Gather(const Members& members,
                                    const float* Segment::*field, long offset,
                                    int size, Group* out) {
@@ -2139,7 +1968,6 @@ struct EntityTrainer::Network {
     }
   }
 
-  // Rows of two steps as a right operand that has a row per segment.
   static INLINE_MEMBER void PairSteps(const Group* one, const Group* next,
                                       int size, Half* out, long stride) {
     for (int i = 0; i < size; i += 16) {
@@ -2154,9 +1982,6 @@ struct EntityTrainer::Network {
     }
   }
 
-  // The LSTM and the heads over a group's encoded segments; then, unless only
-  // the scores are wanted, the loss and all that way back: `encoded` becomes
-  // its own gradient.
   void Recur(Worker& worker, int group) {
     Members members;
     members.first = group * kLanes;
@@ -2170,15 +1995,12 @@ struct EntityTrainer::Network {
         members.fresh[t] |= epoch.starts[segment * horizon + t] << s;
       }
     }
-    // Nothing comes back from beyond the last step.
     members.fresh[horizon] = 0xffff;
     GoForward(worker, members);
     if (scores == nullptr) GoBack(worker, members);
   }
 
   void GoForward(Worker& worker, const Members& members) {
-    // The memory a step starts from, of this step and the next, and what the
-    // LSTM puts out, of this step and the last.
     Group* const memories = worker.memories.get();
     Group* const outputs = worker.outputs.get();
     Group* const cells = worker.cells.get();
@@ -2192,7 +2014,6 @@ struct EntityTrainer::Network {
     for (int t = 0; t < horizon; t++) {
       Group* output = outputs + t % 2 * hidden;
       if (t % 2 && scores == nullptr) {
-        // The right operands of the weights' gradients.
         Half* right = worker.inputs_right.get() +
                       static_cast<size_t>(t / 2) * 16 * 4 * hidden;
         for (int s = 0; s < members.count; s++) {
@@ -2230,7 +2051,6 @@ struct EntityTrainer::Network {
     }
   }
 
-  // One step of the LSTM, from `memory` to `output` and the `next` memory.
   void Step(Worker& worker, const Members& members, int t, const Group* memory,
             Group* output, Group* next) {
     Half* inputs = worker.inputs.get();
@@ -2285,7 +2105,6 @@ struct EntityTrainer::Network {
     }
   }
 
-  // The scores of the choices and the value.
   void Score(Worker& worker, const Group* output, Group* out) {
     Half* pairs = worker.output_pairs.get();
     for (int i = 0; i < hidden; i += 2) {
@@ -2305,8 +2124,6 @@ struct EntityTrainer::Network {
                                    _mm512_set1_epi32(choice));
   }
 
-  // PpoUpdate's loss at step t: its gradient replaces the scores.  The same
-  // as ppo_loss in ppo_kernels.cu.
   void Lose(Worker& worker, const Members& members, int t, Group* out) {
     alignas(64) Group logprobs = {}, olds = {}, advantages = {}, targets = {},
         counts = {};
@@ -2327,7 +2144,6 @@ struct EntityTrainer::Network {
 
     const __m512 zero = Zero(), one = All(1.0f);
     const __m512 w = _mm512_mul_ps(Load(counts), All(1.0f / shown));
-    // Every choice's log-probability and probability.
     __m512* logs = Registers(worker.logs);
     __m512* shares = logs + choices;
     __m512 logprob = zero, entropies[2], kls[2];
@@ -2369,7 +2185,6 @@ struct EntityTrainer::Network {
         minus, _mm512_min_ps(_mm512_max_ps(ratio, least), most));
     const __mmask16 inside = _mm512_cmp_ps_mask(ratio, least, _CMP_GE_OQ) &
                              _mm512_cmp_ps_mask(ratio, most, _CMP_LE_OQ);
-    // How much of max(a, b)'s gradient is a's: half where they are equal.
     const auto side = [&](__m512 a, __m512 b) __attribute__((always_inline)) {
       const __m512 half = _mm512_mask_mov_ps(
           All(0.5f), _mm512_cmp_ps_mask(a, b, _CMP_GT_OQ), one);
@@ -2400,7 +2215,6 @@ struct EntityTrainer::Network {
       const int begin = part ? directions : 0;
       const int end = part ? choices : directions;
       for (int i = begin; i < end; i++) {
-        // By way of the action's probability, the entropy and the past KL.
         const __m512 p = shares[i];
         const __m512 hit = _mm512_maskz_mov_ps(Taken(taken[part], i), one);
         __m512 d = _mm512_mul_ps(by_logprob, _mm512_sub_ps(hit, p));
@@ -2416,7 +2230,6 @@ struct EntityTrainer::Network {
     _mm512_store_ps(out[choices],
                     _mm512_mul_ps(w, _mm512_mul_ps(All(loss.value), by_value)));
 
-    // PpoUpdate.LOSS_NAMES; the gradient's norm comes later.
     const auto add = [&](int i, __m512 x) __attribute__((always_inline)) {
       worker.statistics[i] += Sum(_mm512_mul_ps(w, x));
     };
@@ -2438,8 +2251,6 @@ struct EntityTrainer::Network {
                 entropy));
   }
 
-  // Back through time.  The gradients of the gates' inputs are the left
-  // operands of the weights' gradients, two steps a pair.
   void GoBack(Worker& worker, const Members& members) {
     const int couples = horizon / 2;
     Group* const back = worker.back.get();
@@ -2535,8 +2346,6 @@ struct EntityTrainer::Network {
                    worker.head_weight_grad.get(), hidden);
   }
 
-  // --- A minibatch ---
-
   void Reserve(int segments) {
     const size_t rows = static_cast<size_t>(segments) * horizon;
     encoded.Resize(rows * hidden);
@@ -2544,7 +2353,6 @@ struct EntityTrainer::Network {
     pooled.Resize(rows * kPooled);
   }
 
-  // Leaves out the segments that the learner played nothing of.
   void SkipOthers() {
     played.clear();
     for (int i = 0; i < count; i++) {
@@ -2557,7 +2365,6 @@ struct EntityTrainer::Network {
     count = played.size();
   }
 
-  // What the loss needs to know of all steps of the minibatch.
   void Measure() {
     double steps = 0, sum = 0, squares = 0;
     for (int pass = 0; pass < 2; pass++) {
@@ -2581,8 +2388,6 @@ struct EntityTrainer::Network {
     advantage_deviation = std::max(std::sqrt(squares / shown), 1e-8);
   }
 
-  // Every thread's part of a minibatch.  If a gradient is wanted, it ends up
-  // in the first worker's.
   void Work(int thread) {
     Worker& worker = workers[thread];
     team.Meet();
@@ -2658,13 +2463,11 @@ struct EntityTrainer::Network {
     Zeros(worker.statistics, kStatistics);
   }
 
-  // The heads as parts of one matrix: how many outputs each has.
   std::array<std::pair<Place, int>, 3> Heads() const {
     return {{{places.directions, directions}, {places.buttons, buttons},
              {places.critic, 1}}};
   }
 
-  // Puts what a worker added up elsewhere where it belongs in its gradient.
   void Settle(Worker& worker) {
     float* gradient = worker.gradient.get();
     const auto settle = [&](size_t offset, const __m512* sums, int count) {
@@ -2698,7 +2501,6 @@ struct EntityTrainer::Network {
     }
     settle(places.last_norm.weight, bench.sums.gain, kWidth);
     settle(places.last_norm.bias, bench.sums.bias, kWidth);
-    // These have a lane per output.
     const int registers = hidden / kLanes;
     const __m512* sums = Registers(worker.output_sums);
     for (size_t offset : {places.output.bias, places.output_norm.weight,
@@ -2726,8 +2528,6 @@ struct EntityTrainer::Network {
     }
   }
 
-  // Every thread's part of clipping the gradient and taking Adam's step number
-  // `number` (from one).  Returns the gradient's norm.
   double Descend(const Adam& adam, int64_t number, float* parameters,
                  float* averages, float* squares) {
     const float* gradient = workers[0].gradient.get();
@@ -2772,7 +2572,6 @@ struct EntityTrainer::Network {
     return norm;
   }
 
-  // Prepares segment i of the epoch (EntityTrainer::Read).
   int64_t Read(int64_t i, float gamma, float lambda, const float* mean,
                double* sums, double* squares) const {
     constexpr int kSpan = RoundUp(kObservation, kLanes) / kLanes;
@@ -2816,7 +2615,6 @@ struct EntityTrainer::Network {
         squares[k * kLanes + l] += parts[1][l];
       }
     }
-    // What came after the last step, then step by step.
     float next = block[blocks.bootstrap_values + agent];
     float reward = block[blocks.bootstrap_rewards + agent];
     bool on = block[blocks.bootstrap_terminals + agent] == 0.0f;
@@ -2835,14 +2633,12 @@ struct EntityTrainer::Network {
   }
 
   const int layers, hidden, directions, choices, buttons, horizon;
-  const int head_rows;  // choices and value, rounded up
+  const int head_rows;
 
-  // The parameters and where they are.
   std::vector<entity_trainer::Parameter> parameters;
   size_t size = 0;
   Places places;
 
-  // The weights in use, and what is packed from where for them.
   struct Source {
     const float* const* from;
     size_t offset;
@@ -2861,22 +2657,19 @@ struct EntityTrainer::Network {
   Buffer<Half> packed;
   Buffer<float> gate_bias, head_weight, head_bias, player_weight;
 
-  // The epoch, and the minibatch of it that is worked on.
   Blocks blocks = {};
   std::vector<int64_t> taken;
   Epoch epoch = {};
   const float* flat = nullptr;
   const int64_t* index = nullptr;
   int count = 0;
-  std::vector<int64_t> played;  // what index points to after SkipOthers
+  std::vector<int64_t> played;
   Loss loss = {};
-  float* scores = nullptr;  // null: a gradient is wanted
+  float* scores = nullptr;
   float shown = 1, advantage_mean = 0, advantage_deviation = 1;
-  // By row of the minibatch (EncodeRows).
   Buffer<float> encoded, rectified;
   Buffer<Half> pooled;
 
-  // The flat arrays are worked on in parts of this size.
   static constexpr size_t kPart = 8192;
   std::vector<double> part_squares;
   Team team;
@@ -3001,7 +2794,7 @@ void EntityTrainer::Scores(const int64_t* segments, int count,
   });
 }
 
-#else  // ENTITY_NETWORK_AMX
+#else
 
 struct EntityTrainer::Network {
   std::vector<Parameter> parameters;
@@ -3026,6 +2819,5 @@ void EntityTrainer::Gradient(const int64_t*, int, const Loss&, const float*,
                              float*, double*) {}
 void EntityTrainer::Scores(const int64_t*, int, const float*, float*) {}
 
-#endif  // ENTITY_NETWORK_AMX
-
-}  // namespace entity_trainer
+#endif
+}

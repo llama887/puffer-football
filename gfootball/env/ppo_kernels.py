@@ -1,22 +1,4 @@
-"""One PPO gradient of the recurrent entity policy, written out for the GPU.
-
-`PpoGradients` computes what PpoUpdate's loss.backward() does (the encoder,
-the LSTM over whole segments, the heads, the loss of PpoUpdate and all their
-gradients) without autograd:
-
-  * The encoder is entity_kernels.
-  * The LSTM runs on a (step, segment) grid and starts from zero memory where
-    an episode starts, instead of cutting the segments into packed episode
-    pieces for cuDNN.  The shapes are then the same for every rollout, no row
-    is padding, and nothing has to be sorted or read back by the host.  Its
-    matrix products are cuBLAS's, everything between two products is one
-    kernel (ppo_kernels.cu).
-  * The heads are one matrix, and the loss with its gradient and statistics is
-    one kernel.
-
-The numbers are those of the operator-by-operator version up to rounding;
-as in cuDNN, products run on tensor cores (TF32).
-"""
+"""One PPO gradient of the recurrent entity policy, written out for the GPU."""
 
 import contextlib
 import math
@@ -73,17 +55,7 @@ class _ExactEncoder:
 
 
 class PpoGradients:
-  """The gradient of PpoUpdate's loss on a minibatch of segments.
-
-  `config` has the loss's coefficients (see PpoUpdate); they are compiled in.
-  `epoch` and `rollout` are namespaces of (segments, horizon, ...) buffers:
-  the rollout's observations, actions, logprobs and acting_log_probabilities,
-  and the epoch's values, advantages, returns, weight (1 for trainable
-  steps) and starts (steps whose memory starts from zero).  An epoch with
-  `origins` has the observations itself (rollout_kernels.BlockReader).  With
-  `exact` everything is computed in float32 (the encoder by autograd), for
-  tests.
-  """
+  """The gradient of PpoUpdate's loss on a minibatch of segments."""
 
   _compiled = {}
   _lock = threading.Lock()
@@ -155,10 +127,8 @@ class PpoGradients:
       inputs = encoder.forward(rollout.observations.flatten(0, 1).index_select(
           0, (index * horizon + steps).flatten()).float())
 
-    # Forward through time.
     rnn = policy.rnn
     grid = (horizon, segments)
-    # Of the memory each step starts from.
     hidden_before = torch.empty((*grid, units), device=device)
     cell_before = torch.empty_like(hidden_before)
     outputs = torch.empty_like(hidden_before)
@@ -205,7 +175,6 @@ class PpoGradients:
     run = self._forward(epoch, index, hidden, cell)
     gates, outputs, launch = run.gates, run.outputs, run.launch
 
-    # Heads and loss.
     with torch.enable_grad():
       weight, bias = policy.heads()
     scores = torch.addmm(bias, outputs, weight.T)
@@ -224,7 +193,6 @@ class PpoGradients:
     torch.autograd.backward(
         (weight, bias), (scores.T @ outputs, scores.sum(0)))
 
-    # Back through time; `gates` becomes the gradient of the gates' inputs.
     output_grad = (scores @ weight).view(*grid, units)
     cell_grad = torch.empty((segments, units), device=device)
     recurrent_grad = torch.empty_like(cell_grad)

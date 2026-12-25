@@ -48,9 +48,7 @@ struct GameEnv {
 
   // Get the current state of the game (observation).
   SharedInfo get_info();
-  // The same as match_state::kSize numbers (entity_rows.hpp).
   void observe(double* state);
-  // Whether the game is on: observe's kIsInPlay alone.
   bool in_play();
 
   // Get the current rendered frame.
@@ -59,7 +57,6 @@ struct GameEnv {
   // Executes the action inside the game.
   bool sticky_action_state(int action, bool left_team, int player);
   void action(int action, bool left_team, int player);
-  // One action per agent, the left team's agents first; negative: none.
   void actions(const int* codes);
   void reset(ScenarioConfig& game_config, bool init_animation);
   void render(bool swap_buffer = true);

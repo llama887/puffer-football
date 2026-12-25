@@ -295,7 +295,6 @@ class KickHold:
     """
     held = self._left > 0
     if not self.power_kicks and self.steps == 1:
-      # Nothing is ever held.
       to_base(actions, self.directions)
       return held
     if held.any():

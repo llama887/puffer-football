@@ -58,7 +58,6 @@ def _blocks(policy, count):
   blocks = match_actors._shared_array((count, size), np.float32)
   for number, block in enumerate(blocks):
     shape = (AGENTS, HORIZON)
-    # A policy near the one that is trained played them.
     scores = 0.3 * torch.randn(*shape, policy.choice_count)
     actions = torch.stack([torch.randint(0, 50, shape),
                            torch.randint(0, 10, shape)], -1)
@@ -67,7 +66,6 @@ def _blocks(policy, count):
     taken = sum(part.gather(-1, actions[..., i:i + 1])[..., 0]
                 for i, part in enumerate(log_probabilities))
     observations = _observations(*shape)
-    # A probe: another policy plays one side, here until its episode ends.
     if number % 2:
       observations[11:] = 0
       observations[:11, 21:] = 0
@@ -161,7 +159,6 @@ def test_gradients_match_autograd():
   """The matrix unit works in bfloat16: that is as far as the gradients may be
   from autograd's in float32."""
   _need_matrix_unit()
-  # Full groups of 16 segments, one with room, and fewer than one.
   for count in (64, 37, 5):
     _compare_gradients(count)
 
@@ -199,7 +196,6 @@ def _compare_gradients(count):
                              atol=1e-4)
   whole = torch.cat([value.flatten() for value in optimizer.gradients])
   for (name, _), wanted in zip(policy.named_parameters(), optimizer.gradients):
-    # What hardly has a gradient may be off by more of it.
     apart = (gradients[name] - wanted).norm()
     assert apart < 0.03 * wanted.norm() + 1e-3 * whole.norm(), (
         name, float(apart), float(wanted.norm()))
@@ -244,7 +240,6 @@ def test_updates_are_ppo_updates():
   (totals, moved, adam), (own_totals, own_moved, own_adam) = results
   torch.testing.assert_close(own_totals, totals, rtol=2e-2, atol=2e-3)
   assert _apart(own_moved, moved) < 0.1
-  # The optimizer is as if it had taken the steps itself.
   assert adam['state'].keys() == own_adam['state'].keys()
   for index, state in adam['state'].items():
     assert float(own_adam['state'][index]['step']) == float(state['step']) == 24

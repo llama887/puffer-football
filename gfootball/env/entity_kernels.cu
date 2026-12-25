@@ -1,10 +1,3 @@
-// The kernels of entity_kernels.py, compiled at run time by NVRTC (sizes and
-// feature positions are defined there).  A vector of 64 features is held by
-// one warp, two features per lane; a longer one as rows of 64, so that every
-// load and store of a warp is 128 or 256 adjacent bytes.  Gradients of layer norms and biases are
-// added up in float32 over a warp's rows; each warp stores its own sum, `parts`
-// floats after the one before it (atomic additions would queue up).
-
 #define D 64
 #define HEAD 16
 static_assert(HEAD * HEADS == D, "the heads share the width");
@@ -14,7 +7,6 @@ static_assert(HEAD * HEADS == D, "the heads share the width");
 typedef unsigned short S;
 __device__ __forceinline__ float low(unsigned x) { return __uint_as_float(x << 16); }
 __device__ __forceinline__ float high(unsigned x) { return __uint_as_float(x & 0xffff0000u); }
-// Round to nearest, ties to even; the result is the upper 16 bits.
 __device__ __forceinline__ unsigned rounded(float f) {
   unsigned u = __float_as_uint(f);
   return u + 0x7fffu + ((u >> 16) & 1u);
@@ -39,16 +31,12 @@ __device__ __forceinline__ void put8(S* p, const float* v) {
                           pack(v[4], v[5]), pack(v[6], v[7]));
 }
 
-// Stores two numbers and leaves in `v` what the storage type kept of them, so
-// that whoever reads them back later continues from the same numbers.
 __device__ __forceinline__ void keep2(S* p, float* v) {
   const unsigned x = pack(v[0], v[1]);
   *(unsigned*)p = x;
   v[0] = low(x); v[1] = high(x);
 }
 
-// Sums over the lanes of a warp, N at a time: the shuffles of one sum wait for
-// each other, those of different sums do not.
 template <int N>
 __device__ __forceinline__ void warp_sum(float* x) {
 #pragma unroll
@@ -58,8 +46,6 @@ __device__ __forceinline__ void warp_sum(float* x) {
   }
 }
 
-// N vectors, C elements of each per lane: x becomes (x - mean) / std, and
-// scale 1 / std.
 template <int N, int C>
 __device__ __forceinline__ void standardize(float (*x)[C], float* scale) {
   float mean[N];
@@ -89,9 +75,6 @@ __device__ __forceinline__ void standardize(float (*x)[C], float* scale) {
   }
 }
 
-// Turns `grad`, the gradient of a layer norm's output, into that of its
-// input, and adds up the gradients of the gain and the bias.  `x` and
-// `scale` come from standardize.
 template <int N, int C>
 __device__ __forceinline__ void norm_backward(
     const float (*x)[C], const float* scale, const float* gain,
@@ -136,11 +119,6 @@ __device__ __forceinline__ float direction(float x, float y, float* ux, float* u
 #define WARP (blockIdx.x * (blockDim.x / LANES) + threadIdx.x / LANES)
 #define LANE (threadIdx.x % LANES)
 
-// EntityEncoderV2._build_features.  Token masks, one bit per token: [0] can
-// be attended to, [1] the agent itself, [2] teammates, [3] opponents.  The
-// player inputs have a zero row for the context and ball tokens and for
-// absent players.  With origins the rows are those of `segments` segments,
-// step by step, and segment index[i] starts at origins[index[i]].
 extern "C" __global__ void features(
     const float* observations, const long long* origins,
     const long long* index, S* context, S* ball, S* players,
@@ -203,7 +181,6 @@ extern "C" __global__ void features(
   }
 }
 
-// Puts the embedded tokens together (absent players zero).
 extern "C" __global__ void embed(
     const S* context, const S* ball, const S* players, const unsigned* masks,
     S* tokens, int rows) {
@@ -218,12 +195,8 @@ extern "C" __global__ void embed(
   }
 }
 
-// Scores are query . key / 4.  Queries are scaled so that they come out as
-// powers of two, which is what the exponential instruction takes.
 #define SCORE (0.25f * 1.4426950408889634f)
 
-// The layer norm of the last tokens, pooled: context, ball, self, then the
-// mean and maximum of the teammates and the opponents.
 extern "C" __global__ void pool(
     const S* tokens, S* pooled, const float* gain, const float* bias,
     const unsigned* masks, int rows) {
@@ -266,7 +239,6 @@ extern "C" __global__ void pool(
   for (int i = 0; i < 7; ++i) put2(pooled + (row * 7 + i) * D + at, out[i]);
 }
 
-// The gradient of the last tokens from that of pooled.
 extern "C" __global__ void pool_backward(
     const S* pooled_grad, const S* tokens, const float* gain, const float* bias,
     const unsigned* masks, S* tokens_grad, float* gain_grad, float* bias_grad,
@@ -319,8 +291,6 @@ extern "C" __global__ void pool_backward(
   store<2>(bias_grad + warp * parts + at, db);
 }
 
-// The gradient of the embedded tokens, in place: absent players get none.
-// Its sums are those of the three embeddings' biases (context, ball, players).
 extern "C" __global__ void embed_backward(
     S* grad, float* bias_grad, int parts, const unsigned* masks, int rows) {
   const int warp = WARP, at = LANE * 2;
@@ -355,7 +325,6 @@ __device__ __forceinline__ void put_row(float* to, const float* x) {
   EACH(k, OUT_ROWS) *(float2*)(to + k * D) = make_float2(x[2 * k], x[2 * k + 1]);
 }
 
-// The encoder's output: the layer norm of the last ReLU's output.
 extern "C" __global__ void finish(
     const S* hidden, float* encoded, const float* gain, const float* bias,
     int rows) {

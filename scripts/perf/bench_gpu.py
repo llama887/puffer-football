@@ -1,13 +1,4 @@
-"""GPU cost of acting and of the PPO update, without environments.
-
-  bench_gpu.py --snapshot model.pt --observations ref.npz [--profile]
-
-Builds the production policy from a snapshot and fills a rollout buffer with
-recorded observations (a bench_env.py --save file), then times the acting step for
-several batch sizes and PpoUpdate.update for one epoch of 46 matches.  With
---save/--compare the weights after a few updates are written or checked, so a
-faster update can be shown to still train the same way.
-"""
+"""GPU cost of acting and of the PPO update, without environments."""
 
 import argparse
 import json
@@ -57,7 +48,6 @@ def build_rollout(policy, path, segments, seed=0):
   with torch.no_grad():
     scores, values = policy(observations, {
         'done': terminals, 'lstm_h': hidden, 'lstm_c': cell, 'choices': True})
-    # As sample_step stores them: each choice's own log-probabilities.
     log_probabilities = [torch.log_softmax(logits, -1)
                          for logits in policy.split_choices(scores.float())]
     actions = logprobs = 0
@@ -197,7 +187,6 @@ def main():
       result, default=float, sort_keys=True), flush=True)
 
   if args.profile:
-    # The same step, eagerly, kernel by kernel.
     args.eager, args.epochs = True, 1
     update, run = build_update(policy, rollout, hidden, cell, args)
     run()

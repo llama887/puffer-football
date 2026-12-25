@@ -1,16 +1,4 @@
-"""Matches in worker processes that run at their own pace.
-
-PufferLib's asynchronous vector env busy-waits: a worker with nothing to do
-spins on its flag, so several trainers sharing one node's CPUs take time from
-each other's working matches.  Here a worker sleeps on a semaphore until one
-of its matches has an action, and the trainer sleeps until enough matches
-have reported.  Observations, rewards and actions live in shared memory;
-only episode infos are pickled.
-
-The interface is the part of pufferlib.vector.Multiprocessing that
-asynchronous callers use: async_reset(seed), then recv() and send(actions)
-in turn, with agents identified by the ids recv() returns.
-"""
+"""Matches in worker processes that run at their own pace."""
 
 import collections
 import mmap
@@ -22,9 +10,7 @@ import traceback
 import numpy as np
 import pufferlib.spaces
 
-# What a match is asked to do (cleared by its worker when done) ...
 _NOTHING, _STEP, _RESET, _CLOSE = range(4)
-# ... and what it reports back (cleared when recv() has seen it).
 _REPORTED, _REPORTED_INFOS = 1, 2
 
 
@@ -49,7 +35,7 @@ def _run_worker(creator, matches, arrays, seeds, wake, reports, pipe, parent):
   while True:
     if not wake.acquire(timeout=30):
       if os.getppid() != parent:
-        return  # The trainer is gone.
+        return
       continue
     for match in matches:
       request = requests[match]
@@ -126,16 +112,11 @@ class MatchWorkers:
         'masks': _shared_array(agents, bool),
         'requests': _shared_array((num_envs,), np.uint8),
         'reported': _shared_array((num_envs,), np.uint8),
-        # Time each match has spent stepping and resetting so far.
         'busy_seconds': _shared_array((num_envs,), np.float64),
-        # The part of it spent on steps that ended an episode (and so also
-        # started the next one).
         'ending_seconds': _shared_array((num_envs,), np.float64)}
     self._seeds = _shared_array((num_envs,), np.int64)
     self._seeds[:] = seed + np.arange(num_envs)
     self._agent_ids = np.arange(self.num_agents).reshape(agents)
-    # Where recv() gathers its batch; a caller may put in arrays of its own
-    # (pinned memory, say) with these shapes.
     self.batch = {
         name: np.zeros((self.agents_per_batch,) + self.arrays[name].shape[2:],
                        self.arrays[name].dtype)
@@ -162,11 +143,9 @@ class MatchWorkers:
   def _poll(self):
     """Queue the matches that have reported since the last poll."""
     reported = self.arrays['reported']
-    # A copy: the workers write to it meanwhile.
     for match in np.flatnonzero(reported.copy()):
       match = int(match)
       if reported[match] == _REPORTED_INFOS:
-        # A worker's messages are in its matches' reporting order.
         pipe = self._pipes[match // self.envs_per_worker]
         source = None
         while source != match and not self._infos[match]:

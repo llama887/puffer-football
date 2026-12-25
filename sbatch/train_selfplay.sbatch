@@ -322,8 +322,6 @@ OVERLAP_ARGS=(--overlap-collection)
 if [[ ${OVERLAP_COLLECTION:-1} == 0 ]]; then
   OVERLAP_ARGS=(--no-overlap-collection)
 fi
-# ACTING_LAG: the share of an epoch's steps that the policy before the current
-# one played (0 to below 1), by matches that act for themselves.
 if [[ -n ${ACTING_LAG:-} ]]; then
   OVERLAP_ARGS+=(--acting-lag "$ACTING_LAG")
 fi

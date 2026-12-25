@@ -1,15 +1,10 @@
 #!/bin/bash
-# Build one engine variant: build_engine.sh <variant> [cmake args...]
-# MARCH is the CPU to build for; the default needs AVX-512, empty runs anywhere.
-# SNAPSHOT (a policy's state_dict) builds twice: first to count what matches it
-# plays spend their time on, then for that (same results, about a tenth faster).
-# Source: $REPO/third_party/gfootball_engine; result: $WORK/pkg/<variant>.
 set -euo pipefail
 WORK=${WORK:-/scratch/fyy2003/experiments/pf-speed-20261221}
 REPO=${REPO:-$WORK/repo}
 VENV=/scratch/fyy2003/repos/football/.venv
 TOOL=/scratch/fyy2003/.conda/envs/football-fast
-variant=$1; shift
+variant=${1:?usage: [MARCH=x86-64-v4] [SNAPSHOT=policy.pt to profile with] build_engine.sh <variant> [cmake args]}; shift
 export PATH="$TOOL/bin:$VENV/bin:$PATH"
 export CC="$TOOL/bin/x86_64-conda-linux-gnu-cc" CXX="$TOOL/bin/x86_64-conda-linux-gnu-c++"
 export AR="$TOOL/bin/x86_64-conda-linux-gnu-gcc-ar" RANLIB="$TOOL/bin/x86_64-conda-linux-gnu-gcc-ranlib"
@@ -27,7 +22,6 @@ if [ -n "${SNAPSHOT:-}" ]; then
        --seconds "${SECONDS_COUNTED:-20}" --pitch-scale $scale \
        --snapshot "$SNAPSHOT" --trained-ranges) > "$counts/play-$scale.log" 2>&1
   done
-  # Compiled in another directory, the objects would look for other names.
   build=$WORK/build/$variant-counting
   set -- -DGFOOTBALL_PGO=use -DGFOOTBALL_PGO_DIR="$counts" "$@"
 fi

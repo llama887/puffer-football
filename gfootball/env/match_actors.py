@@ -1,25 +1,4 @@
-"""Matches in worker processes that act for themselves.
-
-With MatchWorkers the trainer chooses every action: each step of a match
-sends its observations to the GPU and waits for the answer, in a batch with
-other matches.  Here every match has a process that runs the policy on its own
-CPU core too (libgame.EntityPolicy, a fraction of a millisecond per match
-step) and plays on without asking anybody.  It writes what it played into
-blocks of shared memory, a block being one training segment: `horizon` steps
-of all the match's agents, with the memory it started from and the reward,
-end flag and value that follow its last step.  The trainer only
-
-* publishes new weights (`publish`), which a match takes when it is its turn: at
-  a step of its segments that is the match's own (`take_turns`);
-* says how far the matches may play (`allow`), so that none goes past its turn
-  before the weights it should go on with are there;
-* collects finished blocks (`poll`), hands them back once copied (`release`);
-* holds the matches while it wants no more steps at all (`pause`).
-
-What the learner sees is what a central actor would have recorded: the
-action's log-probability and the log-probabilities of everything it was drawn
-from, under the weights that chose it, step by step.
-"""
+"""Matches in worker processes that act for themselves."""
 
 import ctypes
 import mmap
@@ -32,16 +11,10 @@ from typing import NamedTuple
 import gfootball_engine as libgame
 import numpy as np
 
-# What a match is asked to do; cleared by its process when done.
 _NOTHING, _RESET, _CLOSE = range(3)
-# Published weights rotate through this many places, so matches can finish a
-# step on the previous ones while new ones are written.
 _WEIGHT_SLOTS = 4
-# Blocks per match: one being played, one to go on with, one being copied.
 _BLOCKS_PER_MATCH = 3
-# As many segments as a match likes (`allow`).
 _NO_LIMIT = np.iinfo(np.int64).max // 2
-# Keeps the sampling noise apart from the streams the env itself seeds.
 _NOISE_STREAM = 0xac7
 
 
@@ -77,15 +50,11 @@ def block_fields(agents, horizon, observation_size, network):
   steps = (agents, horizon)
   return (
       ('observations', steps + (observation_size,)),
-      # Of every direction, then of every button.
       ('log_probabilities', steps + (network.directions + network.buttons,)),
       ('actions', steps), ('logprobs', steps), ('values', steps),
-      # Of the step before: as in PufferLib, what came with the observation.
       ('rewards', steps), ('terminals', steps),
-      # What came with the observation after the last step, and its value.
       ('bootstrap_rewards', (agents,)), ('bootstrap_terminals', (agents,)),
       ('bootstrap_values', (agents,)),
-      # The memory before the first step (before end flags clear it).
       ('start_h', (agents, network.hidden)),
       ('start_c', (agents, network.hidden)))
 
@@ -155,10 +124,7 @@ class _Actor:
     self._report(self.env.reset(seed=seed)[-1])
     self.hidden.fill(0)
     self.cell.fill(0)
-    # The segment being played, its next step, and the finished one that still
-    # waits for what follows its last step.
     self.block, self.step, self.ending = None, 0, None
-    # How often it was this match's turn to take new weights.
     self.turns = 0
 
   def _report(self, infos):
@@ -194,7 +160,6 @@ class _Actor:
     """It is this match's turn to take new weights: wait until it may go on;
     False if the match was reset instead."""
     allowed = self.shared['allowed']
-    # Whoever takes them a whole segment late plays that segment before.
     late = int(self.shared['turns'][self.match]) // self.horizon
     if not self._wait(lambda: self.turns < int(allowed[0]) + late):
       return False
@@ -221,7 +186,6 @@ class _Actor:
           self.observations, self.agents, self.buffers['terminals'],
           self.hidden, self.cell, uniform, self.actions,
           self.log_probabilities.reshape(-1), self.logprobs, self.values)
-      # The trainer may be writing over these weights by now.
       if int(published[0]) - self.version < _WEIGHT_SLOTS - 1:
         return
       self._forget_step()
@@ -287,7 +251,7 @@ class _Actor:
           self.hidden.fill(0)
           self.cell.fill(0)
         if self.ending is None:
-          self._take_weights()  # the first step since a reset
+          self._take_weights()
       self._act()
       acting = time.perf_counter() - started
       if opening:
@@ -300,8 +264,6 @@ class _Actor:
         again = time.perf_counter()
         started += again - waited
         if turn == 0 and self._take_weights():
-          # The old weights valued the end of the last segment; the new one
-          # starts with these.
           self._forget_step()
           self._act()
           acting += time.perf_counter() - again
@@ -327,7 +289,6 @@ def _use_huge_pages(size=128 << 20):
     libc.free.argtypes = [ctypes.c_void_p]
     libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     trim_threshold, mmap_threshold, huge_page = -1, -3, 2 << 20
-    # Keep the memory in the heap, now and once it is free again.
     if (libc.mallopt(mmap_threshold, 1 << 30) and
         libc.mallopt(trim_threshold, 1 << 30)):
       memory = libc.malloc(size)
@@ -386,7 +347,6 @@ class MatchActors:
     self.fields = block_fields(
         self.agents_per_match, self.horizon,
         int(np.prod(self.single_observation_space.shape)), self.network)
-    # Loads and packs the weights that are published.
     self._packer = self.network.build()
     self.num_blocks = _BLOCKS_PER_MATCH * self.num_matches
     matches = (self.num_matches,)
@@ -397,24 +357,16 @@ class MatchActors:
         'blocks': self.blocks,
         'weights': _shared_array(
             (_WEIGHT_SLOTS, self._packer.weights_size()), np.int8),
-        # Weights published so far: none, no match can act.
         'version': _shared_array((1,), np.int64),
         'paused': _shared_array((1,), np.uint8),
-        # The step of its segments at which each match takes new weights, and
-        # how often it may do so since its reset.
         'turns': _shared_array(matches, np.int64),
         'allowed': _shared_array((1,), np.int64),
         'requests': _shared_array(matches, np.uint8),
         'seeds': _shared_array(matches, np.int64),
-        # The block each match goes on with (-1: none), taken by the match.
         'next_block': _shared_array(matches, np.int64),
-        # When each block was finished, by time.perf_counter() (0: it is not).
         'finished': _shared_array((self.num_blocks,), np.float64),
-        # Lists of infos sent.
         'messages': _shared_array(matches, np.int64),
         'steps': _shared_array(matches, np.int64),
-        # Time each match has spent so far, all of it, on choosing actions, and
-        # on steps that ended an episode (and so also started the next one).
         'busy_seconds': _shared_array(matches, np.float64),
         'acting_seconds': _shared_array(matches, np.float64),
         'ending_seconds': _shared_array(matches, np.float64)}

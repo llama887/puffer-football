@@ -1301,7 +1301,6 @@ class PufferEnvTest(absltest.TestCase):
         if infos:
           break
       self.assertTrue(infos, 'episode must end')
-      # Running at the ball may also carry it into the goal.
       goal = infos[0]['score_reward'] != 0
       self.assertFalse(np.any(paid[:-1] if goal else paid))
       self.assertEqual(infos[0]['touches'], 0.0)

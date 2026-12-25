@@ -1,10 +1,8 @@
 #!/bin/bash
-# bench_train.sh <engine variant or dir> <tag> [extra train_puffer args...]
-# The production training command (v4 race config) for a few epochs; prints
-# its benchmark line.  EPOCHS, WORKERS and PROBE override the defaults.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-engine=$1 tag=$2; shift 2
+usage='usage: [EPOCHS=60] [WORKERS=46] [PROBE=0.2] bench_train.sh <engine> <tag> [train_puffer args]'
+engine=${1:?$usage} tag=${2:?$usage}; shift 2
 source "$here/env.sh" "$engine"
 out=${OUT:-$WORK/bench/train-$tag-$$}
 mkdir -p "$out"; cd "$out"

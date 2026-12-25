@@ -34,6 +34,5 @@ class RecordingEngine:
     return self._wrapped.unwrapped.step_codes(codes)
 
   def __getattr__(self, name):
-    # gym's wrappers pass on every name but private ones.
     return getattr(self._wrapped.unwrapped if name.startswith('_') else
                    self._wrapped, name)

@@ -174,13 +174,6 @@ float Player::GetAverageVelocity(float timePeriod_sec) {
   return totalDistance / timePeriod_sec; // don't divide by count, since lack of entries should not influence average
 }
 
-// Answers "is the ball at `target` within reach by `time_ms`?" the way
-// AI_GetTimeNeededForDistance_ms(position, movement, target, maxVelocity,
-// precise, time_ms) does, for the many balls one player is asked about.  That
-// function walks 70 steps of 10 ms, in which momentum fades and the player's
-// own steps take over; how far each gets him by step k is the same for every
-// player up to a factor, so all steps can be looked at together.  Answers too
-// close to call within rounding are left to the original.
 class BallReach {
  public:
   BallReach(const Vector3 &position, const Vector3 &movement, float maxVelocity,
@@ -196,22 +189,17 @@ class BallReach {
     }
   }
 
-  // Beyond this the original uses a rougher estimate.
   static float DetailedDistance(bool precise) { return precise ? 48.0f : 16.0f; }
   float DetailedDistance() const { return DetailedDistance(precise); }
 
-  // Upper bound for how far from his position he can reach within time_ms.
   float Maximum(unsigned int time_ms) const {
     const Table &table = GetTable();
     const int step = std::min(time_ms / 10, steps - 1u);
     const float sprint = std::max(0, (int)time_ms - steps * 10) * 0.001f;
-    // reach of a leg, offset in front of the foot, momentum, own steps; and
-    // some slack for rounding
     return 0.9f + footOffset + speed * (0.01f + table.drift[step]) +
            maxVelocity * (table.stride[step] + sprint) + 0.05f;
   }
 
-  // Sets whether he gets there by time_ms, usually and optimistically.
   void Query(const Vector3 &target, float distance, unsigned int time_ms,
              bool &usual, bool &optimistic) const {
     float x, y;
@@ -236,8 +224,7 @@ class BallReach {
   }
 
  private:
-  static constexpr int steps = 70;  // see changeTime_ms in the original
-  // floats per vector register; wider vectors would be split up badly
+  static constexpr int steps = 70;
 #if defined(__AVX512F__)
   static constexpr int lanes = 16;
 #elif defined(__AVX2__)
@@ -252,7 +239,6 @@ class BallReach {
   typedef int Ints __attribute__((vector_size(lanes * sizeof(int))));
 
   struct Table {
-    // meters gained by the end of a step per m/s of momentum and of own steps
     alignas(64) float drift[blocks * lanes], stride[blocks * lanes];
     alignas(64) int index[blocks * lanes];
     Table() {
@@ -281,10 +267,8 @@ class BallReach {
     return any != 0;
   }
 
-  // Position errors stay below 2e-4 m: 70 additions at up to 60 m.
   static constexpr float slack = 2e-4f;
 
-  // From where the foot starts to the target; false if it is there already.
   bool Offset(const Vector3 &target, float distance, float &x, float &y) const {
     if (moving) {
       x = target.coords[0] - start[0];
@@ -298,9 +282,6 @@ class BallReach {
     return true;
   }
 
-  // What a look at the last step tells: there he is `reach` away from where
-  // momentum took him, and before that he was nowhere closer to the target
-  // than the nearest point on the way there.  False if that is not enough.
   bool Obvious(float x, float y, unsigned int time_ms, bool &usual,
                bool &optimistic) const {
     const Table &table = GetTable();
@@ -323,7 +304,6 @@ class BallReach {
     const float way = wayX * wayX + wayY * wayY;
     const float along = x * wayX + y * wayY;
     const float across = x * wayY - y * wayX;
-    // Squared distance to the nearest point, times `scale`.
     const bool between = along > 0.0f && along < way;
     const float nearest = between ? across * across
                                   : along <= 0.0f ? x * x + y * y : end;
@@ -337,7 +317,6 @@ class BallReach {
     return optimistic || beyond(reach + optimisticLeg + 2 * slack);
   }
 
-  // False if rounding could decide the answer.
   bool Estimate(float x, float y, unsigned int time_ms, bool &usual,
                 bool &optimistic) const {
     const Table &table = GetTable();
@@ -365,12 +344,10 @@ class BallReach {
     bool usualUnsure = !usual && Any(usualMaybe);
     bool optimisticUnsure = !optimistic && Any(optimisticMaybe);
     if (time_ms >= steps * 10) {
-      // from here on he runs straight at the ball
       const float dx = x - movement.coords[0] * table.drift[steps - 1];
       const float dy = y - movement.coords[1] * table.drift[steps - 1];
       const float remaining = std::sqrt(dx * dx + dy * dy) -
                               stepVelocity * table.stride[steps - 1];
-      // arrival times are cut off to whole milliseconds
       const float reach = stepVelocity * (time_ms - steps * 10 + 1) * 0.001f;
       if (!usual) {
         usual = remaining - usualLeg < reach - slack;
@@ -435,7 +412,6 @@ void BallSearch::Search(const Ball &ball, int number) {
     const float ballDist = std::sqrt(toBall.coords[0] * toBall.coords[0] +
                                      toBall.coords[1] * toBall.coords[1] +
                                      toBall.coords[2] * toBall.coords[2]);
-    // Most balls are obviously out of reach; no need to work out by how much.
     if (ballPos.coords[2] < 1.5f &&
         (ballDist > reach.DetailedDistance() - 0.01f ||
          ballDist <= reach.Maximum(ms))) {
@@ -481,8 +457,6 @@ void BallSearch::Search(const Ball &ball, int number) {
 }
 
 #ifdef __AVX512F__
-// Search for every player at once, with BallReach's quick answers; where those
-// are not good enough, BallReach is asked.
 void BallSearch::SearchTogether(const Ball &ball) {
   if (count == 0) return;
   typedef __m512 Floats;
@@ -500,7 +474,7 @@ void BallSearch::SearchTogether(const Ball &ball) {
 
   alignas(64) float columns[7][capacity] = {};
   alignas(64) int start[capacity] = {};
-  Mask flat = 0;  // on the ground
+  Mask flat = 0;
   for (int i = 0; i < count; i++) {
     const Vector3 lead = movement[i].GetNormalized(Vector3(0)) * 0.1f + movement[i] * 0.01f;
     const float values[] = {position[i].coords[0], position[i].coords[1],
@@ -517,7 +491,6 @@ void BallSearch::SearchTogether(const Ball &ball) {
   static_assert(sizeof(Vector3) == 3 * sizeof(float), "positions are packed");
   bool mirrored;
   const Vector3 *path = ball.GetPredictions(mirrored);
-  // Looking for the mirrored ball, everybody has to be mirrored.
   const Floats sign = all(mirrored ? -1.0f : 1.0f);
   const auto column = [&](int k) { return _mm512_mul_ps(_mm512_load_ps(columns[k]), sign); };
   const Floats positionX = column(0), positionY = column(1);
@@ -534,7 +507,7 @@ void BallSearch::SearchTogether(const Ball &ball) {
       all(BallReach::DetailedDistance(true) - 0.01f));
 
   const Floats none = _mm512_setzero_ps();
-  Ints time = _mm512_load_si512(start), previous = _mm512_setzero_si512();  // in 10 ms
+  Ints time = _mm512_load_si512(start), previous = _mm512_setzero_si512();
   Ints usualTime = whole(-1), optimisticTime = whole(-1);
   Mask searching = flat, refining = 0;
   while (true) {
@@ -548,7 +521,6 @@ void BallSearch::SearchTogether(const Ball &ball) {
     const Floats toX = _mm512_sub_ps(ballX, positionX), toY = _mm512_sub_ps(ballY, positionY);
     const Floats distance = _mm512_sqrt_ps(dot(toX, toX, toY, toY));
 
-    // What BallReach has in a table, and what comes after the last step in it.
     const Floats step = _mm512_cvtepi32_ps(_mm512_min_epi32(time, whole(69)));
     const Floats stride = _mm512_mul_ps(_mm512_mul_ps(step, _mm512_add_ps(step, all(1.0f))),
                                         all(0.01f / 140.0f));
@@ -563,32 +535,24 @@ void BallSearch::SearchTogether(const Ball &ball) {
     const Mask low = less(searching, ballZ, all(1.5f));
     const Mask close = _mm512_mask_cmp_ps_mask(low, distance, maximum, _CMP_LE_OQ);
     const Mask far = _mm512_mask_cmp_ps_mask(low, distance, detailedDistance, _CMP_GT_OQ);
-    // From far away he is taken to need that long at 3/4 of his speed,
-    // optimistically 200 ms less.
     const Floats roughX = _mm512_sub_ps(toX, _mm512_mul_ps(movementX, all(0.2f)));
     const Floats roughY = _mm512_sub_ps(toY, _mm512_mul_ps(movementY, all(0.2f)));
     const Floats roughReach = _mm512_mul_ps(_mm512_add_ps(seconds, all(0.202f)),
                                             _mm512_mul_ps(velocity, all(0.7501f)));
     const Mask farReached = less(far, dot(roughX, roughX, roughY, roughY), square(roughReach));
 
-    // As in BallReach::Offset and Obvious.
     const Floats left = _mm512_sub_ps(all(1.0f), _mm512_div_ps(all(0.1f), distance));
     const Floats x = _mm512_mask_sub_ps(_mm512_mul_ps(toX, left), moving, toX, leadX);
     const Floats y = _mm512_mask_sub_ps(_mm512_mul_ps(toY, left), moving, toY, leadY);
-    // Right at the border either may apply; BallReach knows.
     const Mask border = less(far & close, distance, _mm512_add_ps(detailedDistance, all(0.02f)));
     const Mask asked = (close & ~far) | farReached | border;
     const Mask plain = _mm512_mask_cmp_epi32_mask(
         asked & ~far & (moving | _mm512_cmp_ps_mask(distance, all(0.001f), _CMP_GE_OQ)),
         time, whole(0), _MM_CMPINT_GT);
     Mask usual = 0, optimistic = 0;
-    // Answers for some players by looking at a few of the steps, the last among
-    // them: at each he is `reach` away from where momentum took him, and since
-    // the one before he was nowhere closer to the ball than the nearest point
-    // on the way.  Returns those for whom that is not enough.
     const auto look = [&](Mask players, int parts) -> Mask {
       Mask usualMissed = players, optimisticMissed = players;
-      Floats fromX = x, fromY = y, fromDrift = none;  // to the ball from there
+      Floats fromX = x, fromY = y, fromDrift = none;
       for (int part = 1; part <= parts; part++) {
         Floats partStride = stride, partDrift = drift, reach = _mm512_add_ps(stride, sprint);
         if (part < parts) {
@@ -608,7 +572,6 @@ void BallSearch::SearchTogether(const Ball &ball) {
         const Floats across = _mm512_sub_ps(_mm512_mul_ps(fromX, wayY), _mm512_mul_ps(fromY, wayX));
         const Mask ahead = _mm512_cmp_ps_mask(along, none, _CMP_GT_OQ);
         const Mask between = less(ahead, along, way);
-        // Squared distance to the nearest point, times `scale`.
         const Floats nearest = _mm512_mask_blend_ps(
             between, _mm512_mask_blend_ps(ahead, dot(fromX, fromX, fromY, fromY), end), square(across));
         const Floats scale = _mm512_mask_blend_ps(between, all(1.0001f), _mm512_mul_ps(way, all(1.0001f)));
@@ -649,7 +612,6 @@ void BallSearch::SearchTogether(const Ball &ball) {
     const Mask found = usual & refining;
     usualTime = _mm512_mask_mov_epi32(usualTime, found, time);
     searching &= ~found;
-    // Refining starts from the time before this one.
     const Mask back = usual & ~refining;
     refining |= usual;
     time = _mm512_mask_mov_epi32(time, back, previous);
@@ -660,7 +622,7 @@ void BallSearch::SearchTogether(const Ball &ball) {
     const Mask up = _mm512_cmp_ps_mask(_mm512_sub_ps(toGo, _mm512_cvtepi32_ps(pause)), all(0.5f), _CMP_GE_OQ);
     pause = _mm512_mask_add_epi32(pause, up, pause, whole(1));
     pause = _mm512_min_epi32(_mm512_max_epi32(pause, whole(10)), whole(500));
-    pause = _mm512_srli_epi32(_mm512_mullo_epi32(pause, whole(6554)), 16);  // a tenth
+    pause = _mm512_srli_epi32(_mm512_mullo_epi32(pause, whole(6554)), 16);
     pause = _mm512_mask_mov_epi32(pause, refining, whole(1));
     previous = time;
     time = _mm512_add_epi32(time, pause);

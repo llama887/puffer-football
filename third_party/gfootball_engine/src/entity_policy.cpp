@@ -12,7 +12,6 @@
 #include <unistd.h>
 
 namespace entity_network {
-
 bool Supported() {
   static const bool supported = [] {
     if (!__builtin_cpu_supports("avx512f") ||
@@ -24,40 +23,31 @@ bool Supported() {
         !__builtin_cpu_supports("amx-bf16")) {
       return false;
     }
-    // Linux gives a process the tile registers only when it asks.
     constexpr int kRequestPermission = 0x1023, kTileData = 18;
     return syscall(SYS_arch_prctl, kRequestPermission, kTileData) == 0;
   }();
   return supported;
 }
-
-}  // namespace entity_network
+}
 #endif
 
 namespace entity_policy {
-
 #ifdef ENTITY_NETWORK_AMX
 
 using namespace entity_network;
 
 namespace {
-
-// Agents encoded at a time.  Their tokens fill three tiles, and everything the
-// transformer reads and writes for them stays in the 48 KB first-level cache.
 constexpr int kBatch = 2;
 constexpr int kBatchTokens = kBatch * kTokens;
 static_assert(kBatchTokens == 3 * 16, "a batch fills whole tiles");
-constexpr int kMaxChoices = 256;  // of a head
-
-}  // namespace
+constexpr int kMaxChoices = 256;
+}
 
 #pragma GCC push_options
 #pragma GCC target( \
     "avx512f,avx512bw,avx512dq,avx512vl,avx512bf16,fma,amx-tile,amx-bf16")
 
 namespace {
-
-// Hands out consecutive parts of the packed weights.
 class Arena {
  public:
   explicit Arena(char* base) : base_(base) {}
@@ -74,7 +64,6 @@ class Arena {
   size_t used_ = 0;
 };
 
-// A matrix product with constant weights: rows x in  ->  rows x out.
 class Linear {
  public:
   void Place(Arena& arena, int in, int out) {
@@ -86,12 +75,10 @@ class Linear {
     bias_ = arena.Take<float>(out_blocks_ * kLanes);
   }
 
-  // Writes the weights to where they were placed.  They come as parts that
-  // each cover some of the inputs, side by side.
   struct Part {
     const float* weight;
     int inputs;
-    int output_step, input_step;  // floats between outputs, between inputs
+    int output_step, input_step;
   };
   void Pack(const std::vector<Part>& parts, const float* bias) const {
     for (int o = 0; o < out_blocks_ * kLanes; o++) {
@@ -116,8 +103,6 @@ class Linear {
   int out_stride() const { return out_blocks_ * kLanes; }
   const float* bias() const { return bias_; }
 
-  // Reads and writes `rows` rounded up to 16 rows, in_stride() values and
-  // out_stride() sums apart.
   __attribute__((noinline)) void Multiply(const Half* in, int rows,
                                           float* out) const {
     const int chunks = RoundUp(rows, 16) / 16;
@@ -136,8 +121,6 @@ class Linear {
     }
   }
 
-  // 16 of the outputs, the ones from 16 * out_block on, for `chunks` times 16
-  // rows; with or without the bias.
   template <int chunks, bool biased>
   INLINE_MEMBER void Columns(const Half* in, int out_block, float* out,
                              int out_stride) const {
@@ -174,7 +157,6 @@ class Linear {
   }
 
  private:
-  // The weights of input `i` in the 16 outputs from `first` on.
   __m512 Input(const std::vector<Part>& parts, int first, int i) const {
     const __mmask16 columns = 0xffff >> std::max(0, first + kLanes - out_);
     for (const Part& part : parts) {
@@ -198,7 +180,6 @@ class Linear {
     const long in_bytes = in_blocks * kPairs * sizeof(Half);
     const long out_bytes = out_blocks * kLanes * sizeof(float);
     const long next = static_cast<long>(in_blocks) * kLanes * kPairs;
-    // Every row starts as the bias.
     _tile_loadd(0, bias, 0);
     if (wide) _tile_loadd(1, bias + kLanes, 0);
     if (tall) _tile_loadd(2, bias, 0);
@@ -249,7 +230,6 @@ struct Max {
   __m512 operator()(__m512 a, __m512 b) const { return _mm512_max_ps(a, b); }
 };
 
-// Combines each of 16 registers into one float.
 template <typename Combine>
 INLINE __m512 Reduce(const __m512* in, Combine combine) {
   __m512 a[8], b[4];
@@ -271,8 +251,6 @@ INLINE __m512 Reduce(const __m512* in, Combine combine) {
                  _mm512_shuffle_f32x4(low, high, 0xdd));
 }
 
-// Layer norm of 16 tokens, to bfloat16 or in place.  First adds `change` and
-// its `shift`, the same for every token, and keeps those sums (null: neither).
 INLINE void Normalize(float* tokens, const float* change, const float* shift,
                       const float* weight, const float* bias, Half* out) {
   __m512 sums[16], squares[16];
@@ -334,13 +312,9 @@ INLINE void Normalize(float* tokens, const float* change, const float* shift,
   }
 }
 
-// Turns 16 registers, each holding eight pairs of two tokens, into eight with
-// a pair of 16 tokens each; `in` has the tokens 0 to 15 two by two.
 INLINE void TransposePairs(const __m512i* in, Half* out) {
   __m512i a[8], b[8];
-  // in[i]: tokens 2i, 2i + 1, four 128-bit parts: (2i: 0-3, 4-7, 2i+1: ...).
   for (int i = 0; i < 8; i += 4) {
-    // Tokens 2i and 2i + 2: pairs 0-3 / 4-7 of four tokens at a time.
     a[i] = _mm512_unpacklo_epi32(in[i], in[i + 1]);
     a[i + 1] = _mm512_unpackhi_epi32(in[i], in[i + 1]);
     a[i + 2] = _mm512_unpacklo_epi32(in[i + 2], in[i + 3]);
@@ -350,8 +324,6 @@ INLINE void TransposePairs(const __m512i* in, Half* out) {
     b[i + 2] = _mm512_unpacklo_epi64(a[i + 1], a[i + 3]);
     b[i + 3] = _mm512_unpackhi_epi64(a[i + 1], a[i + 3]);
   }
-  // b[p]: tokens 0 2 4 6 of pair p | of pair p + 4 | tokens 1 3 5 7 of both;
-  // b[p + 4]: the same of tokens 8 to 15.
   const __m512i first = _mm512_setr_epi32(0, 8, 1, 9, 2, 10, 3, 11, 16, 24, 17,
                                           25, 18, 26, 19, 27);
   const __m512i second = _mm512_add_epi32(first, _mm512_set1_epi32(4));
@@ -363,8 +335,6 @@ INLINE void TransposePairs(const __m512i* in, Half* out) {
   }
 }
 
-// Two rows of numbers as pairs of bfloat16 values, cut off rather than rounded.
-// That makes them 0.28% smaller on average; whoever uses them corrects for it.
 constexpr float kCutOff = 1.0f + 0.00281794f;
 constexpr __mmask32 kSecondOfPairs = 0xaaaaaaaa;
 INLINE __m512i Pairs(__m512 first, __m512 second,
@@ -374,19 +344,10 @@ INLINE __m512i Pairs(__m512 first, __m512 second,
       _mm512_castps_si512(second));
 }
 
-// Turns the scores of 16 queries, 24 keys each and 32 floats apart, into shares
-// that add up to one, among the keys in `present`: two and two queries have the
-// same.  Writes them as pairs: keys 0 and 16, 1 and 17, ... 7 and 23, then 8 to
-// 15 alone.  Good to bfloat16's eight bits, no more.  The last eight keys of
-// two queries share a register.
-//
-// Without `safe` it returns false if the scores of a query are so large, or
-// all so small, that their powers leave the range of a float.
 template <bool safe>
 INLINE bool Shares(const float* scores, const uint32_t* present, Half* out) {
   static_assert(kTokens == kLanes + 8, "a register and a half of keys");
   constexpr __mmask16 kFirst = 0x00ff, kSecond = 0xff00;
-  // As powers of two, over sqrt(head width) = 4.
   const __m512 unit = _mm512_set1_ps(1.44269504f * 0.25f);
   const auto last_keys = [&](int i) __attribute__((always_inline)) {
     const float* row = scores + i * 4 * kLanes + kLanes;
@@ -414,7 +375,6 @@ INLINE bool Shares(const float* scores, const uint32_t* present, Half* out) {
   const auto power = [&](__m512 x, __mmask16 mask)
       __attribute__((always_inline)) {
     x = _mm512_mul_ps(x, unit);
-    // 2^x = 2^floor(x) (a polynomial in what is left)
     const __m512 rest = _mm512_reduce_ps(x, 1);
     __m512 y = _mm512_set1_ps(7.802452e-2f);
     y = _mm512_fmadd_ps(y, rest, _mm512_set1_ps(2.2606718e-1f));
@@ -469,8 +429,7 @@ INLINE void Softmax(const float* scores, const uint32_t* present, Half* out) {
     Shares<true>(scores, present, out);
   }
 }
-
-}  // namespace
+}
 
 struct EntityPolicy::Network {
   struct Norm {
@@ -527,8 +486,6 @@ struct EntityPolicy::Network {
     return "encoder.blocks." + std::to_string(layer) + ".";
   }
 
-  // Points every part of the network at packed weights starting at `base`;
-  // returns how many bytes they take.
   size_t Place(char* base) {
     Arena arena(base);
     context.Place(arena, kContextInputs, kWidth);
@@ -552,7 +509,6 @@ struct EntityPolicy::Network {
     return arena.used();
   }
 
-  // Writes the loaded parameters to where the network points.
   void Pack() const {
     const auto values = [this](const std::string& name) {
       return parameters.at(name).data();
@@ -569,7 +525,6 @@ struct EntityPolicy::Network {
     };
     pack(context, "encoder.context", kContextInputs);
     pack(ball, "encoder.ball", kBallInputs);
-    // The role embedding as one-hot inputs of the player projection.
     constexpr int plain = kPlayerInputs - kRoles;
     player.Pack({{values("encoder.player.weight"), plain, plain, 1},
                  {values("encoder.role_embedding.weight"), kRoles, 1, kWidth}},
@@ -589,7 +544,6 @@ struct EntityPolicy::Network {
     norm(final_norm, "encoder.norm", kWidth);
     pack(pooled, "encoder.output.0", kPooled);
     norm(output_norm, "encoder.output.2", hidden);
-    // The LSTM's two projections as one, of (encoded row, memory).
     std::vector<float> bias(4 * hidden);
     for (int o = 0; o < 4 * hidden; o++) {
       bias[o] = values("rnn.bias_ih_l0")[o] + values("rnn.bias_hh_l0")[o];
@@ -613,8 +567,6 @@ struct EntityPolicy::Network {
     work.Resize(1);
   }
 
-  // Embeds the context and the ball of every row (EntityEncoderV2.
-  // _build_features and the projections of _attend).
   void EmbedGlobals(const float* observations) {
     const int rows = active.size();
     Half* context_in = inputs.get();
@@ -631,13 +583,10 @@ struct EntityPolicy::Network {
     ball.Multiply(ball_in, rows, globals.get() + RoundUp(rows, 16) * kWidth);
   }
 
-  // The players of one row, by bit: all that are there, the agent itself, the
-  // others.
   struct Players {
     uint32_t present, self, mates, opponents;
   };
 
-  // Writes the inputs of the player projection.
   static Players PlayerInputs(const float* row, Half* in) {
     uint32_t here = 0, mate = 0, self = 0;
     const __m128 pitch = _mm_setr_ps(kPitchX, kPitchY, kPitchX, kPitchY);
@@ -655,7 +604,6 @@ struct EntityPolicy::Network {
       self |= static_cast<uint32_t>(is_self) << p;
       const int role = is_self ? 0 : is_mate ? (keeper ? 1 : 2)
                                              : (keeper ? 3 : 4);
-      // Bearings to the player and from the player to the ball.
       static_assert(kPlayerBallOffset == kPlayerOffset + 2, "one register");
       const __m128 offsets =
           _mm_mul_ps(_mm_loadu_ps(row + kPlayerOffset), pitch);
@@ -664,8 +612,6 @@ struct EntityPolicy::Network {
           _mm_add_ps(squares, _mm_shuffle_ps(squares, squares, 0xb1)), tiny);
       const __m128 bearings = _mm_div_ps(offsets, _mm_sqrt_ps(both));
       const __mmask16 mask = (1 << entity_rows::kPlayerFeatures) - 1;
-      // The register is full with the first bearing; the rest and the role go
-      // to the next one.
       static_assert(entity_rows::kPlayerFeatures == 15, "one bearing fits");
       const __m512 low = _mm512_mask_broadcastss_ps(
           Limit(_mm512_maskz_loadu_ps(mask, row)), 0x8000, bearings);
@@ -679,8 +625,6 @@ struct EntityPolicy::Network {
     return {here, here & self, here & mate & ~self, here & ~mate};
   }
 
-  // Working memory of one batch of agents.  Tiles are read and written 16 rows
-  // at a time, which can reach past the last token.
   struct Work {
     static constexpr int kRows = kBatchTokens + 16;
     alignas(64) float tokens[kRows][kWidth];
@@ -688,19 +632,14 @@ struct EntityPolicy::Network {
     alignas(64) float change[kRows][kWidth];
     alignas(64) Half forward[kRows][kForward];
     alignas(64) float attended[kHeads][kRows][kLanes];
-    // The rest is used over and over, to stay in the first-level cache.
-    // Products on their way to the next step, 16 numbers per token:
     alignas(64) float columns[3][kRows][kLanes];
-    // Of one head:
     alignas(64) Half queries[kRows][kLanes];
-    // Pairs of eight rows, then zeros to fill the tile.
     alignas(64) Half keys[kBatch][2][16][kPairs];
     alignas(64) Half values[kBatch][16][kPairs];
     alignas(64) float scores[kRows][2 * kLanes];
     alignas(64) Half shares[kRows][kPairs];
   };
 
-  // The queries, keys and values of one head, to `columns`.
   template <int chunks>
   INLINE void Project(const Layer& layer, int head, Work& w) {
     for (int part = 0; part < 3; part++) {
@@ -709,7 +648,6 @@ struct EntityPolicy::Network {
     }
   }
 
-  // Lays out `columns` for the products of the attention.
   template <int agents>
   INLINE void Arrange(Work& w) {
     for (int t = 0; t < agents * kTokens; t += 2) {
@@ -728,7 +666,6 @@ struct EntityPolicy::Network {
       }
       TransposePairs(pairs[0], w.keys[a][0][0]);
       TransposePairs(pairs[1], w.keys[a][1][0]);
-      // In the pairs of Shares().
       for (int i = 0; i < 16; i++) {
         const float* value = w.columns[2][a * kTokens + i];
         const __m512 first = _mm512_load_ps(value);
@@ -741,8 +678,6 @@ struct EntityPolicy::Network {
     }
   }
 
-  // Self-attention of a batch; the result, all but the bias of its last
-  // projection, is the `change` of the tokens.
   template <int agents>
   static void Attend(const Layer& layer, const Players* players, Work& w) {
     constexpr int chunks = agents == 2 ? 3 : 2;
@@ -755,8 +690,6 @@ struct EntityPolicy::Network {
     for (int head = 0; head < kHeads; head++) {
       Arrange<agents>(w);
       for (int a = 0; a < agents; a++) {
-        // A tile row of queries reaches into the next token's: those meet the
-        // zeros after the keys.
         const Half* query = w.queries[a * kTokens];
         float* scores = w.scores[a * kTokens];
         _tile_zero(0);
@@ -776,8 +709,6 @@ struct EntityPolicy::Network {
         _tile_stored(2, scores + 32 * kLanes, 128);
         _tile_stored(3, scores + 33 * kLanes, 128);
       }
-      // What tiles store takes a while to arrive.  So the products of the next
-      // head go first: they keep the matrix unit busy during the softmax.
       if (head + 1 < kHeads) Project<chunks>(layer, head + 1, w);
       for (int t = 0; t < chunks * 16; t += 16) {
         Softmax(w.scores[t], present + t, w.shares[t]);
@@ -810,7 +741,6 @@ struct EntityPolicy::Network {
     }
   }
 
-  // The feed-forward half of a layer, likewise without the last bias.
   template <int agents>
   static void Forward(const Layer& layer, Work& w) {
     constexpr int chunks = agents == 2 ? 3 : 2;
@@ -832,7 +762,6 @@ struct EntityPolicy::Network {
     }
   }
 
-  // Mean and maximum of the players in `mask`; zero if there are none.
   static void Pool(const float* players, uint32_t mask, __m512* mean,
                    __m512* top) {
     for (int i = 0; i < 4; i++) {
@@ -852,7 +781,6 @@ struct EntityPolicy::Network {
     for (int i = 0; i < 4; i++) mean[i] = _mm512_mul_ps(mean[i], scale);
   }
 
-  // Encodes the active rows from `first` on into inputs of the last projection.
   template <int agents>
   void EncodeBatch(const float* observations, int first) {
     constexpr int chunks = agents == 2 ? 3 : 2;
@@ -865,7 +793,6 @@ struct EntityPolicy::Network {
               entity_rows::kContext + entity_rows::kBallFeatures,
           w.forward[0] + a * kPlayers * kPairs);
     }
-    // Absent players get tokens too, but nobody looks at them.
     for (int o = 0; o < kWidth / kLanes; o++) {
       float* embedded = w.columns[0][0];
       player.Columns<chunks, true>(w.forward[0], o, embedded, kLanes);
@@ -883,7 +810,6 @@ struct EntityPolicy::Network {
       }
     }
 
-    // The bias of the last change to the tokens; null before the first.
     const float* shift = nullptr;
     const auto normalize = [&](const Norm& norm, Half* out)
         __attribute__((always_inline)) {
@@ -992,9 +918,6 @@ struct EntityPolicy::Network {
     }
   }
 
-  // Writes the log-softmax of a head's `count` scores for every row, draws a
-  // choice from it with uniform[2 * row] and adds that choice's
-  // log-probability to `chosen`.
   void Choose(const Linear& head, int rows, int count, const double* uniform,
               float* log_probabilities, int stride, float* chosen) {
     head.Multiply(inputs.get(), rows, sums.get());
@@ -1084,12 +1007,9 @@ struct EntityPolicy::Network {
   Buffer<char> own_weights;
   bool ready = false;
 
-  // Work space.  Results of a product are `sums`; `inputs` those of the next.
-  // `globals` are the embedded contexts, then the embedded balls.
   Buffer<float> sums, encoded, globals;
   Buffer<Half> inputs;
   Buffer<Work> work;
-  // The rows that are not all zero.
   std::vector<int> active, choices;
 };
 
@@ -1123,14 +1043,12 @@ bool EntityPolicy::Load(const std::string& name, const float* values,
 size_t EntityPolicy::WeightsSize() const { return network_->weights_size; }
 
 namespace {
-
 void NeedCacheLines(const char* weights) {
   if (reinterpret_cast<uintptr_t>(weights) % 64 != 0) {
     throw std::invalid_argument("the weights must start on a cache line");
   }
 }
-
-}  // namespace
+}
 
 bool EntityPolicy::Pack(char* weights) {
   NeedCacheLines(weights);
@@ -1170,7 +1088,7 @@ int EntityPolicy::hidden() const { return network_->hidden; }
 int EntityPolicy::directions() const { return network_->directions; }
 int EntityPolicy::buttons() const { return network_->buttons; }
 
-#else  // ENTITY_NETWORK_AMX
+#else
 
 struct EntityPolicy::Network {};
 
@@ -1192,8 +1110,7 @@ int EntityPolicy::hidden() const { return 0; }
 int EntityPolicy::directions() const { return 0; }
 int EntityPolicy::buttons() const { return 0; }
 
-#endif  // ENTITY_NETWORK_AMX
+#endif
 
 EntityPolicy::~EntityPolicy() {}
-
-}  // namespace entity_policy
+}

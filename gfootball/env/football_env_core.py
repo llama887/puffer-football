@@ -47,15 +47,11 @@ except ImportError:
   import cv2
 
 
-
 # Shared placeholder for matches that do not expose sticky actions.  Read-only
 # by contract: every consumer either ignores it or only reads its length.
 _NO_STICKY_ACTIONS = np.zeros(0, dtype=np.uint8)
 
 
-# Layout of the array GameEnv.observe fills (third_party/gfootball_engine/
-# src/entity_rows.hpp, namespace match_state): a header, then a block of 9 * 11
-# numbers for each team.
 _TEAM_STATE = 9 * 11
 _HEADER_STATE = libgame.MATCH_STATE_SIZE - 2 * _TEAM_STATE
 _BALL_STATE = _HEADER_STATE - 9
@@ -120,7 +116,6 @@ class LazyDict(dict):
     return dict, (self.copy(),)
 
 
-# Of the numbers the match state starts with.
 _GAME_MODE, _LEFT_GOALS, _RIGHT_GOALS, _BALL_OWNED_TEAM = 3, 4, 5, 6
 
 
@@ -133,10 +128,8 @@ class MatchObservation(LazyDict):
              'left_team_designated_player': 10,
              'right_team_designated_player': 11}
   _BALL = {'ball': slice(_BALL_STATE, _BALL_STATE + 3),
-           # Its movement per step, and its rotation around each axis.
            'ball_direction': slice(_BALL_STATE + 3, _BALL_STATE + 6),
            'ball_rotation': slice(_BALL_STATE + 6, _HEADER_STATE)}
-  # Where each part of a team's block starts, by the key's ending.
   _TEAM = {'team': 0, 'team_direction': 22, 'team_tired_factor': 44,
            'team_active': 55, 'team_yellow_card': 66, 'team_roles': 77,
            'agent_controlled_player': 88, 'agent_sticky_actions': None}
@@ -253,7 +246,6 @@ class FootballEnvCore(object):
                    config.end_episode_on_out_of_play,
                    config.end_episode_on_possession_change,
                    config.game_duration)
-    # Sticky actions and frames are not part of the match state.
     self._lazy = (self._fast_mode and not self._needs_sticky_actions and
                   not self._env.game_config.render)
 
@@ -487,7 +479,6 @@ class FootballEnvCore(object):
     Returns whether game
        is on or not.
     """
-    # A new array each time: the observation's arrays are views of it.
     state = np.empty(libgame.MATCH_STATE_SIZE)
     self._env.observe(state)
     if self._lazy:
@@ -550,15 +541,7 @@ class FootballEnvCore(object):
 
   @staticmethod
   def _convert_players_observation(block, count, designated, name, result):
-    """Adds one team's part of the public observation to `result`.
-
-    Args:
-      block: the team's block of the engine's match state.
-      count: how many players the team has.
-      designated: index of its designated player, -1 if none.
-      name: name of the team being converted (left_team or right_team).
-      result: collection where conversion result is added.
-    """
+    """Adds one team's part of the public observation to `result`."""
     result[name] = block[:2 * count].reshape(-1, 2)
     # Players' movement direction represented as [x, y] distance per step.
     result[name + '_direction'] = block[22:22 + 2 * count].reshape(-1, 2)

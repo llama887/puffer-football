@@ -55,8 +55,6 @@ bool GameTask::StopMatch() {
 void GameTask::ProcessPhase() {
   DO_VALIDATION;
   bool process = match->Process();
-  // The camera and the posed skeletons are only ever drawn; contact checks
-  // compute the poses they need themselves (HumanoidBase::GetCollisionPose).
   if (!GetGameConfig().render) return;
   match->UpdateCamera();
   if (process) {

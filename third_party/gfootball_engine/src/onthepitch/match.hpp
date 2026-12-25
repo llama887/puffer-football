@@ -82,10 +82,6 @@ class Match {
     void StartPlay() { DO_VALIDATION; inPlay = true; }
     void StopPlay() { DO_VALIDATION; inPlay = false; }
     bool IsInPlay() const { return inPlay; }
-    // In play for those outside (SharedInfo::is_in_play): also a step before
-    // the game starts, so that we know which players are controlled by agents
-    // and which are controlled using action_builtin_ai.
-    // 1900 = 2000 (game start) - 100 (single step time).
     bool IsReportedInPlay() const { return inPlay || GetActualTime_ms() == 1900; }
 
     void StartSetPiece() { DO_VALIDATION; inSetPiece = true; }
@@ -129,7 +125,6 @@ class Match {
     unsigned long GetActualTime_ms() const { return actualTime_ms; }
     void BumpActualTime_ms(unsigned long time);
     void UpdateIngameCamera();
-
 
     boost::intrusive_ptr<Camera> GetCamera() { DO_VALIDATION; return camera; }
     void GetTeamState(SharedInfo *state, std::map<AIControlledKeyboard*, int>& controller_mapping, int team_id);
@@ -195,7 +190,6 @@ class Match {
 
     std::vector<MentalImage> mentalImages; // [index] == index * 10 ms ago ([0] == now)
 
-    // None of these when headless.
     Gui2ScoreBoard *scoreboard = nullptr;
     Gui2Radar *radar = nullptr;
     Gui2Caption *messageCaption = nullptr;

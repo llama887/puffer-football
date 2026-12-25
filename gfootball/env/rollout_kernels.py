@@ -1,12 +1,4 @@
-"""An epoch of segments out of the matches' blocks, prepared for PPO on the GPU.
-
-`BlockReader` does what the trainer otherwise does operator by operator
-between two updates (copying the segments into the rollout buffers,
-generalized advantage estimation, finding the steps the learner played, the
-observation statistics) in three kernels, so that all of it fits in the CUDA
-graph of the update.  Observations are not copied: they are most of a block,
-and the encoder finds them by `origins`.
-"""
+"""An epoch of segments out of the matches' blocks, prepared for PPO on the GPU."""
 
 import math
 import os
@@ -21,14 +13,7 @@ _ROWS_PER_BLOCK = 4
 
 
 class BlockReader:
-  """Reads the segments of `count` blocks (match_actors.block_fields).
-
-  A call fills the rollout's buffers (all but the observations), the memory
-  the segments start from, and `epoch`: values, advantages, returns, weight (1
-  for steps the learner played), starts (steps whose memory starts from zero)
-  and origins (where each segment's observations begin in `blocks`).  It
-  updates `normalizer` with the played observations and returns their number.
-  """
+  """Reads the segments of `count` blocks (match_actors.block_fields)."""
 
   _compiled = {}
   _lock = threading.Lock()
@@ -45,7 +30,6 @@ class BlockReader:
     self._sums = torch.zeros((self._parts, 2, features), device=device)
     self._counts = torch.zeros(self._parts, dtype=torch.int32, device=device)
     self._played = torch.zeros(1, device=device)
-    # The kernels rely on these.
     assert rollout.values.shape == (rows, horizon)
     assert all(value.dtype == torch.float32 for value in (
         rollout.values, rollout.logprobs, rollout.rewards, rollout.terminals,
@@ -113,5 +97,4 @@ class _Epoch:
     self.weight = torch.zeros_like(values)
     self.starts = torch.zeros_like(values, dtype=torch.bool)
     self.origins = torch.zeros(rows, dtype=torch.int64, device=values.device)
-    # The blocks, once some were read.
     self.observations = None

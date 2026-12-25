@@ -1,7 +1,3 @@
-// The kernels of ppo_kernels.py, compiled at run time by NVRTC (sizes are
-// defined there).  Rows are in time order: row t * segments + i is step t of
-// the minibatch's segment i, which is segment index[i] of the rollout.
-
 #define LANES 32
 #define ALL 0xffffffffu
 #define EACH(m, count) _Pragma("unroll") for (int m = 0; m < count; ++m)
@@ -10,11 +6,6 @@ __device__ __forceinline__ float sigmoid(float x) {
   return 1.0f / (1.0f + __expf(-x));
 }
 
-// One step of the LSTM, a thread per row and unit.  `gates` holds the gates'
-// inputs from the observations and `recurrent` those from the memory; the
-// gates replace the former.  `hidden` is the output and `squashed` tanh of
-// the cell; the memory the next step starts from (before_*) is zero where an
-// episode starts.
 extern "C" __global__ void lstm_forward(
     float* gates, const float* recurrent, const float* cell_before,
     float* hidden, float* squashed, float* hidden_next, float* cell_next,
@@ -40,9 +31,6 @@ extern "C" __global__ void lstm_forward(
   }
 }
 
-// And back: the gradient of the gates' inputs replaces the gates.
-// `recurrent_grad` and `cell_grad` are the gradients of the memory the next
-// step started from; the latter becomes this step's.
 extern "C" __global__ void lstm_backward(
     float* gates, const float* squashed, const float* cell_before,
     const float* hidden_grad, const float* recurrent_grad, float* cell_grad,
@@ -66,7 +54,6 @@ extern "C" __global__ void lstm_backward(
   EACH(g, 4) gates[(row * 4 + g) * UNITS + unit] = grad[g];
 }
 
-// Adds up x[0..2] of all threads of the block; everyone gets the sums.
 __device__ __forceinline__ void block_sum(double* x, double (*shared)[3]) {
   EACH(k, 3) shared[threadIdx.x][k] = x[k];
   __syncthreads();
@@ -78,8 +65,6 @@ __device__ __forceinline__ void block_sum(double* x, double (*shared)[3]) {
   __syncthreads();
 }
 
-// (number of trainable steps, mean and standard deviation of their
-// advantages) over the minibatch; one block.
 extern "C" __global__ void advantage_statistics(
     const float* weight, const float* advantages, const long long* index,
     float* statistics, int segments) {
@@ -118,10 +103,6 @@ __device__ __forceinline__ void warp_sum(float* x) {
   }
 }
 
-// PpoUpdate's loss for one row per warp.  `outputs` are the scores of the
-// choices (the first DIRECTIONS of them one choice, the others another) and
-// the value; the loss's gradient replaces them.  `parts` gets the row's
-// share of each statistic (PpoUpdate.LOSS_NAMES).
 extern "C" __global__ void ppo_loss(
     float* outputs, const float* acting, const ACTION* actions,
     const float* logprobs, const float* old_values, const float* advantages,
@@ -158,8 +139,6 @@ extern "C" __global__ void ppo_loss(
   warp_sum<GROUPS>(total);
   EACH(g, GROUPS) top[g] += logf(total[g]);
 
-  // Log-probability of the action taken, then each choice's entropy and KL
-  // from the acting policy.
   const long long action = (long long)actions[at];
   const int taken[2] = {
       GROUPS == 1 ? (int)action : (int)(action / (CHOICES - DIRECTIONS)),
@@ -197,8 +176,6 @@ extern "C" __global__ void ppo_loss(
   const float loss = error * error, bounded_loss = bounded_error * bounded_error;
   const float uniform_weight = *uniform_kl_weight;
 
-  // d loss / d (log-probability, entropy, value).  Where a maximum's two
-  // sides are equal each counts half.
   const float take = plain > clipped ? 1.0f : plain < clipped ? 0.0f : 0.5f;
   const float dlogp = plain * (take + (inside ? 1.0f - take : 0.0f));
   const float dentropy = -(ENTROPY_COEF + uniform_weight);

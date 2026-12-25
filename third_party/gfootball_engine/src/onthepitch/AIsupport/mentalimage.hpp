@@ -48,9 +48,6 @@ class MentalImage {
   float maxMovementDeviation = walkVelocity;
   bool ballPredictions_mirrored = false;
  private:
-  // Mirroring happens many times per tick, looking things up is rarer: these
-  // tell which parts of the image are stored mirrored compared to the current
-  // frame of reference.
   bool teamFlipped[2] = {false, false};
   bool ballPredictionsFlipped = false;
   Match *match = nullptr;

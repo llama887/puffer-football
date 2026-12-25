@@ -31,7 +31,6 @@ def _blocks(fields, count):
   unplayed = torch.rand(parts['values'].shape, device='cuda') < 0.1
   unplayed[0, 3] = True
   parts['observations'][unplayed] = 0
-  # A single number counts as an observation.
   parts['observations'][0, 3, 5, 363] = 1e-3
   return blocks, parts
 

@@ -1,9 +1,4 @@
-// The kernels of rollout_kernels.py, compiled at run time by NVRTC (sizes and
-// the places of the fields in a block, AT_*, are defined there).  Segment
-// `row` of the epoch is agent row % AGENTS of block taken[row / AGENTS].
-
 #define EACH(n, count) _Pragma("unroll") for (int n = 0; n < count; ++n)
-// Steps read at once.
 #define AHEAD (HORIZON % 4 ? 1 : 4)
 
 __device__ __forceinline__ const float* observations_of(
@@ -12,9 +7,6 @@ __device__ __forceinline__ const float* observations_of(
       row % AGENTS * (HORIZON * FEATURES);
 }
 
-// Which steps the learner played (the others have empty observations), and
-// the sums of the played observations and of their squares, both taken from
-// `mean`.  A thread per feature; a thread block adds up ROWS_PER_BLOCK rows.
 extern "C" __global__ void observe(
     const float* blocks, const long long* taken, const float* mean,
     float* played, float* sums, int* counts) {
@@ -48,8 +40,6 @@ extern "C" __global__ void observe(
   if (feature == 0) counts[blockIdx.x] = count;
 }
 
-// RunningNormalizer.update from those sums; also how many steps were played.
-// One thread block, a thread per feature.
 extern "C" __global__ void update_normalizer(
     const float* sums, const int* counts, float* mean, float* var,
     float* count, float* played) {
@@ -73,10 +63,6 @@ extern "C" __global__ void update_normalizer(
   if (feature == 0) *count = total;
 }
 
-// Copies the fields the update reads often out of the blocks, and works out
-// advantages and returns (generalized_advantages with the step after the
-// last), the steps whose memory starts from zero (FootballPolicy.reset_flags)
-// and where each row's observations are.  A thread block per row.
 extern "C" __global__ void take_rows(
     const float* blocks, const long long* taken, const float* played,
     float* acting, ACTION* actions, float* logprobs, float* values,

@@ -59,17 +59,12 @@ class Ball {
       return result;
     }
 
-    // Where the ball will be in 0, 10, 20... ms, ballPredictionSize_ms in all,
-    // until it is touched or time goes on; mirrored tells whether x and y have
-    // the wrong sign for the current frame of reference.
     const Vector3 *GetPredictions(bool &mirrored) const {
       ExtendPredictions(predictionBase + ballPredictionSize_ms / 10);
       mirrored = predictionsFlipped;
       return predictions + predictionBase;
     }
 
-    // Fills target with the raw predictions and returns whether they have to be
-    // mirrored to fit the current frame of reference.
     bool GetPredictionArray(std::vector<Vector3> &target);
     Vector3 GetMovement();
     Vector3 GetRotation();
@@ -93,37 +88,26 @@ class Ball {
     Vector3 momentum;
     Quaternion rotation_ms;
 
-    // State of the ball at the end of a flight step.
     struct Flight {
       Vector3 position;
       Vector3 momentum;
       Quaternion rotation_ms;
     };
-    // Advances the ball by 10ms. Goal frame and netting only touch the ball in
-    // the first step of a prediction, which is also the only one to track its
-    // orientation.
     template <bool first>
     void Step(Flight &flight, Quaternion *orientation);
     void ExtendPredictions(int count) const;
-    // Brings the stored predictions and history into the current frame of
-    // reference, with the prediction for "now" at index 0.
     void Normalize();
     static constexpr int historyCapacity = ballHistorySize + 1;
     const Vector3 &HistoryFromEnd(int age) const {
       return ballPosHistory[(historyEnd + historyCapacity - 1 - age) % historyCapacity];
     }
 
-    // Predicted positions, 10ms apart, computed when somebody looks that far
-    // ahead. While nothing disturbs the ball the same predictions stay valid,
-    // so moving on by 10ms only moves predictionBase.
     static constexpr int predictionCapacity =
         ballPredictionSize_ms / 10 + cachedPredictions + 1;
     mutable Vector3 predictions[predictionCapacity];
-    mutable int predictionCount = 0; // computed entries, counted from 0
-    mutable Flight predictionTail;   // where predictions[predictionCount - 1] ended
+    mutable int predictionCount = 0;
+    mutable Flight predictionTail;
     int predictionBase = 0;
-    // Whether predictions (and predictionTail) are mirrored compared to the
-    // current frame of reference.
     bool predictionsFlipped = false;
     int valid_predictions = 0;
     Quaternion orientPrediction;

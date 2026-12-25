@@ -93,7 +93,6 @@ def _separate(points, min_gap=_MIN_GAP, iterations=12):
   for _ in range(iterations):
     moved = False
     for i, (x, y) in enumerate(zip(xs, ys)):
-      # Most pairs are further apart than that along one axis already.
       for j in range(i + 1, len(xs)):
         dx = xs[j] - x
         if dx >= min_gap or -dx >= min_gap:

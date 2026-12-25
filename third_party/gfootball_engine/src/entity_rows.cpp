@@ -6,7 +6,6 @@
 
 namespace entity_rows {
 namespace {
-
 using match_state::kPlayers;
 
 constexpr float kPlayerVelocityScale = 0.02f;
@@ -15,13 +14,11 @@ constexpr double kStepsLeftScale = 100.0;
 constexpr float kPitchLength = 2.0f;
 constexpr float kPitchWidth = 0.84f;
 
-// PLAYER_FEATURE_NAMES.
 enum PlayerFeature {
   kVelocityX, kVelocityY, kOffsetX, kOffsetY, kBallOffsetX, kBallOffsetY,
   kDistanceToSelf, kDistanceToBall, kTeammate, kIsSelf, kGoalkeeper, kHasBall,
   kOffside, kTiredness, kPresent
 };
-// BALL_FEATURE_NAMES.
 enum BallFeature {
   kHeight, kBallVelocityX, kBallVelocityY, kBallVelocityZ, kSelfOffsetX,
   kSelfOffsetY, kBallDistance, kOwnerNone
@@ -29,7 +26,6 @@ enum BallFeature {
 
 float Norm(float x, float y) { return std::sqrt(x * x + y * y); }
 
-// One team as `side` (0 left, 1 right) sees the pitch: each side attacks +x.
 struct TeamView {
   TeamView(const double* state, int team, float sign)
       : count(static_cast<int>(state[match_state::kLeftCount + team])),
@@ -59,13 +55,10 @@ void WriteSide(const double* state, int side, const float* sticky,
   if (owner_team >= 0 && side) owner_team = 1 - owner_team;
   const int owner = static_cast<int>(state[match_state::kBallOwnedPlayer]);
 
-  // Offside position: in the opponents' half, beyond the ball and beyond the
-  // second-deepest opponent.
   float offside_line[2] = {INFINITY, -INFINITY};
   for (int team = 0; team < 2; ++team) {
     const TeamView& other = teams[1 - team];
     if (other.count < 2) continue;
-    // The own team attacks +x, the other one -x.
     const float forward = team ? -1.0f : 1.0f;
     float deepest = -INFINITY, second = -INFINITY;
     for (int player = 0; player < other.count; ++player) {
@@ -81,8 +74,6 @@ void WriteSide(const double* state, int side, const float* sticky,
         forward * std::max(std::max(second, forward * ball_x), 0.0f);
   }
 
-  // What every agent of the side sees alike; the offsets from the agent and
-  // is_self are filled in per agent.
   float shared[2][kPlayers][kPlayerFeatures] = {};
   for (int team = 0; team < 2; ++team) {
     const TeamView& view = teams[team];
@@ -149,8 +140,6 @@ void WriteSide(const double* state, int side, const float* sticky,
     float* players = ball + kBallFeatures;
     for (int team = 0; team < 2; ++team) {
       const TeamView& view = teams[team];
-      // The agent first, then the team nearest first (equally near players
-      // in slot order).
       float offset_x[kPlayers], offset_y[kPlayers], distance[kPlayers];
       int order[kPlayers];
       for (int player = 0; player < view.count; ++player) {
@@ -183,8 +172,7 @@ void WriteSide(const double* state, int side, const float* sticky,
     }
   }
 }
-
-}  // namespace
+}
 
 void Write(const double* state, const float* sticky, double length,
            double width, float* rows) {
@@ -194,5 +182,4 @@ void Write(const double* state, const float* sticky, double length,
               rows + side * kPlayers * kSize);
   }
 }
-
-}  // namespace entity_rows
+}

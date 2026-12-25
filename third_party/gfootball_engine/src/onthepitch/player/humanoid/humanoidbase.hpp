@@ -166,12 +166,11 @@ struct AnimApplyBuffer {
   BiasedOffsets offsets;
 };
 
-// World-space body of a player for contact checks: one box per body part.
 struct CollisionPose {
   struct Part {
     Vector3 position;
     AABB aabb;
-    bool lowerLeg = false; // shin or foot
+    bool lowerLeg = false;
   };
   int partCount = 0;
   Part parts[body_part_max];
@@ -179,11 +178,10 @@ struct CollisionPose {
   Quaternion jointRotation[body_part_max];
 };
 
-// The parts of a player model that CollisionPose needs, parents first.
 struct BodyModel {
   struct Joint {
     BodyPart part;
-    int parent = -1; // index into joints
+    int parent = -1;
     Vector3 offset;
   };
   struct Box {
@@ -257,11 +255,8 @@ class HumanoidBase {
   public:
     HumanoidBase(PlayerBase *player, Match *match, boost::intrusive_ptr<Node> humanoidSourceNode, boost::intrusive_ptr<Node> fullbodySourceNode, std::map<Vector3, Vector3> &colorCoords, boost::shared_ptr<AnimCollection> animCollection, boost::intrusive_ptr<Node> fullbodyTargetNode, boost::intrusive_ptr < Resource<Surface> > kit);
     virtual ~HumanoidBase();
-    // Without `nodes` the scene graph, which only matters for drawing, keeps
-    // its orientation.
     void Mirror(bool nodes = true);
 
-    // The skin, kit, hair and mesh the skeleton is drawn with.
     void LoadAppearance(boost::intrusive_ptr<Node> fullbodySourceNode, std::map<Vector3, Vector3> &colorCoords, boost::intrusive_ptr<Resource<Surface> > kit);
     void PrepareFullbodyModel(std::map<Vector3, Vector3> &colorCoords);
     void UpdateFullbodyNodes(bool mirror);
@@ -306,11 +301,7 @@ class HumanoidBase {
 
     const NodeMap &GetNodeMap() { DO_VALIDATION; return nodeMap; }
 
-    // Pose as of the last finished tick, in the current (mirrored or not)
-    // frame of reference. Only computed when somebody asks for it.
     const CollisionPose &GetCollisionPose();
-    // Marks the end of a tick: the animation frame picked in this tick becomes
-    // the pose that GetCollisionPose() describes.
     void CommitPose();
 
     void Hide() { DO_VALIDATION; if (!fullbodyNode) return; fullbodyNode->SetPosition(Vector3(1000, 1000, -1000)); hairStyle->SetPosition(Vector3(1000, 1000, -1000)); } // hax ;)
@@ -341,14 +332,8 @@ class HumanoidBase {
     PlayerCommand GetBasicMovementCommand(const Vector3 &desiredDirection, float velocityFloat);
 
     void SetFootSimilarityPredicate(e_Foot desiredFoot) const;
-    // The animation that would come first if _KeepBestDirectionAnims (by
-    // movement) and _KeepBestBodyDirectionAnims (by looking), both strict, went
-    // over the set and it was then sorted by priority, idle variable, foot,
-    // incoming body direction and incoming velocity.  Needs all predicates.
     int GetBestMovementAnim(const DataSet &dataSet, bool byMovement, bool byLooking) const;
 
-    // How well an animation suits the predicates (0: best).  Defined where they
-    // are used, in humanoidbase.cpp.
     auto FootRating() const;
     auto IncomingVelocityRating() const;
     auto MovementRating() const;
@@ -374,7 +359,6 @@ class HumanoidBase {
     void SortByIdleVariable(DataSet &dataSet) const;
     void SortByPriorityVariable(DataSet &dataSet) const;
 
-    // With `frames`, only simulates that many: just the positions are valid.
     Vector3 CalculatePhysicsVector(Animation *anim, bool useDesiredMovement,
                                    const Vector3 &desiredMovement,
                                    bool useDesiredBodyDirection,
@@ -466,7 +450,6 @@ class HumanoidBase {
 
     void AddToBodyModel(const boost::intrusive_ptr<Node> &node, int parent);
 
-    // What GetCollisionPose() samples; see CommitPose().
     struct PoseSource {
       Animation *anim = 0;
       int frameNum = 0;

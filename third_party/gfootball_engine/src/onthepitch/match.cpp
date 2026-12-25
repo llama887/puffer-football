@@ -110,7 +110,6 @@ Match::Match(MatchData *matchData, const std::vector<AIControlledKeyboard *> &co
 
   designatedPossessionPlayer = 0;
 
-
   // teams
 
   assert(matchData != 0);
@@ -133,7 +132,6 @@ Match::Match(MatchData *matchData, const std::vector<AIControlledKeyboard *> &co
   designatedPossessionPlayer = activePlayers.at(0);
   ballRetainer = 0;
 
-
   // officials
 
   boost::intrusive_ptr<Resource<Surface> > kit;
@@ -147,7 +145,6 @@ Match::Match(MatchData *matchData, const std::vector<AIControlledKeyboard *> &co
     dynamicNode->AddObject(officials->GetYellowCardGeom());
     dynamicNode->AddObject(officials->GetRedCardGeom());
   }
-
 
   // camera
 
@@ -163,7 +160,6 @@ Match::Match(MatchData *matchData, const std::vector<AIControlledKeyboard *> &co
 
   autoUpdateIngameCamera = true;
 
-
   if (!headless) BuildStadium();
 
   // pitch
@@ -178,10 +174,8 @@ Match::Match(MatchData *matchData, const std::vector<AIControlledKeyboard *> &co
   }
   SetRandomSunParams();
 
-
   // human gamers
   UpdateControllerSetup();
-
 
   // 12th man sound
 
@@ -200,7 +194,6 @@ Match::Match(MatchData *matchData, const std::vector<AIControlledKeyboard *> &co
 
   // everybody hates him, this poor bloke
   referee = new Referee(this, animations);
-
 
   if (!headless) BuildGui();
 
@@ -270,7 +263,6 @@ void Match::BuildStadium() {
 
   stadiumNode->SetLocalMode(e_LocalMode_Absolute);
   GetScene3D()->AddNode(stadiumNode);
-
 
   // goal netting
   if (!GetContext().goalsNode) {
@@ -365,8 +357,6 @@ void Match::SetRandomSunParams() {
   randomAddition *= 1.2f;
   sunColor += randomAddition;
 
-  // Without a sun to set, the random numbers above are still drawn: the match
-  // draws from the same sequence.
   if (!sunNode) return;
   sunNode->GetObject("sun")->SetPosition(sunPos * 10000.0f);
   boost::static_pointer_cast<Light>(sunNode->GetObject("sun"))->SetRadius(sunRadius);
@@ -387,7 +377,6 @@ void Match::RandomizeAdboards(boost::intrusive_ptr<Node> stadiumNode) {
     adboardSurfaces.push_back(GetContext().surface_manager.Fetch(files[i]));
   }
   if (adboardSurfaces.empty()) return;
-
 
   // collect adboard geoms
 
@@ -557,8 +546,6 @@ void Match::UpdateIngameCamera() {
   if (fabs(ballPos.coords[1]) > maxH) ballPos.coords[1] = maxH * signSide(ballPos.coords[1]);
 
   Vector3 shudder =
-      // Not from the match's own generator: headless games skip the camera and
-      // must still play out like rendered ones.
       Vector3(random_non_determ(-0.1f, 0.1f), random_non_determ(-0.1f, 0.1f), 0) *
       (ball->GetMovement().GetLength() * 0.8f + 6.0f);
   shudder *= 0.2f;
@@ -1355,7 +1342,6 @@ void Match::CheckHumanoidCollision(Player *p1, Player *p2,
 
       // make players snap to the side of opponents (rather, just a bit in front of them too)
 
-
       if (GetDesignatedPossessionPlayer() == p2 && p2->HasPossession()) {
         DO_VALIDATION;
         Vector3 p2_leftside = p2pos + p2->GetDirectionVec().GetRotated2D(0.3f * pi) * bouncePlayerRadius * 2;
@@ -1381,7 +1367,6 @@ void Match::CheckHumanoidCollision(Player *p1, Player *p2,
       // can not bump faster than sprint
       offset1.NormalizeMax(sprintVelocity * 0.01f);
       offset2.NormalizeMax(sprintVelocity * 0.01f);
-
 
       p1->OffsetPosition(offset1);
       p2->OffsetPosition(offset2);
@@ -1430,7 +1415,6 @@ void Match::CheckHumanoidCollision(Player *p1, Player *p2,
       assert(similarForce >= 0.0f && similarForce <= 1.0f);
 
       float similarBias0to1 = similarBias * 0.5f + 0.5f;
-
 
       PlayerBounce player1Bounce;
       player1Bounce.opp = p2;
@@ -1588,8 +1572,6 @@ void Match::CheckHumanoidCollision(Player *p1, Player *p2,
 void Match::CheckBallCollisions() {
   DO_VALIDATION;
 
-
-
   //printf("%i - %i hihi\n", actualTime_ms, lastBodyBallCollisionTime_ms + 150);
   if (actualTime_ms <= lastBodyBallCollisionTime_ms + 150) return;
 
@@ -1632,7 +1614,6 @@ void Match::CheckBallCollisions() {
         float unexpectedDistance = (GetMentalImage(players[i]->GetController()->GetReactionTime_ms() + players[i]->GetFrameNum() * 10)->GetBallPrediction(1000) - GetBall()->Predict(1000)).GetLength(); // mental image from when the anim began
         if (unexpectedDistance > 0.5f) directionChangedUnexpectedly = true;
       }
-
 
       if (collisionAnim && !players[i]->HasUniquePossession() &&
           (onlyWhenDirectionChangedUnexpectedly ==

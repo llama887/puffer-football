@@ -1,7 +1,3 @@
-// What EntityPolicy (acting) and EntityTrainer (training) share: the sizes of
-// the entity network, and arithmetic for the CPU's matrix unit (AMX) and its
-// 512-bit registers.  Internal to those two; empty where they are not built.
-
 #ifndef _ENTITY_NETWORK
 #define _ENTITY_NETWORK
 
@@ -22,8 +18,6 @@
 #include "entity_rows.hpp"
 
 namespace entity_network {
-
-// Floats per vector register, and the bfloat16 values in a tile row.
 constexpr int kLanes = 16;
 constexpr int kPairs = 32;
 
@@ -43,8 +37,6 @@ static_assert(kContextInputs <= kPairs && kBallInputs <= kPairs &&
                   kPlayerInputs <= kPairs,
               "every token's inputs fit one tile row");
 
-// entity_observation.py: CONTEXT_FEATURE_INDEX, BALL_FEATURE_INDEX,
-// PLAYER_FEATURE_INDEX and PITCH_SIZE.
 constexpr int kStepsLeft = entity_rows::kSticky + entity_rows::kGameModes;
 constexpr int kAttackedGoal = kStepsLeft + 1;
 constexpr int kBallOffset = 4;
@@ -57,7 +49,6 @@ constexpr int RoundUp(int value, int multiple) {
   return (value + multiple - 1) / multiple * multiple;
 }
 
-// Zeroed memory for `size` values, aligned for the registers; grows only.
 template <typename T>
 class Buffer {
  public:
@@ -79,13 +70,10 @@ class Buffer {
   size_t size_ = 0;
 };
 
-typedef uint16_t Half;  // a bfloat16 value
+typedef uint16_t Half;
 
-// Whether this CPU has the matrix unit and the operating system lets this
-// process use it.
 bool Supported();
-
-}  // namespace entity_network
+}
 
 #pragma GCC push_options
 #pragma GCC target( \
@@ -93,7 +81,6 @@ bool Supported();
     "amx-bf16")
 
 namespace entity_network {
-
 #define INLINE static inline __attribute__((always_inline))
 #define INLINE_MEMBER inline __attribute__((always_inline))
 
@@ -101,10 +88,6 @@ INLINE __m512i Halves(__m512 low, __m512 high) {
   return (__m512i)_mm512_cvtne2ps_pbh(high, low);
 }
 
-// Sets up the matrix unit.  All tiles are 16 rows of 64 bytes; what there is
-// less of is padded: other shapes take as long to set up as a dozen products.
-// Also treats numbers below 1e-38 as zero, like the matrix unit does anyway;
-// calculating with them is very slow.
 class Tiles {
  public:
   __attribute__((noinline)) Tiles() : control_(_mm_getcsr()) {
@@ -136,7 +119,6 @@ INLINE __m512 Limit(__m512 x) {
                        _mm512_set1_ps(10.0f));
 }
 
-// e^x to within a few units in the last place; 0 far below zero.
 INLINE __m512 Exp(__m512 x) {
   const __m512 power = _mm512_max_ps(
       _mm512_mul_ps(x, _mm512_set1_ps(1.44269504f)), _mm512_set1_ps(-126.0f));
@@ -152,14 +134,12 @@ INLINE __m512 Exp(__m512 x) {
   return _mm512_scalef_ps(result, whole);
 }
 
-// 1 / x to within a unit in the last place or two.
 INLINE __m512 Inverse(__m512 x) {
   const __m512 guess = _mm512_rcp14_ps(x);
   return _mm512_mul_ps(
       guess, _mm512_fnmadd_ps(x, guess, _mm512_set1_ps(2.0f)));
 }
 
-// 1 / sqrt(x), as exact.
 INLINE __m512 InverseRoot(__m512 x) {
   const __m512 guess = _mm512_rsqrt14_ps(x);
   const __m512 half = _mm512_mul_ps(x, _mm512_set1_ps(0.5f));
@@ -178,13 +158,11 @@ INLINE __m512 Sigmoid(__m512 x) {
 }
 
 INLINE __m512 Tanh(__m512 x) {
-  // 2 sigmoid(2x) - 1
   const __m512 twice = _mm512_add_ps(x, x);
   return _mm512_fmsub_ps(_mm512_set1_ps(2.0f), Sigmoid(twice),
                          _mm512_set1_ps(1.0f));
 }
 
-// x / |(x, y)| and y / |(x, y)|, and the length.
 struct Bearing {
   float length, x, y;
   Bearing(float dx, float dy)
@@ -196,8 +174,6 @@ INLINE float Clamp(float value, float low, float high) {
   return std::min(std::max(value, low), high);
 }
 
-// The inputs of an observation's context token and ball token
-// (EntityEncoderV2._build_features), kPairs numbers each.
 INLINE void GlobalInputs(const float* row, float* context, float* ball) {
   const float* ball_row = row + entity_rows::kContext;
   const __mmask16 context_rest = (1 << (entity_rows::kContext - 16)) - 1;
@@ -223,11 +199,10 @@ INLINE void GlobalInputs(const float* row, float* context, float* ball) {
       std::min(ball_to_goal.length, 3.0f), ball_to_goal.x, ball_to_goal.y};
   std::copy_n(ball_features, 6, ball + entity_rows::kBallFeatures);
 }
-
-}  // namespace entity_network
+}
 
 #pragma GCC pop_options
 
-#endif  // ENTITY_NETWORK_AMX
+#endif
 
 #endif

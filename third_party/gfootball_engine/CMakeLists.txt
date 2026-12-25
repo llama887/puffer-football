@@ -33,10 +33,6 @@ set(PACKAGE gameplayfootball)
 
 set(CMAKE_CXX_STANDARD 14)
 
-# Speed options for headless training builds.  GFOOTBALL_FAST only removes call
-# overhead (link-time inlining, no PLT, no errno), so matches stay bit for bit
-# the same; GFOOTBALL_MARCH adds the CPU's own instructions, still without
-# fused multiply-add, which would change results in the last bit.
 option(GFOOTBALL_FAST "Link-time optimisation and direct calls" ON)
 set(GFOOTBALL_MARCH "" CACHE STRING "-march value, e.g. x86-64-v4 (empty: any x86-64)")
 set(GFOOTBALL_PGO "" CACHE STRING "Profile-guided optimisation: generate, use or empty")
@@ -70,8 +66,6 @@ if(UNIX)
 endif(UNIX)
 
 if(UNIX AND GFOOTBALL_FAST AND NOT APPLE)
-  # Playing matches never trains, so profile-guided optimisation would take the
-  # trainer for code that hardly runs.
   set_source_files_properties(src/entity_trainer.cpp PROPERTIES COMPILE_OPTIONS
     "-fno-lto;-fno-profile-generate;-fno-profile-use;-fno-branch-probabilities")
 endif()

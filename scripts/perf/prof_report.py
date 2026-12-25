@@ -53,7 +53,6 @@ def main(path, top=60, focus=None):
       return '?'
     low, _, offset, file = maps[i]
     if file not in tables:
-      # File offset -> virtual address through the executable segment.
       delta = 0
       for line in subprocess.run(['readelf', '-lW', file], capture_output=True,
                                  text=True).stdout.splitlines():

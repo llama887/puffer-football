@@ -71,17 +71,14 @@ def test_encoder_kernels_match_autograd():
                                     gradient, allow_unused=True)
     return encoded.detach(), dict(zip(parameters, gradients))
 
-  # An odd count and one smaller than a block's share take their own paths.
   for count in (1001, 3, 4096):
     rows = _observations(count)
     if count == 3:
       rows = _observations(5)[1:4]
     else:
-      # Agents nobody plays: the kernels skip pairs of them.
       rows[count // 2:count // 2 + 301] = rows[-3:] = 0
     gradient = (torch.randn(1, 256, device='cuda') *
                 (0.5 + torch.rand(count, 1, device='cuda')))
-    # The memory ignores hidden rows, so nothing comes back to them.
     played = rows.any(-1)
     gradient = gradient * played[:, None]
     wanted = run(_full_precision(encoder), rows, gradient)
@@ -119,11 +116,9 @@ class _Matches:
   def _fill(self, policy, number, block):
     shape = (AGENTS, HORIZON)
     observations = _observations(*shape)
-    # A probe: another policy plays one side, here until its episode ends.
     if number % 2:
       observations[11:] = 0
       observations[:11, 21:] = 0
-    # A policy near the one that is trained played them.
     scores = 0.3 * torch.randn(*shape, policy.choice_count, device='cuda')
     actions = torch.stack([
         torch.randint(0, 50, shape, device='cuda'),
@@ -264,12 +259,10 @@ def test_block_update_is_ppo_update():
     for number in range(5):
       torch.manual_seed(number)
       if blocks:
-        # The same segments again.
         collector._finished.clear()
         collector._finished.extend(range(
             len(collector.slots) - 1, len(collector.slots) - 7, -1))
         launched.append(update.launch(3e-4))
-        # The last two run one behind the other.
         if number != 3:
           for one in launched:
             totals.append(torch.as_tensor(update.finish(one)[0]))
@@ -278,7 +271,6 @@ def test_block_update_is_ppo_update():
         if number == 0:
           rows, _ = collector.claim_training_rows()
         epoch = _epoch(rollout, policy)
-        # The order BlockUpdate draws: on the host.
         size = len(rows) // CONFIG['num_minibatches']
         ppo._minibatches = lambda rows, *_: [
             part for _ in range(CONFIG['update_epochs'])
@@ -289,7 +281,6 @@ def test_block_update_is_ppo_update():
                          for value in policy.parameters()])
     results.append((torch.stack(totals), weights, ppo.optimizer_steps))
     if blocks:
-      # What the matches act with is what was trained.
       for name, value in matches.published[-1].items():
         torch.testing.assert_close(
             torch.as_tensor(value),

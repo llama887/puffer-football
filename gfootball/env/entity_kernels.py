@@ -1,25 +1,4 @@
-"""EntityEncoderV2 written out as a few GPU kernels, forward and backward.
-
-The encoder is a small network over very many tokens (~1.5M per epoch), so on
-a GPU its cost is reading and writing activations, not arithmetic: run
-operator by operator, even compiled, it spends its time streaming tens of
-megabytes per kernel.  This version computes the same function of the same
-parameters without that traffic: each residual branch of a layer (layer norm,
-then attention or the feed-forward layers, matrix products included) is one
-kernel that takes a few rows of tokens at a time through all of it in
-registers and shared memory (layer_kernels.cu).  Between the forward and the
-backward pass only the tokens that enter each branch are kept; the backward
-kernels work out the other activations again.  What comes before and after
-the layers is ordinary bfloat16 matrix products with a kernel for everything
-between two of them (entity_kernels.cu).
-
-Precision is that of autocast: activations and the terms of matrix products
-are bfloat16, sums are float32.
-
-`encode(encoder, observations)` is EntityEncoderV2._encode for CUDA rows and
-is differentiable with respect to the parameters (not the observations).  The
-kernels are compiled once per process with NVRTC, which ships with PyTorch.
-"""
+"""EntityEncoderV2 written out as a few GPU kernels, forward and backward."""
 
 import os
 import threading
@@ -36,10 +15,7 @@ BALL_INPUTS = entity.BALL_FEATURES + 6
 ROLES = 5
 PLAYER_INPUTS = entity.PLAYER_FEATURES + 4 + ROLES
 OUTPUT = 256
-# Rows whose layer norm and bias gradients a warp of a backward kernel adds up.
 _ROWS_PER_WARP = 4
-# Of layer_kernels.cu: rows a thread block works on at once, its threads, and
-# the shared memory of a backward pass through attention (AttentionRoom).
 _GROUP = 2
 _LANES = 32
 _BRANCH_WARPS = 8
@@ -68,9 +44,7 @@ class _Kernels:
 
   def __init__(self):
     from torch.cuda import _utils
-    # Warps per thread block.
     self.warps = 2
-    # Activations are read and written in 16-byte groups of eight.
     assert CONTEXT_INPUTS % 8 == BALL_INPUTS % 8 == PLAYER_INPUTS % 8 == 0
     context, ball = entity.CONTEXT_FEATURE_INDEX, entity.BALL_FEATURE_INDEX
     player = entity.PLAYER_FEATURE_INDEX
@@ -162,7 +136,6 @@ def supports(encoder):
 def _parameters(encoder):
   """The encoder's parameters by role: (matrices, vectors)."""
   matrices, vectors = {}, {}
-  # The embeddings' biases stay first: one kernel writes all three gradients.
   for name in ('context', 'ball', 'player'):
     matrices[name] = getattr(encoder, name).weight
     vectors[name] = getattr(encoder, name).bias
@@ -210,12 +183,10 @@ class _Pass:
   def __init__(self, layers, matrices, vectors, rows, keep):
     self.kernels = _Kernels.get()
     self.layers, self.rows, self.keep = layers, rows, keep
-    # Matrix products read their bias in bfloat16, the kernels in float32.
     flat = _flat(vectors)
     self.vectors = _split(flat, vectors)
     self.biases = _split(flat.bfloat16(), vectors)
     self.matrices = _split(_flat(matrices).bfloat16(), matrices)
-    # The role embedding is the last inputs of the player projection.
     self.matrices['player'] = torch.cat(
         (self.matrices['player'], self.matrices.pop('role').T), dim=1)
     self.device = flat.device
@@ -223,7 +194,6 @@ class _Pass:
     self.ball = self._buffer(rows, BALL_INPUTS)
     self.players = self._buffer(rows * TOKENS, PLAYER_INPUTS)
     self.masks = torch.empty((rows, 4), dtype=torch.int32, device=self.device)
-    # Before every branch and after the last.
     self.tokens = [self._buffer(rows * TOKENS, WIDTH)
                    for _ in range(2 * layers + 1 if keep else 1)]
     self.pooled = self._buffer(rows, 7 * WIDTH)
@@ -254,7 +224,6 @@ class _Pass:
     means nothing."""
     kernels, rows, masks = self.kernels, self.rows, self.masks
     if origins is None:
-      # Null pointers.
       origins = index = torch.empty(0, device=self.device)
     kernels.launch('features', rows, 1, [
         observations, origins, index, self.context, self.ball, self.players,
@@ -284,9 +253,6 @@ class _Pass:
     matrices, vectors, each = self.matrices, self.vectors, _ROWS_PER_WARP
     matrix_grads, vector_grads = {}, {}
 
-    # Every warp or block of a backward kernel leaves the sum over its rows;
-    # `add_up` adds them.
-    # (All warps of a thread block leave one, also those without rows.)
     warps = kernels.warps * -(-rows // (each * kernels.warps))
     ends = {name: vectors[name] for name in (
         ('final', 'gain'), ('final', 'bias'), 'output', ('norm', 'gain'),
@@ -339,8 +305,6 @@ class _Pass:
         by_row[:, :WIDTH].T, self.context).float()
     matrix_grads['ball'] = torch.mm(
         by_row[:, WIDTH:2 * WIDTH].T, self.ball).float()
-    # In parts: cuBLAS spreads a batch of products over the GPU better than
-    # one product with a small result.
     joint = torch.bmm(
         grad.view(TOKENS, rows, WIDTH).transpose(1, 2),
         self.players.view(TOKENS, rows, PLAYER_INPUTS)).sum(
@@ -368,7 +332,6 @@ class _Encode(torch.autograd.Function):
   @torch.autograd.function.once_differentiable
   def backward(ctx, encoded_grad):
     matrix_names, vector_names, *_ = ctx.options
-    # The activations go with it: a second backward pass is not possible.
     run, ctx.run = ctx.run, None
     matrices, vectors = run.backward(encoded_grad.float().contiguous())
     return (None, None, *(matrices[name] for name in matrix_names),

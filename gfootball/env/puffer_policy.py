@@ -190,15 +190,7 @@ class EntityEncoderV2(torch.nn.Module):
 
   @contextlib.contextmanager
   def compiled(self, enabled=True):
-    """Run the encoder on fused kernels inside this context.
-
-    The network is memory-bound on a GPU: an activation is written and read
-    back by every small kernel.  entity_kernels has the default shape written
-    out in a few of them; any other goes through torch.compile, which fuses
-    most.  Only fixed-shape callers that run the same batch size over and
-    over (the PPO step, the acting graph) are worth the compile time, so it
-    is not the default.
-    """
+    """Run the encoder on fused kernels inside this context."""
     previous, self._use_compiled = self._use_compiled, bool(enabled)
     try:
       yield
@@ -319,8 +311,6 @@ class EntityEncoderV2(torch.nn.Module):
 
     rows, width = ctx_in.shape[0], self.width
     count = 2 + present.shape[1]
-    # The role embedding as one-hot inputs of the player projection: the
-    # backward pass of a lookup scatters every token into five rows.
     roles = role_id.unsqueeze(-1) == torch.arange(
         self.role_embedding.num_embeddings, device=role_id.device)
     player_tokens = F.linear(
@@ -332,8 +322,6 @@ class EntityEncoderV2(torch.nn.Module):
         linear(self.context, ctx_in.to(dtype))[:, None],
         linear(self.ball, ball_in.to(dtype))[:, None],
         player_tokens), dim=1)
-    # Added to the attention scores: absent players are never attended to.
-    # The context and ball tokens are always there.
     attendable = torch.cat((present.new_ones(rows, 2), present), dim=1)
     ignore = torch.zeros(rows, 1, 1, count, dtype=dtype,
                          device=tokens.device).masked_fill(
@@ -970,15 +958,7 @@ def load_entity_network(network, named_arrays):
 
 class EntityPlayer:
   """A frozen entity-encoder snapshot playing one side of one match on the
-  engine's own CPU implementation (entity_network).
-
-  Env workers play every probe episode's frozen side.  This does what a
-  PolicyPlayer of one match does (memory, memory window, seeded sampling) in
-  about a tenth of the time.  Its scores differ from PyTorch's float32 ones
-  by bfloat16 rounding, like the trainer's own acting on the GPU, and its
-  noise is another stream: a direction and a button are drawn on their own,
-  which is the same distribution as one draw among all pairs.
-  """
+  engine's own CPU implementation (entity_network)."""
 
   def __init__(self, network, state_dict, rows, memory_window, seed,
                stream=0):
@@ -999,7 +979,6 @@ class EntityPlayer:
         self._rows * hidden_size_from_state_dict(state_dict), np.float32)
     self._cell = np.zeros_like(self._hidden)
     self._restart = np.zeros(self._rows, dtype=bool)
-    # The rest of what the network reports, for a learner; not used here.
     choices = (len(state_dict['actor_direction.bias']) +
                len(state_dict['actor_button.bias']))
     self._log_probabilities = np.empty(self._rows * choices, np.float32)

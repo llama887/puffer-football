@@ -34,8 +34,6 @@ using namespace boost::python;
 using namespace boost::interprocess;
 using std::string;
 
-// The memory of a C-contiguous array (anything with the buffer protocol) of
-// exactly `size` elements of type T.
 template <typename T>
 class ArrayMemory {
  public:
@@ -71,8 +69,6 @@ class ArrayMemory {
   Py_buffer view_;
 };
 
-// entity_observation.press_buttons: what each agent holds after pressing
-// `first` and then `second` (rows of the tables `keep` and `press`).
 void press_buttons_python(const object& sticky, const object& keep,
                           const object& press, const object& first,
                           const object& second) {
@@ -109,7 +105,6 @@ void entity_rows_python(const object& state, const object& sticky,
                          true).get());
 }
 
-// entity_policy::EntityPolicy on numpy arrays.
 class EntityPolicy_Python : public entity_policy::EntityPolicy {
  public:
   using entity_policy::EntityPolicy::EntityPolicy;
@@ -155,7 +150,6 @@ class EntityPolicy_Python : public entity_policy::EntityPolicy {
   object keep_;
 };
 
-// Lets other Python threads run while it exists.
 class WithoutPython {
  public:
   WithoutPython() : state_(PyEval_SaveThread()) {}
@@ -167,7 +161,6 @@ class WithoutPython {
   PyThreadState* const state_;
 };
 
-// entity_trainer::EntityTrainer on numpy arrays.
 class EntityTrainer_Python : public entity_trainer::EntityTrainer {
  public:
   EntityTrainer_Python(int layers, int hidden, int directions, int buttons,
@@ -175,7 +168,6 @@ class EntityTrainer_Python : public entity_trainer::EntityTrainer {
       : EntityTrainer(layers, hidden, directions, buttons, horizon, threads),
         choices_(directions + buttons), horizon_(horizon) {}
 
-  // (name, offset, size) of every parameter.
   list parameters_python() const {
     list result;
     for (const entity_trainer::Parameter& parameter : parameters()) {
@@ -185,8 +177,6 @@ class EntityTrainer_Python : public entity_trainer::EntityTrainer {
     return result;
   }
 
-  // `offsets`: where the fields of match_actors.block_fields start in a block.
-  // The arrays of the epoch are read until the next one: `keep_` holds them.
   long read_python(const object& blocks, const object& taken,
                    const object& offsets, int agents, double gamma,
                    double lambda, const object& mean, const object& values,
@@ -228,8 +218,6 @@ class EntityTrainer_Python : public entity_trainer::EntityTrainer {
                 square.get());
   }
 
-  // `loss` is (clip, value clip, value, entropy, past KL, uniform KL), `adam`
-  // (rate, beta 1, beta 2, epsilon, largest norm).
   void update_python(const object& segments, const object& loss,
                      const object& adam, long taken, const object& parameters,
                      const object& averages, const object& squares,
@@ -364,7 +352,6 @@ BOOST_PYTHON_MODULE(_gameplayfootball) {
   // The pitch scales a scenario may set (ScenarioConfig.pitch_scale_x/y).
   bp::scope().attr("PITCH_SCALE_MIN") = pitchScaleMin;
   bp::scope().attr("PITCH_SCALE_MAX") = pitchScaleMax;
-  // The length of the array GameEnv.observe fills.
   bp::scope().attr("MATCH_STATE_SIZE") = +match_state::kSize;
   bp::scope().attr("CHECKS_SHORTCUTS") = +checkShortcuts;
   bp::def("entity_rows", &entity_rows_python);

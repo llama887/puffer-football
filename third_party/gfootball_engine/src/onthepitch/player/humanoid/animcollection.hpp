@@ -156,13 +156,9 @@ struct Quadrant {
   }
 };
 
-// What animation selection wants to know about an animation. All of it is
-// constant after loading, so it is worked out (and parsed) once.
-// Where the ball is, seen from the body, when an animation touches it. Rules out
-// touches that are out of reach without simulating the movement up to them.
 struct TouchBound {
   int frame = 0;
-  float nearest = 0.0f;                    // distance between body and ball
+  float nearest = 0.0f;
   float farthest = 0.0f;
 };
 
@@ -171,25 +167,24 @@ struct AnimTraits {
   e_Velocity outgoingVelocity;
   int incomingVelocityID;
   int outgoingVelocityID;
-  // Ranged velocities, where dribble counts as walk.
   float incomingVelocityLinear;
   float outgoingVelocityLinear;
 
   Vector3 incomingBodyDirection;
-  float incomingBodyAngleSize;             // away from straight ahead
-  Vector3 allowedIncomingBodyDirection;    // quantized
-  radian incomingToOutgoingBodyAngle;      // absolute outgoing body direction
-  Vector3 lookDirection;                   // outgoing direction + body angle
-  radian turnAngle;                        // incoming body to lookDirection
+  float incomingBodyAngleSize;
+  Vector3 allowedIncomingBodyDirection;
+  radian incomingToOutgoingBodyAngle;
+  Vector3 lookDirection;
+  radian turnAngle;
   Vector3 outgoingDirection;
   Vector3 outgoingBodyDirection;
   float outgoingBodyAnglePenalty;
   Vector3 translation;
-  Vector3 preferredOutgoingDirection;      // quantized
-  Vector3 preferredOutgoingMovement;       // quantized
-  radian preferredLookAngle;               // quantized
+  Vector3 preferredOutgoingDirection;
+  Vector3 preferredOutgoingMovement;
+  radian preferredLookAngle;
 
-  Vector3 incomingBallDirection;           // flattened and normalized
+  Vector3 incomingBallDirection;
   bool hasIncomingBallDirection;
   radian incomingBallDirectionMaxDeviation;
   Vector3 outgoingBallDirection;
@@ -199,15 +194,15 @@ struct AnimTraits {
   bool tripTypeOne;
   Vector3 bumpDirection;
   bool outgoingRetain;
-  bool special;                            // has some special state
+  bool special;
   float priority;
   float difficultyFactor;
   int touchFrame;
   e_FunctionType functionType;
-  std::vector<std::pair<int, Vector3>> touches; // frame, ball position
-  bool touchBounded = false;               // has one touch, before the last frames
-  Vector3 touchOffset;                     // body to ball at that touch
-  std::vector<Vector3> movements;          // smoothed movement at every frame
+  std::vector<std::pair<int, Vector3>> touches;
+  bool touchBounded = false;
+  Vector3 touchOffset;
+  std::vector<Vector3> movements;
 };
 
 void FillNodeMap(boost::intrusive_ptr<Node> targetNode, NodeMap &nodeMap);
@@ -243,8 +238,6 @@ class AnimCollection {
 
     int GetQuadrantID(Animation *animation, const Vector3 &movement, radian angle) const;
 
-    // The touches of all animations of one kind, one entry per frame; empty if
-    // any of them can't be bounded.
     const std::vector<TouchBound> &GetTouchBounds(e_FunctionType functionType) const {
       return touchBounds[functionType];
     }
@@ -261,9 +254,7 @@ class AnimCollection {
     std::vector<AnimTraits> traits;
     std::vector<int> animationsByType[e_DefString_Size];
 
-    // CrudeSelection up to what depends on the ball or where to look.
     void SelectByKind(DataSet &dataSet, const CrudeSelectionQuery &query) const;
-    // Everything SelectByKind reads of a query, unless it is a rare one.
     struct Kind {
       uint32_t bits;
       float direction[2];
@@ -279,7 +270,6 @@ class AnimCollection {
       }
     };
     static bool GetKind(const CrudeSelectionQuery &query, Kind &kind);
-    // Players ask for the same few kinds all the time.
     std::unordered_map<Kind, DataSet, KindHash> selectionByKind;
     std::vector<TouchBound> touchBounds[e_FunctionType_Special + 1];
     std::vector<Quadrant> quadrants;

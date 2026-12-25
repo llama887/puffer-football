@@ -36,7 +36,6 @@ constexpr float bodyRotationSmoothingFactor = 1.0f;
 constexpr float bodyRotationSmoothingMaxAngle = 0.25f * pi;
 constexpr float initialReQueueDelayFrames = 32;
 
-// Stable sort by a rating that is worked out once per animation (lowest first).
 template <class Rating>
 static void SortByRating(DataSet &dataSet, Rating rating) {
   struct Rated {
@@ -185,7 +184,6 @@ void HumanoidBase::LoadAppearance(
 
   PrepareFullbodyModel(colorCoords);
 
-
   // hairstyle
 
   boost::intrusive_ptr<Resource<GeometryData> > geometry =
@@ -289,7 +287,6 @@ void HumanoidBase::PrepareFullbodyModel(
   animApplyBuffer.anim->Apply(nodeMap, animApplyBuffer.frameNum, 0, animApplyBuffer.smooth, animApplyBuffer.smoothFactor, animApplyBuffer.position, animApplyBuffer.orientation, animApplyBuffer.offsets, 0, false, true);
   std::vector < boost::intrusive_ptr<Node> > jointsVec;
   humanoidNode->GetNodes(jointsVec, true);
-
 
   // joints
 
@@ -423,7 +420,6 @@ void HumanoidBase::PrepareFullbodyModel(
 
     uniqueFullbodyMesh.push_back(uniqueMesh);
     uniqueIndicesVec.push_back(uniqueIndices);
-
 
     // update geometry object so that it uses indices & shared vertices
 
@@ -659,7 +655,6 @@ void HumanoidBase::Process() {
   if (decayingPositionOffset.GetLength() < 0.005) decayingPositionOffset.Set(0);
   decayingDifficultyFactor = clamp(decayingDifficultyFactor - 0.002f, 0.0f, 1.0f);
 
-
   assert(match);
 
   CalculateSpatialState();
@@ -675,7 +670,6 @@ void HumanoidBase::Process() {
   }
 
   bool mayReQueue = false;
-
 
   // already some anim interrupt waiting?
 
@@ -755,7 +749,6 @@ void HumanoidBase::Process() {
   }
   reQueueDelayFrames = clamp(reQueueDelayFrames - 1, 0, 10000);
 
-
   interruptAnim = e_InterruptAnim_None;
 
   if (startPos.coords[2] != 0.f) {
@@ -778,7 +771,6 @@ void HumanoidBase::Process() {
 
   currentAnim.rotationSmuggleOffset = currentAnim.rotationSmuggle.begin * (1.0f - frameBias) +
                                        currentAnim.rotationSmuggle.end * frameBias;
-
 
   // next frame
 
@@ -860,7 +852,6 @@ const CollisionPose &HumanoidBase::GetCollisionPose() {
   poseSource.anim->SamplePose(poseSource.frameNum, poseSource.position,
                               poseSource.orientation, poseSource.noPos,
                               rotations, root);
-  // Half a turn around the centre spot, like every other mirrored position.
   if (mirrored) {
     DO_VALIDATION;
     root.Mirror();
@@ -1030,7 +1021,6 @@ void HumanoidBase::ResetPosition(const Vector3 &newPos,
 void HumanoidBase::OffsetPosition(const Vector3 &offset) {
   DO_VALIDATION;
 
-
   assert(offset.coords[2] == 0.0f);
 
   nextStartPos += offset;
@@ -1182,7 +1172,6 @@ bool HumanoidBase::SelectAnim(const PlayerCommand &command,
   assert(command.desiredDirection.coords[2] == 0.0f);
 
   if (localInterruptAnim != e_InterruptAnim_ReQueue || currentAnim.frameNum > 12) CalculateFactualSpatialState();
-
 
   // CREATE A CRUDE SET OF POTENTIAL ANIMATIONS
 
@@ -1417,7 +1406,6 @@ void HumanoidBase::CalculateSpatialState() {
     spatialState.animMovement = CalculateMovementAtFrame(origPositionCache, currentAnim.frameNum, 1).GetRotated2D(startAngle);
   }
   spatialState.movement = spatialState.physicsMovement; // PICK DEFAULT
-
 
   Vector3 bodyPosition;
   Quaternion bodyOrientation;
@@ -1668,7 +1656,6 @@ int HumanoidBase::GetBestMovementAnim(const DataSet &dataSet, bool byMovement,
   const auto incomingBodyDirection = IncomingBodyDirectionRating();
   const auto foot = FootRating();
   const auto idle = IdleRating();
-  // What counts most comes first; the earlier animation wins a tie.
   typedef std::array<float, 7> Ratings;
   Ratings best;
   int bestID = -1;
@@ -1755,7 +1742,6 @@ void HumanoidBase::SetIdlePredicate(float desiredValue) const {
   predicate_idle = desiredValue;
 }
 
-
 void HumanoidBase::SortByIdleVariable(DataSet &dataSet) const {
   SortByRating(dataSet, IdleRating());
 }
@@ -1764,7 +1750,6 @@ void HumanoidBase::SortByPriorityVariable(DataSet &dataSet) const {
   SortByRating(dataSet, [&](int id) { return anims->GetTraits(id).priority; });
 }
 
-// How much of a change of speed gets through at the start of an animation, per frame.
 static const std::array<float, 17> &GetFirstStepCurve() {
   static const std::array<float, 17> values = [] {
     std::array<float, 17> result;
@@ -1858,7 +1843,6 @@ Vector3 HumanoidBase::CalculatePhysicsVector(Animation *anim, bool useDesiredMov
   assert(adaptedCurrentMovement.coords[2] == 0.0f);
   assert(adaptedDesiredMovement.coords[2] == 0.0f);
 
-
   Vector3 currentPosition;
 
   // amount of pure physics that 'shines through' pure anim
@@ -1949,7 +1933,6 @@ Vector3 HumanoidBase::CalculatePhysicsVector(Animation *anim, bool useDesiredMov
 
   // --- loop da loop ------------------------------------------------------------------------------------------------------------------------------------------
 
-  // Everything that is the same for all frames.
   const int frameCount = anim->GetFrameCount();
   const int simulatedFrames = frames > 0 ? std::min(frames, frameCount) : frameCount;
   const float effectiveFrameCount = anim->GetEffectiveFrameCount();
@@ -1966,7 +1949,6 @@ Vector3 HumanoidBase::CalculatePhysicsVector(Animation *anim, bool useDesiredMov
   const std::array<float, 17> &firstStepCurve = GetFirstStepCurve();
   const bool outgoingIdle = FloatToEnumVelocity(anim->GetOutgoingVelocity()) == e_Velocity_Idle;
 
-  // time curve: how soon the animation's own movement shows
   float lagExp = 1.0f;
   float lagExp_beforeTouch = 1.0f;
   if (physicsBias > 0.0f && (animType == e_DefString_BallControl ||
@@ -1985,7 +1967,6 @@ Vector3 HumanoidBase::CalculatePhysicsVector(Animation *anim, bool useDesiredMov
   }
   const int lagTouchTime_ms = touch ? animTouchFrame * 10 : 0;
 
-  // most slowing down: don't want to end up below dribbleVelocity - idleDribbleSwitch (= change velocity)
   const float maxSlower = touch ? 1.2f : 1.6f;
 
   float maxAngleFactor = 1.0f * (timeStep_ms / 1000.0f);
@@ -2065,13 +2046,10 @@ Vector3 HumanoidBase::CalculatePhysicsVector(Animation *anim, bool useDesiredMov
 
     const float velocityFactor = NormalizedClamp(temporalVelocity, 0, sprintVelocity);
 
-    // maximum cornering: slow down when turning too fast
-
     if (temporalVelocity > idleDribbleSwitch) {
       DO_VALIDATION;
       const Vector3 predictedMovement = temporalMovement + toDesired;
       const radian maxAngle = maxAngleSlow / (velocityFactor + 0.01f);
-      // The tangent is always more than the angle, so this settles most cases.
       const float cross = predictedMovement.coords[0] * temporalMovement.coords[1] - predictedMovement.coords[1] * temporalMovement.coords[0];
       const float dot = predictedMovement.coords[0] * temporalMovement.coords[0] + predictedMovement.coords[1] * temporalMovement.coords[1];
       if (!(fabs(cross) < dot * maxAngle * 0.999f) && predictedMovement.GetLength() > idleDribbleSwitch) {
@@ -2084,8 +2062,6 @@ Vector3 HumanoidBase::CalculatePhysicsVector(Animation *anim, bool useDesiredMov
         }
       }
     }
-
-    // maximum change
 
     {
       float veloFactor = std::pow(velocityFactor, 1.5f);
@@ -2106,8 +2082,6 @@ Vector3 HumanoidBase::CalculatePhysicsVector(Animation *anim, bool useDesiredMov
       toDesired.NormalizeMax(std::min(desiredLength, maxAddition));
     }
 
-    // air resistance: speeding up gets harder at higher velocities
-
     if (airResistance) {
       DO_VALIDATION;
       const Vector3 destination = temporalMovement + toDesired;
@@ -2118,7 +2092,6 @@ Vector3 HumanoidBase::CalculatePhysicsVector(Animation *anim, bool useDesiredMov
         const float resistance = clamp((temporalVelocity - falloffStartVelo) /
                                            (playerMaxVelocity - falloffStartVelo),
                                        0.0f, 1.0f);
-        // The real factor is below `resistance`, so this settles most cases.
         if (!(accel < accelPower * (1.0f - resistance) * accelerationStat * (timeStep_ms / 1000.0f) * 0.999f)) {
           Vector3 forwardVector = destination.GetNormalized(0) * accel;
           float veloAirResistanceFactor = clamp(std::pow(resistance, 1.8f), 0.0f, 1.0f);
@@ -2200,7 +2173,6 @@ Vector3 HumanoidBase::CalculatePhysicsVector(Animation *anim, bool useDesiredMov
 
   return resultingMovement;
 }
-
 
 Vector3 HumanoidBase::ForceIntoAllowedBodyDirectionVec(const Vector3 &src) {
 

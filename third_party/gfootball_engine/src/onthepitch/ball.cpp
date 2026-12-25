@@ -148,12 +148,10 @@ void Ball::Step(Flight &flight, Quaternion *orientation) {
 
   float frictionFactor = 0.0f;
 
-
   // gravity
 
   // vz = vz0 + g * t
   momentumPredict.coords[2] = momentumPredict.coords[2] + gravity * timeStep;
-
 
   // air resistance
 
@@ -161,7 +159,6 @@ void Ball::Step(Flight &flight, Quaternion *orientation) {
   float momentumVeloDragged =
       momentumVelo - drag * std::pow(momentumVelo, 2.0f) * timeStep;
   if (drag_enabled) momentumPredict = momentumPredict.GetNormalized(0) * momentumVeloDragged;
-
 
   float ballBottom = nextPos.coords[2] - 0.11f;
   float grassInfluenceBias = clamp(1.0f - (ballBottom / grassHeight), 0.0f, 1.0f); // 0 == no friction, 1 == all friction
@@ -222,7 +219,6 @@ void Ball::Step(Flight &flight, Quaternion *orientation) {
     DO_VALIDATION;
 
     bool woodwork = false;
-
 
     // posts
 
@@ -325,7 +321,6 @@ void Ball::Step(Flight &flight, Quaternion *orientation) {
     bool aboveGoalHeight = nextPos.coords[2] > goalHeight - 0.11f;
     bool betweenGoalWidth = fabs(nextPos.coords[1]) < goalHalfWidth - 0.11f;
     bool asideGoalWidth = fabs(nextPos.coords[1]) > goalHalfWidth + 0.11f;
-
 
     // side netting
 
@@ -441,7 +436,6 @@ void Ball::Step(Flight &flight, Quaternion *orientation) {
 
     Quaternion newRotationPredict_ms = oldToNewRotation * rotationPredict_ms;
 
-
     // rotation induced ground friction
 
     real x, y, z;
@@ -466,7 +460,6 @@ void Ball::Step(Flight &flight, Quaternion *orientation) {
     rotBias = clamp(rotBias, 0.0f, 1.0f);
     momentumPredict.coords[0] = momentumPredict.coords[0] * (1.0f - rotBias) + ballRotationMomentum.coords[0] * rotBias;
     momentumPredict.coords[1] = momentumPredict.coords[1] * (1.0f - rotBias) + ballRotationMomentum.coords[1] * rotBias;
-
 
     // finally, add the previously calculated ground friction induced rotation
     rotationPredict_ms = newRotationPredict_ms;
@@ -513,7 +506,6 @@ void Ball::ExtendPredictions(int count) const {
   assert(count <= predictionCapacity);
   while (predictionCount < count) {
     DO_VALIDATION;
-    // Later steps only depend on (and change) the flight they are given.
     const_cast<Ball *>(this)->Step<false>(predictionTail, nullptr);
     predictions[predictionCount++] = predictionTail.position;
   }
@@ -529,8 +521,6 @@ BallSpatialInfo Ball::CalculatePrediction() {
   ballTouchesNet = false;
   Step<true>(flight, &orientPrediction);
 
-  // As long as the ball moves the way it was predicted to, so does everything
-  // that was predicted after that.
   if (valid_predictions > 0 && Predict(20) == flight.position) {
     DO_VALIDATION;
     valid_predictions--;
@@ -613,7 +603,6 @@ void Ball::ResetSituation(const Vector3 &focusPos) {
 
 void Ball::Normalize() {
   DO_VALIDATION;
-  // Everything the remaining valid_predictions can still move into view.
   const int size = ballPredictionSize_ms / 10 + valid_predictions;
   if (predictionBase + size <= predictionCapacity) ExtendPredictions(predictionBase + size);
   for (int i = 0; i < predictionCapacity; i++) {

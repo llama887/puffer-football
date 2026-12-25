@@ -1,26 +1,13 @@
-// One residual branch of an encoder layer per kernel (layer norm, then
-// attention or the feed-forward layers), forward and backward; appended to
-// entity_kernels.cu.
-//
-// A thread block of WARPS warps works through many groups of GROUP rows, one
-// after the other.  Tokens enter and leave through global memory, everything
-// between stays in registers and shared memory, and so do the weights and the
-// sums of their gradients, which a block writes once at its end.  Matrix
-// products run on the tensor cores, in tiles of 16 x 8 results that share 16
-// terms:  C (16 x 8) += A (16 x 16) B (16 x 8).  How the lanes hold a tile is
-// set by the instruction: with g = lane / 4 and t = lane % 4 a lane has
-//   A: rows g and g + 8, columns 2t and 2t + 1 (and 8 further: registers 2, 3)
-//   B: column g, rows 2t and 2t + 1 (and 8 further: register 1)
-//   C: rows g and g + 8, columns 2t and 2t + 1, in float32.
-
 enum {
   GROUP_TOKENS = GROUP * TOKENS, TILES = GROUP_TOKENS / 16,
-  OWN = GROUP_TOKENS / WARPS,  // tokens a warp normalizes
+  OWN = GROUP_TOKENS / WARPS,
   SCRATCH = 32
 };
 static_assert(TILES * 16 == GROUP_TOKENS && OWN * WARPS == GROUP_TOKENS,
               "tiles and warps share the tokens of a group evenly");
 static_assert(WARPS == GROUP * HEADS, "a warp works on one head of one row");
+/* EXTERNAL(https://docs.nvidia.com/cuda/parallel-thread-execution/): which
+   elements each lane holds for ldmatrix.x4 and mma.m16n8k16 (G, PAIR, tile_*). */
 #define G (threadIdx.x % LANES / 4)
 #define PAIR (threadIdx.x % 4 * 2)
 
@@ -42,18 +29,12 @@ __device__ __forceinline__ unsigned shared_address(const S* p) {
   return address;
 }
 
-// Matrices in shared memory have WIDTH numbers per row.  The 32 banks of
-// shared memory repeat every 128 bytes, so eight rows of a tile would all be
-// in the same four; groups of eight numbers trade places within a row such
-// that they are in all 32.
 template <int WIDTH>
 __device__ __forceinline__ int place(int row, int column) {
   const int turn = WIDTH == SCRATCH ? row / 2 % 4 : row % 8;
   return row * WIDTH + (column / 8 ^ turn) * 8 + column % 8;
 }
 
-// Tiles of such a matrix from a row and column on: A or B as it is stored, or
-// its transpose.
 template <int WIDTH>
 __device__ __forceinline__ void tile_a(unsigned* a, const S* x, int row, int column) {
   const int lane = threadIdx.x % LANES;
@@ -84,8 +65,6 @@ __device__ __forceinline__ void tile_b_transposed(unsigned* b, const S* x, int r
       : "r"(shared_address(x + place<WIDTH>(row + lane % 8, column + lane / 8 % 2 * 8))));
 }
 
-// The weights (outputs, inputs) as B tiles: transposed to multiply inputs, as
-// they are to multiply gradients of outputs.
 __device__ __forceinline__ void weights_forward(
     unsigned* b, const S* weights, int inputs, int output, int input) {
   const S* const p = weights + (output + G) * inputs + input + PAIR;
@@ -99,7 +78,6 @@ __device__ __forceinline__ void weights_backward(
   b[1] = p[8 * inputs] | (unsigned)p[9 * inputs] << 16;
 }
 
-// A tile of results to where they belong in a matrix; and its first half.
 template <int WIDTH>
 __device__ __forceinline__ void put_half(S* x, int row, int column, const float* c) {
   put2(x + place<WIDTH>(row + G, column + PAIR), c);
@@ -118,7 +96,6 @@ __device__ __forceinline__ void start_tile(float* c, const float* bias) {
 }
 __device__ __forceinline__ void clear_tile(float* c) { EACH(r, 4) c[r] = 0.0f; }
 
-// The tokens a warp owns, two features per lane; rows past the end are zero.
 __device__ __forceinline__ void get_own(
     const S* tokens, int group, int rows, float (*x)[2]) {
   const int warp = threadIdx.x / LANES, at = threadIdx.x % LANES * 2;
@@ -139,7 +116,6 @@ __device__ __forceinline__ void put_own(
 #define OWNED(tokens) (tokens + place<D>( \
     threadIdx.x / LANES * OWN + n, threadIdx.x % LANES * 2))
 
-// Standardizes x and stores its layer norm.
 __device__ __forceinline__ void normalize_own(
     float (*x)[2], float* scale, const float* gain, const float* bias,
     Tokens& normed) {
@@ -150,10 +126,6 @@ __device__ __forceinline__ void normalize_own(
   }
 }
 
-// Whether a group has only rows without any player: of agents that nobody asks
-// for an action, or that another policy plays.  What the encoder makes of them
-// is not used and no gradient comes back, so they are skipped; the numbers
-// left in their place are zero.
 __device__ __forceinline__ bool idle(const unsigned* masks, int group, int rows) {
   const int first = group * GROUP;
   return (masks[first * 4] | masks[min(first + GROUP, rows) * 4 - 4]) == 3u;
@@ -164,7 +136,6 @@ __device__ __forceinline__ void put_nothing(S* tokens, int group, int rows) {
   put_own(tokens, group, rows, x);
 }
 
-// What the warps have summed per feature pair of a lane, added up.
 __device__ __forceinline__ void put_lane_sums(
     float (*room)[D], const float* sum, float* to) {
   const int warp = threadIdx.x / LANES, at = threadIdx.x % LANES * 2;
@@ -177,14 +148,12 @@ __device__ __forceinline__ void put_lane_sums(
     to[threadIdx.x] = total;
   }
 }
-// What a warp has summed over the rows of result tiles, columns 0 to 7.
 __device__ __forceinline__ void add_quads(float* sum) {
   for (int step = 4; step < 32; step *= 2) {
     EACH(c, 2) sum[c] += __shfl_xor_sync(ALL, sum[c], step);
   }
 }
 
-// Sums the parts of all blocks: a thread per number.
 extern "C" __global__ void add_parts(
     const float* parts, float* total, int count, int size) {
   const int at = blockIdx.x * blockDim.x + threadIdx.x;
@@ -200,10 +169,6 @@ extern "C" __global__ void add_parts(
   total[at] = sum;
 }
 
-// ---- Feed-forward -------------------------------------------------------
-
-// The hidden activations of the group's tokens for the two tiles of outputs a
-// warp has, after ReLU.
 struct Up {
   unsigned weights[2][4][2];
   float bias[2][2];
@@ -231,7 +196,7 @@ extern "C" __global__ void feed_forward(
     const S* before, S* after, const float* gain, const float* gain_bias,
     const S* up, const float* up_bias, const S* down, const float* down_bias,
     const unsigned* masks, int rows) {
-  __shared__ __align__(16) Tokens normed;  // later what is added
+  __shared__ __align__(16) Tokens normed;
   __shared__ __align__(16) S hidden[GROUP_TOKENS * 2 * D];
   const int warp = threadIdx.x / LANES, at = threadIdx.x % LANES * 2;
   const float g[2] = {gain[at], gain[at + 1]};
@@ -279,9 +244,6 @@ extern "C" __global__ void feed_forward(
   }
 }
 
-// `grad` is the gradient of the tokens after and becomes that of the tokens
-// before.  The block's sums go to its part of each parameter's gradient,
-// `parts` numbers after the part of the block before.
 extern "C" __global__ void feed_forward_backward(
     const S* before, S* grad, const float* gain, const float* gain_bias,
     const S* up, const float* up_bias, const S* down, const unsigned* masks,
@@ -289,8 +251,8 @@ extern "C" __global__ void feed_forward_backward(
     float* gain_bias_grad, float* up_grad, float* up_bias_grad,
     float* down_grad, float* down_bias_grad, int parts, int rows) {
   __shared__ __align__(16) Tokens normed;
-  __shared__ __align__(16) Tokens pull;      // the gradient that comes in
-  __shared__ __align__(16) Tokens push;      // the gradient of normed
+  __shared__ __align__(16) Tokens pull;
+  __shared__ __align__(16) Tokens push;
   __shared__ __align__(16) S hidden[GROUP_TOKENS * 2 * D];
   __shared__ __align__(16) S hidden_grad[GROUP_TOKENS * 2 * D];
   const int warp = threadIdx.x / LANES, at = threadIdx.x % LANES * 2;
@@ -303,7 +265,6 @@ extern "C" __global__ void feed_forward_backward(
     EACH(k, 4) weights_backward(down_back[n][k], down, 2 * D, k * 16, (warp * 2 + n) * 8);
   }
   EACH(k, 8) weights_backward(up_back[k], up, D, k * 16, warp * 8);
-  // The weight gradients a warp adds up: 16 outputs by all or half the inputs.
   float up_sum[8][4], down_sum[8][4];
   EACH(n, 8) { clear_tile(up_sum[n]); clear_tile(down_sum[n]); }
   const int down_output = warp % 4 * 16, down_input = warp / 4 * D;
@@ -387,10 +348,6 @@ extern "C" __global__ void feed_forward_backward(
   put_lane_sums(room, dc, down_bias_grad + part);
 }
 
-// ---- Attention ----------------------------------------------------------
-
-// The queries, keys and values of the group's tokens for the tile of outputs
-// a warp has of each.
 struct Project {
   unsigned weights[3][4][2];
   float bias[3][2];
@@ -415,15 +372,11 @@ struct Project {
   }
 };
 
-// A head's weights of one row, or anything else per pair of its tokens, as
-// result tiles: [i][j] has tokens 16 i on as queries and 8 j on as keys.
-// There are 24 tokens: the last 8 rows of the second tile stay zero.
 struct Pairs {
   float tile[2][3][4];
   __device__ __forceinline__ void clear() {
     EACH(i, 2) { EACH(j, 3) clear_tile(tile[i][j]); }
   }
-  // Queries (or something else per query) times keys, from shared memory.
   __device__ __forceinline__ void multiply_heads(
       const S* queries, const S* keys, int row, int column) {
     unsigned a[2][4], b[2];
@@ -434,11 +387,9 @@ struct Pairs {
       EACH(i, 2) multiply(tile[i][j], a[i], b);
     }
   }
-  // The number of query row m (of the three a lane has).
   __device__ __forceinline__ float& at(int m, int j, int c) {
     return tile[m / 2][j][m % 2 * 2 + c];
   }
-  // As A tile: keys 16 k on are the terms.
   __device__ __forceinline__ void as_a(unsigned* a, int i, int k) const {
     a[0] = pack(tile[i][2 * k][0], tile[i][2 * k][1]);
     a[1] = i ? 0 : pack(tile[i][2 * k][2], tile[i][2 * k][3]);
@@ -453,15 +404,12 @@ struct Pairs {
   }
 };
 
-// Sums over the keys: a lane has six of a row's 24, the other three lanes of
-// its quad the rest.
 __device__ __forceinline__ void add_keys(float* sum) {
   for (int step = 1; step < 4; step *= 2) {
     EACH(m, 3) sum[m] += __shfl_xor_sync(ALL, sum[m], step);
   }
 }
 
-// Softmax of query . key / 4 over the keys that are `here`.
 __device__ __forceinline__ void attention_weights(
     const S* queries, const S* keys, int row, int column, unsigned here,
     Pairs& p) {
@@ -494,9 +442,6 @@ __device__ __forceinline__ void attention_weights(
   EACH(j, 3) { EACH(c, 2) { EACH(m, 3) p.at(m, j, c) *= total[m]; } }
 }
 
-// Pairs times something per key (a head's 16 features from `column` on, a
-// row's tokens from `row` on): a result per query.  `sum` adds up the results
-// over the queries.
 __device__ __forceinline__ void put_queries(
     S* to, int row, int column, const float (*c)[2][4]) {
   EACH(n, 2) {
@@ -520,8 +465,6 @@ __device__ __forceinline__ void times_keys(
     }
   }
 }
-// The transpose of Pairs, stored at `pairs`, times something per query: a
-// result per key.
 __device__ __forceinline__ void times_queries(
     const S* pairs, const S* queries, int row, int column,
     float (*c)[2][4]) {
@@ -544,12 +487,10 @@ extern "C" __global__ void attention(
     const S* before, S* after, const float* gain, const float* gain_bias,
     const S* qkv, const float* qkv_bias, const S* mix, const float* mix_bias,
     const unsigned* masks, int rows) {
-  // Tiles read past the 24 tokens of a row (and drop what they read), so what
-  // follows `split` matters.
   __shared__ __align__(16) struct {
     Tokens split[3];
     Tokens attended;
-    Tokens normed;  // later what is added
+    Tokens normed;
   } room;
   Tokens (&split)[3] = room.split;
   Tokens &attended = room.attended, &normed = room.normed;
@@ -606,15 +547,11 @@ extern "C" __global__ void attention(
   }
 }
 
-// As feed_forward_backward.  With weight p and value v the score of (query i,
-// key j) has the gradient p (g_i v_j - g_i a_i), where g_i is the gradient of
-// i's result a_i; g_i a_i is the sum of p g_i v_j over the keys j.
 struct AttentionRoom {
   Tokens split[3], split_grad[3];
   Tokens normed, pull, attended;
-  Tokens push;  // the gradient of attended, later that of normed
+  Tokens push;
   S scratch[WARPS][TOKENS * SCRATCH];
-  // Tiles read past the 24 tokens of a row (and drop what they read).
   S margin[8 * D];
 };
 static_assert(sizeof(AttentionRoom) == ATTENTION_ROOM,
@@ -638,8 +575,6 @@ extern "C" __global__ void attention_backward(
   unsigned mix_back[4][2], qkv_back[3][4][2];
   EACH(k, 4) weights_backward(mix_back[k], mix, D, k * 16, warp * 8);
   EACH(p, 3) { EACH(k, 4) weights_backward(qkv_back[p][k], qkv, D, p * D + k * 16, warp * 8); }
-  // Of the 12 tiles of qkv's outputs a warp has one with all inputs and half
-  // of another; of mix's four one with half the inputs.
   float qkv_sum[8][4], half_sum[4][4], mix_sum[4][4];
   EACH(n, 8) clear_tile(qkv_sum[n]);
   EACH(n, 4) { clear_tile(half_sum[n]); clear_tile(mix_sum[n]); }
@@ -761,7 +696,6 @@ extern "C" __global__ void attention_backward(
     put_sums(qkv_grad + part + (2 * D + half_output) * D + half_input + n * 8, D, half_sum[n]);
     put_sums(mix_grad + part + mix_output * D + mix_input + n * 8, D, mix_sum[n]);
   }
-  // The biases of queries, keys and values: both rows' warps of a head.
   __syncthreads();
   float (*const sums)[D] = (float (*)[D])room.normed;
   EACH(p, 3) {

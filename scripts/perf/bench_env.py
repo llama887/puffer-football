@@ -1,11 +1,4 @@
-"""Single-core speed and trajectory check of one training match.
-
-Plays the training environment (22 entity-observation agents, 48 directions,
-factored actions) with random actions or a policy snapshot, and reports the
-time per match-step split into stepping and resetting.  `--save` keeps every
-observation, reward and end flag; `--compare` replays and reports the first
-difference, so a change meant to leave play untouched can be shown to.
-"""
+"""Single-core speed and trajectory check of one training match."""
 
 import argparse
 import ctypes
@@ -22,8 +15,6 @@ from gfootball import adr
 from gfootball.env import puffer_env
 from gfootball.env.puffer_env import FootballPufferEnv
 
-# Curriculum ranges of a trained run (seqadr rescue race_s0, epoch 13250),
-# for timing the play a trained policy produces.
 TRAINED = {
     'ball_distance': (0.05, 0.595), 'ball_lateral': (-0.2, 0.2),
     'blockers': (0.0, 3.0), 'fetch_distance': (0.03, 0.5),
@@ -122,7 +113,6 @@ def main():
       'tag': args.tag, 'steps': args.steps,
       'ms_per_step': round(stepping / args.steps * 1e3, 4),
       'step_only_ms': round(step_ms, 4),
-      # The median is steadier than the mean on a shared node.
       'step_p50_ms': round(float(np.median(step_times)) * 1e3, 4),
       'step_p10_ms': round(float(np.quantile(step_times, 0.1)) * 1e3, 4),
       'resets': resets[1],

@@ -32,7 +32,6 @@ def _policy(seed=0):
   policy = FootballPolicy(spaces, hidden_size=256, network='entity',
                           entity_width=64, carry_memory=True)
   with torch.no_grad():
-    # Fresh heads are nearly uniform, which would hide mistakes.
     for name, value in policy.named_parameters():
       if name.startswith('actor_'):
         value.mul_(30)
@@ -99,12 +98,10 @@ class MatchActorsTest(absltest.TestCase):
       wanted = torch.cat([torch.log_softmax(part, -1)
                           for part in policy.split_choices(scores.float())],
                          -1).numpy()
-      # Both sides round the encoder to bfloat16 in their own way.
       np.testing.assert_allclose(log_probabilities, wanted, atol=0.05)
       np.testing.assert_allclose(values, value.flatten().numpy(), atol=0.05)
       np.testing.assert_allclose(hidden.reshape(AGENTS, -1),
                                  state['lstm_h'].numpy(), atol=0.03)
-      # Go on from the same memory, so that rounding does not add up.
       hidden[:] = state['lstm_h'].numpy().reshape(-1)
       cell[:] = state['lstm_c'].numpy().reshape(-1)
       choices = actions // 10, 50 + actions % 10
@@ -114,7 +111,6 @@ class MatchActorsTest(absltest.TestCase):
       for choice in choices:
         np.add.at(drawn, choice, 1)
       expected += np.exp(log_probabilities).sum(0)
-    # 1320 draws each: within five standard deviations.
     self.assertLess(np.abs((drawn - expected) /
                            np.sqrt(expected + 1)).max(), 5)
 
@@ -158,7 +154,6 @@ class MatchActorsTest(absltest.TestCase):
             views = {name: value.copy() for name, value in
                      match_actors._block_views(
                          matches.blocks[block], matches.fields).items()}
-            # Which match played it: the one whose segment it continues.
             taken = [one for one in segments if one and np.array_equal(
                 one[-1]['bootstrap_values'], views['values'][:, 0])]
             (taken[0] if taken else

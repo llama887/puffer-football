@@ -38,15 +38,7 @@ def _aligned(size):
 
 
 class CpuPpo:
-  """Trains `policy` with `optimizer`'s Adam on `count` blocks at a time.
-
-  The policy's parameters and Adam's averages move into flat arrays that the
-  trainer works on: they stay what the policy and the optimizer hold, so
-  checkpoints and everything else that reads them need not know.
-  `epoch` has values, advantages, returns, weight (1 for steps the learner
-  played) and starts (steps whose memory starts from zero) of the segments
-  read last.
-  """
+  """Trains `policy` with `optimizer`'s Adam on `count` blocks at a time."""
 
   def __init__(self, policy, optimizer, fields, count, config, threads):
     shapes = dict(fields)
@@ -64,7 +56,6 @@ class CpuPpo:
     self._parameters, self._averages, self._squares = (
         _aligned(self.trainer.size()) for _ in range(3))
     named = dict(policy.named_parameters())
-    # Of every parameter: itself, and its averages in the flat arrays.
     self._places = []
     for name, offset, size in self.trainer.parameters():
       parameter = named.pop(name)
@@ -101,7 +92,6 @@ class CpuPpo:
             'values', 'advantages', 'returns', 'weight', 'starts')),
         self._sums, self._sums_of_squares)
     if played >= 2:
-      # RunningNormalizer.update; the sums are of what differs from the mean.
       delta = self._sums / played
       variance = self._sums_of_squares / played - delta ** 2
       count = float(normalizer.count)

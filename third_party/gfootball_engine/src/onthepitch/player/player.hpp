@@ -42,22 +42,15 @@ struct TacticalPlayerSituation {
   }
 };
 
-// Finds out when players get to the ball, by following it ahead of time: in
-// strides as long as it needs to come near, then in steps of 10 ms.  Up to 16
-// players are looked after at once, each at his own pace.
 class BallSearch {
  public:
   static constexpr int capacity = 16;
   static constexpr unsigned int never = -1;
 
-  // The next player looks for the ball from start_ms on.  `precise` decides up
-  // to what distance his run is worked out in detail.
   void Add(const Vector3 &position, const Vector3 &movement, float maxVelocity,
            bool precise, unsigned int start_ms);
   void Run(const Ball &ball);
 
-  // Where the player added as number `number` gets to the ball, usually and at
-  // the very best (never: not within ballPredictionSize_ms).
   unsigned int GetUsual_ms(int number) const { return usual_ms[number]; }
   unsigned int GetOptimistic_ms(int number) const { return optimistic_ms[number]; }
 
@@ -123,7 +116,6 @@ class Player : public PlayerBase {
 
     float GetAverageVelocity(float timePeriod_sec); // is reset on ResetSituation() calls
 
-    // Joins a search for the ball, whose results UpdatePossessionStats needs.
     void LookForBall(BallSearch &search);
     void UpdatePossessionStats(const BallSearch &search, int number);
 
@@ -156,7 +148,6 @@ class Player : public PlayerBase {
 
     void ProcessState(EnvState* state);
   protected:
-    // Plays a pass or a shot and has already hit the ball.
     bool KicksBall();
     void _CalculateTacticalSituation();
 

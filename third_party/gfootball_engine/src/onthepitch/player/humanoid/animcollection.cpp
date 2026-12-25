@@ -48,7 +48,6 @@ AnimCollection::AnimCollection() {
   maxIncomingBallDirectionDeviation = 0.25f * pi;
   maxOutgoingBallDirectionDeviation = 0.25f * pi;
 
-
   // quadrants denote the quantized outgoing movement - there are only certain possibilities:
   // idle - dribble - walk - run, in combination with angles: 0 - 20 - 45 - 90 - 135 - 180 (and their negatives, where applicable)
   // so every anim falls into one of these quadrants.
@@ -258,7 +257,6 @@ void GenerateAutoAnims(const std::vector<Animation *> &templates,
 
             Vector3 movementChangeMPS = (outgoingMovement - anim1->GetIncomingMovement()) * (100.0f / frameCount);
 
-
             // COLLECT KEYFRAMES FOR THIS NODEANIM
 
             std::list<int> keyFrames; // frames at which one of the two anims has a keyframe
@@ -281,7 +279,6 @@ void GenerateAutoAnims(const std::vector<Animation *> &templates,
             }
             keyFrames.sort();
             keyFrames.unique(); // delete duplicates
-
 
             // ITERATE AND INTERPOLATE KEYFRAMES
 
@@ -388,14 +385,12 @@ void AnimCollection::Load() {
   NodeMap nodeMap;
   FillNodeMap(playerNode, nodeMap);
 
-
   // base anim with default angles - all anims' joints will be inversely rotated by the joints in this anim. this way, the fullbody mesh doesn't need to have 0 degree angles
 
 /*
   Animation *baseAnim = new Animation();
   baseAnim->Load("media/animations/base.anim.util");
 */
-
 
   // auto generated anims
 
@@ -623,7 +618,6 @@ void AnimCollection::_PrepareTraits() {
       t.movements.push_back(CalculateMovementAtFrame(positions, frame, 1));
     }
 
-    // The last two frames may change speed abruptly, see CalculatePhysicsVector.
     t.touchBounded = t.touches.size() == 1 && t.touches[0].first >= 0 &&
                      t.touches[0].first + 2 < anim->GetFrameCount();
     if (t.touchBounded) {
@@ -649,8 +643,6 @@ void AnimCollection::_PrepareTraits() {
   }
 }
 
-// Makes a crude selection to later refine. Every condition is a plain filter,
-// so the cheap ones go first and the ones that need angles last.
 bool AnimCollection::GetKind(const CrudeSelectionQuery &query, Kind &kind) {
   const VariableCache &properties = query.properties;
   if (!properties.incoming_special_state().empty() ||
@@ -709,7 +701,6 @@ void AnimCollection::SelectByKind(DataSet &dataSet,
   if (byBodyDirection) {
     maxIncomingBodyAngle = fabs(FixAngle(query.incomingBodyDirection.GetAngle2D())) + marginRadians;
     maxBodyAngle = query.incomingBodyDirection_Strict ? float(marginRadians) : float(0.5f * pi + marginRadians);
-    // idle anims: allow only same angle (which is moving anims with 0 outgoing body angle. since @ idle, that will become their only angle)
     allowIdle = !(fabs(Vector3(0, -1, 0).GetAngle2D(query.incomingBodyDirection)) >
                   (query.incomingBodyDirection_Strict ? float(marginRadians) : float(0.25f * pi + marginRadians)));
   }
@@ -1114,7 +1105,6 @@ void AnimCollection::_PrepareAnim(
 
   int touchFrame = AddExtraTouches(animation, playerNode, bodyParts, nodeMap);
   animation->SetVariable("touchframe", int_to_str(touchFrame));
-
 
   // assign the animation its rightful quadrant
 
