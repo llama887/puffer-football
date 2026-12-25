@@ -55,7 +55,6 @@ enum e_DefString {
   e_DefString_Size = 21
 };
 
-
 e_FunctionType StringToFunctionType(e_DefString fun);
 
   struct KeyFrame {
@@ -241,7 +240,6 @@ e_FunctionType StringToFunctionType(e_DefString fun);
 
   typedef std::vector<MovementHistoryEntry> MovementHistory;
 
-
   // usage
   //
   // rules:
@@ -278,6 +276,10 @@ e_FunctionType StringToFunctionType(e_DefString fun);
       } else if (key == "incoming_special_state") { DO_VALIDATION;
         _incoming_special_state = value;
       }
+    }
+
+    void set_incoming_special_state(const std::string &value) {
+      _incoming_special_state = value;
     }
 
     void set_specialvar1(float v) { DO_VALIDATION;
@@ -358,6 +360,10 @@ e_FunctionType StringToFunctionType(e_DefString fun);
                  MovementHistory *movementHistory = 0, int timeDiff_ms = 10,
                  bool noPos = false, bool updateSpatial = true);
 
+      void SamplePose(int frame, const Vector3 &basePos, radian baseRot,
+                      bool noPos, Quaternion *rotations,
+                      Vector3 &rootPosition) const;
+
       // returns end position - start position
       Vector3 GetTranslation() const;
       Vector3 GetIncomingMovement() const;
@@ -393,7 +399,7 @@ e_FunctionType StringToFunctionType(e_DefString fun);
       std::vector<NodeAnimation *> &GetNodeAnimations() { DO_VALIDATION;
         return nodeAnimations;
       }
-      mutable float order_float = 0;
+      int collectionIndex = 0;
       void ProcessState(EnvState* state);
 
     protected:

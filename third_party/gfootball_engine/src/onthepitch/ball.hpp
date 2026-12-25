@@ -52,10 +52,20 @@ class Ball {
       if (index >= ballPredictionSize_ms) index = ballPredictionSize_ms - 10;
       index = index / 10;
       if (index < 0) index = 0;
-      return predictions[index];
+      index += predictionBase;
+      if (index >= predictionCount) ExtendPredictions(index + 1);
+      Vector3 result = predictions[index];
+      if (predictionsFlipped) result.Mirror();
+      return result;
     }
 
-    void GetPredictionArray(std::vector<Vector3> &target);
+    const Vector3 *GetPredictions(bool &mirrored) const {
+      ExtendPredictions(predictionBase + ballPredictionSize_ms / 10);
+      mirrored = predictionsFlipped;
+      return predictions + predictionBase;
+    }
+
+    bool GetPredictionArray(std::vector<Vector3> &target);
     Vector3 GetMovement();
     Vector3 GetRotation();
     void Touch(const Vector3 &target);
@@ -78,11 +88,34 @@ class Ball {
     Vector3 momentum;
     Quaternion rotation_ms;
 
-    Vector3 predictions[ballPredictionSize_ms / 10 + cachedPredictions + 1];
+    struct Flight {
+      Vector3 position;
+      Vector3 momentum;
+      Quaternion rotation_ms;
+    };
+    template <bool first>
+    void Step(Flight &flight, Quaternion *orientation);
+    void ExtendPredictions(int count) const;
+    void Normalize();
+    static constexpr int historyCapacity = ballHistorySize + 1;
+    const Vector3 &HistoryFromEnd(int age) const {
+      return ballPosHistory[(historyEnd + historyCapacity - 1 - age) % historyCapacity];
+    }
+
+    static constexpr int predictionCapacity =
+        ballPredictionSize_ms / 10 + cachedPredictions + 1;
+    mutable Vector3 predictions[predictionCapacity];
+    mutable int predictionCount = 0;
+    mutable Flight predictionTail;
+    int predictionBase = 0;
+    bool predictionsFlipped = false;
     int valid_predictions = 0;
     Quaternion orientPrediction;
 
-    std::list<Vector3> ballPosHistory;
+    Vector3 ballPosHistory[historyCapacity];
+    int historyEnd = 0;
+    int historySize = 0;
+    bool historyFlipped = false;
 
     Vector3 positionBuffer;
     Quaternion orientationBuffer;

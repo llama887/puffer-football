@@ -48,6 +48,8 @@ class MentalImage {
   float maxMovementDeviation = walkVelocity;
   bool ballPredictions_mirrored = false;
  private:
+  bool teamFlipped[2] = {false, false};
+  bool ballPredictionsFlipped = false;
   Match *match = nullptr;
 };
 

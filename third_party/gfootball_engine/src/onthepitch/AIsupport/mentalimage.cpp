@@ -48,23 +48,24 @@ MentalImage::MentalImage(Match* match)
 }
 
 void MentalImage::Mirror(bool team_0, bool team_1, bool ball) {
-  for (auto& i : players) {
-    if (i.player->GetTeamID() == 0 ? team_0 : team_1) {
-      i.Mirror();
-    }
-  }
-  if (ball) {
-    ballPredictions_mirrored = !ballPredictions_mirrored;
-    for (auto& i : ballPredictions) {
-      i.Mirror();
-    }
-  }
+  teamFlipped[0] ^= team_0;
+  teamFlipped[1] ^= team_1;
+  ballPredictions_mirrored ^= ball;
+  ballPredictionsFlipped ^= ball;
 }
 
 int MentalImage::GetTimeStampNeg_ms() const { return match->GetActualTime_ms() - timeStamp_ms; }
 
 void MentalImage::ProcessState(EnvState* state, Match* match) {
   this->match = match;
+  for (auto& p : players) {
+    if (teamFlipped[p.player->GetTeamID() == 0 ? 0 : 1]) p.Mirror();
+  }
+  teamFlipped[0] = teamFlipped[1] = false;
+  if (ballPredictionsFlipped) {
+    for (auto& b : ballPredictions) b.Mirror();
+  }
+  ballPredictionsFlipped = false;
   state->process(timeStamp_ms);
   state->process(maxDistanceDeviation);
   state->process(maxMovementDeviation);
@@ -96,8 +97,9 @@ PlayerImage MentalImage::GetPlayerImage(PlayerBase* p) const {
     if (player.player == p) {
       DO_VALIDATION;
       PlayerImage newImage = player;
-      Vector3 extrapolation = player.movement * GetTimeStampNeg_ms() * 0.001f;
-      newImage.position = player.position + extrapolation;
+      if (teamFlipped[newImage.player->GetTeamID() == 0 ? 0 : 1]) newImage.Mirror();
+      Vector3 extrapolation = newImage.movement * GetTimeStampNeg_ms() * 0.001f;
+      newImage.position = newImage.position + extrapolation;
       newImage.position = newImage.position.EnforceMaximumDeviation(newImage.player->GetPosition(), maxDistanceDeviation);
       newImage.movement = newImage.movement.EnforceMaximumDeviation(newImage.player->GetMovement(), maxMovementDeviation);
       return newImage;
@@ -105,16 +107,21 @@ PlayerImage MentalImage::GetPlayerImage(PlayerBase* p) const {
   }
 
   // failsafe
-  return players[0];
+  PlayerImage first = players[0];
+  if (teamFlipped[first.player->GetTeamID() == 0 ? 0 : 1]) first.Mirror();
+  return first;
 }
 
 std::vector<PlayerImagePosition> MentalImage::GetTeamPlayerImages(int teamID) const {
   std::vector<PlayerImagePosition> result;
   result.reserve(11);
-  for (auto& player : players) {
+  const bool flipped = teamFlipped[teamID == 0 ? 0 : 1];
+  for (auto& stored : players) {
     DO_VALIDATION;
-    if (player.player->IsActive() && player.player->GetTeamID() == teamID) {
+    if (stored.player->IsActive() && stored.player->GetTeamID() == teamID) {
       DO_VALIDATION;
+      PlayerImage player = stored;
+      if (flipped) player.Mirror();
       Vector3 extrapolation = player.movement * GetTimeStampNeg_ms() * 0.001f;
       Vector3 position = player.position + extrapolation;
       position = position.EnforceMaximumDeviation(player.player->GetPosition(), maxDistanceDeviation);
@@ -127,7 +134,7 @@ std::vector<PlayerImagePosition> MentalImage::GetTeamPlayerImages(int teamID) co
 
 void MentalImage::UpdateBallPredictions() {
   DO_VALIDATION;
-  match->GetBall()->GetPredictionArray(ballPredictions);
+  ballPredictionsFlipped = match->GetBall()->GetPredictionArray(ballPredictions);
 }
 
 Vector3 MentalImage::GetBallPrediction(int time_ms) const {
@@ -138,6 +145,7 @@ Vector3 MentalImage::GetBallPrediction(int time_ms) const {
   if (index < 0) index = 0;
 
   Vector3 mentalResult = ballPredictions[index];
+  if (ballPredictionsFlipped) mentalResult.Mirror();
   Vector3 realResult = match->GetBall()->Predict(time_ms);
 
   // let there be a maximum difference between the two. why?

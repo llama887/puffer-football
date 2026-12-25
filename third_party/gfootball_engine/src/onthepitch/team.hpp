@@ -119,6 +119,7 @@ class Team {
     void RelaxFatigue(float howMuch);
 
     void Process();
+    void CommitPoses();
     void PreparePutBuffers();
     void FetchPutBuffers();
     void Put(bool mirror);
@@ -150,7 +151,6 @@ class Team {
     std::vector<Player*> players;
 
     boost::intrusive_ptr<Node> teamNode;
-    boost::intrusive_ptr<Node> playerNode;
 
     std::vector<std::unique_ptr<HumanGamer>> humanGamers;
 

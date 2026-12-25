@@ -246,10 +246,65 @@ The throughput-related ones (defaults in brackets):
 |---|---|
 | `ENVS_PER_WORKER` [1] | matches stepped by each worker process |
 | `GRAPH_UPDATE` [1] | capture one whole-rollout PPO step (forward, loss, backward, clip, Adam) as a CUDA graph per rollout and replay it `UPDATE_EPOCHS` times |
-| `GRAPH_ACTOR` [1] | replay the acting forward and sampling as one CUDA graph |
+| `GRAPH_ACTOR` [1] | replay the acting forward and sampling as one CUDA graph (when the trainer acts for the matches) |
 | `OVERLAP_COLLECTION` [1] | keep the environments stepping while the update runs (data at most one update stale; the stored log-prob keeps PPO's ratio exact) |
 | `COMPILE` [0] | `torch.compile` the BPTT forward; redundant with the graphed update |
 | `GPU_FILLER` [1] | keep reported GPU utilization up with a single-block spin kernel on a side stream |
+| `ACTING_LAG` [0.6] | share of an epoch's steps that the policy before the current one played (0 to below 1), by matches that act for themselves |
+
+##### What runs where
+
+| Part | With a GPU (default) | `--device cpu` |
+|---|---|---|
+| Matches | CPU | CPU |
+| Choosing actions | CPU, in each match's own process | same |
+| PPO gradients and Adam | GPU, hand-written kernels in one CUDA graph | CPU, `entity_trainer.cpp` |
+
+Matches choose their own actions (`--worker-actors`,
+`gfootball/env/match_actors.py`) so that none waits for a round trip to the
+GPU at every step.  This needs the entity transformer of width 64, factored
+actions and a CPU with AMX; otherwise the trainer acts for all matches on its
+device, as with `--no-worker-actors`.  Training without a GPU needs AMX too;
+PyTorch takes 11 to 18 times as long for the same update.  Give every
+trainer cores of its own: two of its threads on one core halve its speed.
+
+Trained samples per second with the entity transformer, LSTM 256, 2 update
+epochs of 4 minibatches and 20% probes:
+
+| Setup | Before | Now |
+|---|---|---|
+| One trainer, one L40S + 48 CPUs | 58k | 955k |
+| Four trainers sharing one L40S + 48 CPUs, total | 93k | 939k |
+| One trainer, 24 CPUs, no GPU | 3.4k-3.7k | about 150k |
+
+The GPU rows are `scripts/perf/bench_train.sh`; the CPU row is real runs.
+They use an engine built with `scripts/perf/build_engine.sh` for AVX-512 and
+from a profile of played matches (`SNAPSHOT`); the plain CMake build runs on
+any x86-64 CPU and is slower.
+
+##### What keeps it correct and fast
+
+Rules are checks here, not comments: `scripts/checks/comments.py` fails on a
+comment in the fast trainer's files, and on more comment lines than there are
+now in any other file.
+
+| What must stay true | What checks it |
+|---|---|
+| No match acts with half-written weights | `scripts/checks/model/Weights.tla` |
+| An epoch is one segment of every match, as old as `--acting-lag` says, and nothing overwrites it while it is read | `Segments.tla`, `match_actors_test.py`, `ppo_kernels_test.py` |
+| The CPU trainer's threads do every job once and never sleep through one | `Meeting.tla`, `Schedule.tla` |
+| Hand-written networks and gradients are PyTorch's | `ppo_kernels_test.py` (GPU), `cpu_ppo_test.py`, `match_actors_test.py` |
+| The engine's shortcuts choose what the full calculation chooses | an engine built with `-DGFOOTBALL_CHECK=ON` does both and stops where they differ |
+| Nothing waits for the GPU, allocates or sleeps where it runs all the time | `scripts/checks/hot_paths.py` |
+| The hand-written networks stay well ahead of PyTorch | `scripts/checks/speed_budget.py` |
+
+`bash scripts/checks/run.sh` runs the lints and the models in about a minute
+(it needs g++, Java 11 and Python 3) and so does every pull request.  The
+tests, the checking engine and the speed budget need the engine, an AMX CPU or
+a GPU, so they are run by hand.
+
+The older measurements below are of simple115 with the MLP, for which the
+trainer still acts.
 
 Steady-state trained samples per second, one L40S + 48 CPUs, simple115 with
 the MLP (`--benchmark-epochs`, evaluation excluded; measured before ADR, on

@@ -1,6 +1,6 @@
 """PufferLib-native interface for headless 22-player self-play."""
 
-from functools import partial
+import functools
 import multiprocessing
 import os
 
@@ -15,6 +15,8 @@ from gfootball import adr
 from gfootball.env import defence
 from gfootball.env import episode_outcome
 from gfootball.env import kick_hold
+from gfootball.env import match_actors
+from gfootball.env import match_workers
 from gfootball.env import entity_observation
 from gfootball.env import football_action_set
 from gfootball.env import observation_rotation
@@ -253,6 +255,9 @@ PROBE_OPPONENTS = ('range', 'newest', 'oldest')
 _POOL_CACHE_SIZE = 8
 
 
+_ALL_ACTIVE = b'\x01' * 22
+
+
 def press_engine_directions(engine, directions):
   """Press each agent's direction (an engine action index; 0 presses
   nothing) on a gfootball `engine` ahead of its next step(), so a factored
@@ -269,19 +274,47 @@ def press_engine_directions(engine, directions):
   round for the right team.
   """
   football = engine.unwrapped
-  action_set = football_action_set.get_action_set(football._config)
-  for row in np.flatnonzero(directions):
-    code = int(directions[row])
-    if code >= kick_hold.ANGLE_CODES:
-      action = football_action_set.direction_angle_action(
-          kick_hold.angle_code_turns(code) + (0.5 if row >= 11 else 0.0))
-    else:
-      action = action_set[code]
-      if row >= 11:
-        action = observation_rotation.flip_single_action(action,
-                                                         football._config)
-      action = action._backend_action
-    football._env._env.perform_action(action, bool(row < 11), int(row % 11))
+  football.press(engine_codes(directions, football._config['action_set'],
+                              idle=-1))
+
+
+@functools.lru_cache(maxsize=None)
+def _engine_code_table(action_set):
+  """The engine's code for each action index of `action_set`, then for each
+  angle code (kick_hold.ANGLE_CODES on): a row for the left team and one for
+  the right team, whose directions are turned half way round."""
+  actions = football_action_set.action_set_dict[action_set]
+  codes = kick_hold.ANGLE_CODES + kick_hold.ANGLE_GRID
+  table = np.full((2, codes), -1, dtype=np.int32)
+  config = {'action_set': action_set}
+  for index, action in enumerate(actions):
+    flipped = observation_rotation.flip_single_action(action, config)
+    table[:, index] = int(action._backend_action), int(flipped._backend_action)
+  if football_action_set.DIRECTION_ANGLES_SUPPORTED:
+    for code in range(kick_hold.ANGLE_CODES, codes):
+      turns = kick_hold.angle_code_turns(code)
+      table[:, code] = [
+          football_action_set.direction_angle_action(turns + turned)
+          for turned in (0.0, 0.5)]
+  return table
+
+
+@functools.lru_cache(maxsize=None)
+def _agent_code_table(action_set, idle):
+  """_engine_code_table in one row, with where each agent's part starts;
+  `idle` replaces the codes of action 0."""
+  table = _engine_code_table(action_set).copy()
+  if idle is not None:
+    table[:, 0] = idle
+  return table.reshape(-1), np.repeat((0, table.shape[1]), 11)
+
+
+def engine_codes(actions, action_set, idle=None):
+  """The engine's action code for each agent's action index (or angle code),
+  the left team's 11 agents first, then in a self-play engine the right
+  team's: an int32 array.  `idle` is sent for action 0 instead of its code."""
+  table, starts = _agent_code_table(action_set, idle)
+  return table[starts[:len(actions)] + actions]
 
 
 def opponent_file(index):
@@ -644,13 +677,6 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     self._defence_potential = 0.0
     self._shaping_return = np.zeros(2, dtype=np.float32)
 
-  @staticmethod
-  def _ball_advance(raw_observations, attacking_left):
-    """Ball x in [-1, 1], signed so +1 is the goal being attacked."""
-    frame = np.asarray(raw_observations, dtype=np.float32).reshape(
-        22, -1)[0, -115:]
-    return float(frame[88] if attacking_left else -frame[88])
-
   def _set_potentials(self, raw_observations):
     """Initialise both teams' combined potentials from the new episode."""
     self._attack_potential, self._defence_potential = self._potentials(
@@ -669,9 +695,9 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     The player terms are weighted by settled_ball_weight of the observed
     ball speed (91:93), which is also part of the state.
     """
-    frame = np.asarray(raw_observations, dtype=np.float32).reshape(
-        22, -1)[0, -115:]
-    advance = self._ball_advance(raw_observations, self._attacking_left)
+    frame = self._frames(raw_observations)[0, -115:]
+    # Ball x in [-1, 1], signed so +1 is the goal being attacked.
+    advance = float(frame[88] if self._attacking_left else -frame[88])
     ball = ball_potential(advance, frame[89], self._ball_potential_scale,
                           goal=self._pitch[0])
     weight = settled_ball_weight(
@@ -1023,34 +1049,67 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     return info
 
   def _from_engine(self, observations):
-    """simple115v2 frames of what the engine returned, for this env's own use.
+    """What the engine returned, for all 22 agents: simple115v2 frames, or in
+    entity mode raw per-agent views, which are also kept in _raw_views.
 
-    Shaping, possession and ball-advance bookkeeping read simple115v2 frames
-    in every mode.  In entity mode the engine returns raw per-agent views;
-    they are kept for _write_observations and converted here exactly as
-    the simple115v2 wrapper would.  The bot engine returns the left team's
-    11 only; they are repeated to stand in for the bot's 11, whose rows are
-    hidden and never read (each team's rows come from its own views).
+    The bot engine returns the left team's 11 only; they are repeated to
+    stand in for the bot's 11, whose rows are hidden and never read (each
+    team's rows come from its own views).
     """
     if self._bot_episode:
       observations = (list(observations) * 2
                       if self._observation == 'entities' else
                       np.concatenate([observations, observations]))
-    if self._observation != 'entities':
-      return observations
-    self._raw_views = observations
-    return wrappers.Simple115StateWrapper.convert_observation(
-        observations, True)
+    if self._observation == 'entities':
+      self._raw_views = observations
+    return observations
+
+  def _frames(self, observations):
+    """_from_engine's result as the agents' simple115v2 frames, which
+    shaping and simple115 snapshots read in every mode."""
+    if self._observation == 'entities':
+      observations = wrappers.Simple115StateWrapper.convert_observation(
+          observations, True)
+    return np.asarray(observations, dtype=np.float32).reshape(
+        len(observations), -1)
+
+  def _step_engine(self, directions, actions):
+    """Play one step: each agent's direction (0: none), then its action.
+    Returns (_from_engine's observations, score reward, done)."""
+    if self._bot_episode:
+      # The bot engine takes the left team's 11 actions only.
+      directions, actions = directions[:11], actions[:11]
+    if np.count_nonzero(directions):
+      press_engine_directions(self._engine, directions)
+    if self._observation == 'entities':
+      football = self._engine.unwrapped
+      score_reward, done = football.step_codes(
+          engine_codes(actions, football._config['action_set']))
+      observations = football.agent_views()
+    else:
+      observations, _, done, info = self._engine.step(actions)
+      score_reward = info['score_reward']
+    return self._from_engine(observations), score_reward, done
+
+  def _ball_advance_and_owner(self, observations):
+    """The ball's x and the team that owns it (-1: none), from the left
+    team's side."""
+    if self._observation == 'entities':
+      view = self._raw_views[0]
+      return float(view['ball'][0]), int(view['ball_owned_team'])
+    # simple115v2: 88 is ball x, 94:97 is a none/left/right ownership one-hot.
+    frame = self._frames(observations)[0, -115:]
+    return float(frame[88]), int(np.argmax(frame[94:97])) - 1
 
   def _write_observations(self, observations):
     """Fill the agent rows the trainer reads, then hide inactive agents.
 
     `observations` are simple115v2 frames (made egocentric and sorted here);
-    in entity mode the rows come from the raw views kept by _from_engine.
+    in entity mode the engine writes the rows of its latest state.
     """
     if self._observation == 'entities':
-      entity_observation.build(
-          self._raw_views, self._sticky, out=self.observations,
+      entity_observation.write(
+          self._engine.unwrapped.match_state, self._sticky, self.observations,
           pitch_scale=None if self._pitch_scale is None else self._pitch)
     else:
       observations = np.asarray(observations, dtype=np.float32)
@@ -1066,16 +1125,15 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       defending = self._defending_rows()
       self._defence_actions = self._episode_defence.act(
           self.observations[defending],
-          np.asarray(observations, dtype=np.float32).reshape(
-              self.num_agents, -1)[defending])
+          lambda: self._frames(observations)[defending])
     if self._episode_attack is not None:
       # Historical pool attack reads its rows before they are hidden below.
       attacking = self._attacking_rows()
       self._attack_actions = self._episode_attack.act(
           self.observations[attacking],
-          np.asarray(observations, dtype=np.float32).reshape(
-              self.num_agents, -1)[attacking])
-    self.observations[~self._active_mask] = 0
+          lambda: self._frames(observations)[attacking])
+    if self._active_mask.tobytes() != _ALL_ACTIVE:
+      self.observations[~self._active_mask] = 0
 
   def reset(self, seed=None):
     if seed is not None:
@@ -1119,11 +1177,13 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     # Each row's direction to press first (a factored action's; idle
     # otherwise) and the flat action sent after it.
     directions, actions = self._layout.split(self._step_actions)
-    actions[~episode_active_mask] = 0
-    directions[~episode_active_mask] = 0
+    if episode_active_mask.tobytes() != _ALL_ACTIVE:
+      actions[~episode_active_mask] = 0
+      directions[~episode_active_mask] = 0
     # A held kick keeps the held direction too.
     held = self._kick_hold.apply(actions, controlled=episode_active_mask)
-    directions[held] = 0
+    if kick_hold.any_true(held):
+      directions[held] = 0
     warmup = self._warmup_actions is not None
     if self._episode_defence is not None:
       # Read with the defence's own layout and kick holds (it may have been
@@ -1156,35 +1216,29 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       directions[self._keeper_row] = 0
       self._keeper_waited += 1
     if self._observation == 'entities':
-      entity_observation.press_buttons(self._sticky, directions)
-      entity_observation.press_buttons(self._sticky, actions)
-    if directions.any():
-      press_engine_directions(
-          self._engine, directions[:11] if self._bot_episode else directions)
+      entity_observation.press_buttons(self._sticky, directions, actions)
     if self._fetch_reward:
       self._record_fetch_behaviour(np.where(directions > 0, directions, actions))
-    # The bot engine takes the left team's 11 actions only.
-    observations, _, done, info = self._engine.step(
-        actions[:11] if self._bot_episode else actions)
-    observations = self._from_engine(observations)
+    observations, score_reward, done = self._step_engine(directions, actions)
     if (self._keeper_row is not None and
         self._outfield_touched(self._raw_views[0])):
       # An outfield player has the ball: the keeper plays from the next
       # step (and its row is visible from this observation).
       self._keeper_row = None
       self._set_active_players()
-    rewards = centralized_score_rewards(
-        info['score_reward'], episode_active_mask, out=self._step_rewards)
-    for team, team_slice in enumerate((slice(0, 11), slice(11, 22))):
-      team_active = episode_active_mask[team_slice]
-      if team_active.any():
-        self._episode_return[team] += rewards[team_slice][team_active].mean()
+    if score_reward:
+      rewards = centralized_score_rewards(
+          score_reward, episode_active_mask, out=self._step_rewards)
+      for team, team_slice in enumerate((slice(0, 11), slice(11, 22))):
+        team_active = episode_active_mask[team_slice]
+        if team_active.any():
+          self._episode_return[team] += rewards[team_slice][team_active].mean()
+    else:
+      rewards = self._step_rewards
+      rewards.fill(0)
     self._episode_length += 1
-    frame = np.asarray(observations, dtype=np.float32).reshape(
-        self.num_agents, -1)[0, -115:]
-    # simple115v2: 88 is ball x, 94:97 is a none/left/right ownership one-hot.
-    owner = int(np.argmax(frame[94:97]))
-    attacking_owner = 1 if self._attacking_left else 2
+    ball_x, owner = self._ball_advance_and_owner(observations)
+    attacking_owner = 0 if self._attacking_left else 1
     if owner == attacking_owner:
       self._possession_steps += 1
     touched = bool(self._fetch_reward) and owner == attacking_owner
@@ -1192,8 +1246,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
       done = bool(done) or touched
       rewards = self._fetch_rewards(touched, done)
     # +1 means the ball is on the goal being attacked, -1 the other end.
-    advance = float(frame[88] if self._attacking_left else -frame[88])
-    self._advance_sum += advance
+    self._advance_sum += ball_x if self._attacking_left else -ball_x
     if self._ball_potential_scale or self._player_potential_scale:
       # Shape each side from its own combined state potential. The terminal
       # state has zero potential even on timeout or a conceded goal, so the
@@ -1227,7 +1280,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
     if done and self._penalty_value:
       # A penalty awarded to the attack ends the episode before it is
       # taken: worth penalty_value of a goal, zero-sum like the score.
-      attack_reward = info['score_reward'] * (
+      attack_reward = score_reward * (
           1.0 if self._attacking_left else -1.0)
       if self._outcome.ending(self._outcome_view(observations),
                               attack_reward) == 'penalty_attack':
@@ -1261,12 +1314,12 @@ class FootballPufferEnv(pufferlib.PufferEnv):
           'right_episode_return': float(self._episode_return[1]),
           'attacking_shaping_return': float(
               self._shaping_return[0 if self._attacking_left else 1]),
-          'score_reward': float(info['score_reward']),
+          'score_reward': float(score_reward),
       })
       # First owner, loose-ball recoveries and how the episode ended.
       infos[0].update(self._outcome.finish(
           self._outcome_view(observations),
-          info['score_reward'] * (1.0 if self._attacking_left else -1.0)))
+          score_reward * (1.0 if self._attacking_left else -1.0)))
       if self._touch_scale is not None:
         infos[0]['touches'] = float(self._touches)
       if self._penalty_value:
@@ -1312,7 +1365,7 @@ class FootballPufferEnv(pufferlib.PufferEnv):
 
 def make_vector_env(num_envs=None, num_workers=None, batch_size=None,
                     reserved_cpus=2, seed=0, envs_per_worker=1,
-                    async_batch_workers=None, **env_kwargs):
+                    async_batch_workers=None, actors=None, **env_kwargs):
   """Create headless matches across PufferLib multiprocessing workers.
 
   Two independent ways to stop a GRF reset (far dearer than a step) from
@@ -1321,10 +1374,13 @@ def make_vector_env(num_envs=None, num_workers=None, batch_size=None,
   ``envs_per_worker`` above 1 has each worker hold several matches, so a
   worker keeps stepping its other matches while one resets.
 
-  ``async_batch_workers`` switches PufferLib to its fully asynchronous path:
-  every recv() returns whichever that many workers finished first, in any
-  order, so a worker stuck in a reset delays nobody else.  The caller must
-  then track agents by the ids recv() returns.
+  ``async_batch_workers`` runs the matches asynchronously (MatchWorkers):
+  every recv() returns that many workers' worth of whichever matches
+  finished first, in any order, so a match stuck in a reset delays nobody
+  else.  The caller must then track agents by the ids recv() returns.
+
+  ``actors`` has every match act for itself (match_actors.MatchActors, whose
+  network, horizon and carry_memory it holds), one process per match.
   """
   if num_workers is None:
     available_cpus = (len(psutil.Process().cpu_affinity())
@@ -1338,23 +1394,25 @@ def make_vector_env(num_envs=None, num_workers=None, batch_size=None,
     raise ValueError('num_envs must be a multiple of num_workers')
   if batch_size % envs_per_worker:
     raise ValueError('batch_size must be a multiple of envs_per_worker')
+  if actors is not None:
+    return match_actors.MatchActors(
+        functools.partial(FootballPufferEnv, **env_kwargs), num_envs,
+        seed=seed, **actors)
   is_async = async_batch_workers is not None
   if is_async:
     if not 0 < async_batch_workers < num_workers:
       raise ValueError('async_batch_workers must be between 1 and '
                        'num_workers - 1')
-    batch_size = async_batch_workers * (num_envs // num_workers)
+    return match_workers.MatchWorkers(
+        functools.partial(FootballPufferEnv, **env_kwargs), num_envs=num_envs,
+        num_workers=num_workers,
+        batch_size=async_batch_workers * (num_envs // num_workers), seed=seed)
   vecenv = pufferlib.vector.make(
-      partial(FootballPufferEnv, **env_kwargs),
+      functools.partial(FootballPufferEnv, **env_kwargs),
       backend=pufferlib.vector.Multiprocessing,
       num_envs=num_envs,
       num_workers=num_workers,
       batch_size=batch_size,
-      zero_copy=not is_async,
       seed=seed)
-  if is_async:
-    # recv() reads these per call; make() does not accept sync_traj.
-    vecenv.zero_copy = False
-    vecenv.sync_traj = False
-  vecenv.is_async = is_async
+  vecenv.is_async = False
   return vecenv

@@ -16,6 +16,10 @@
 // i do not offer support, so don't ask. to be used for inspiration :)
 
 #include "animcollection.hpp"
+#include "../../shortcuts.hpp"
+
+#include <algorithm>
+#include <iterator>
 
 #include <cmath>
 
@@ -43,7 +47,6 @@ AnimCollection::AnimCollection() {
   DO_VALIDATION;
   maxIncomingBallDirectionDeviation = 0.25f * pi;
   maxOutgoingBallDirectionDeviation = 0.25f * pi;
-
 
   // quadrants denote the quantized outgoing movement - there are only certain possibilities:
   // idle - dribble - walk - run, in combination with angles: 0 - 20 - 45 - 90 - 135 - 180 (and their negatives, where applicable)
@@ -108,6 +111,7 @@ void AnimCollection::Clear() {
     animIter++;
   }
   animations.clear();
+  selectionByKind.clear();
 }
 
 radian GetAngle(int directionID) {
@@ -253,7 +257,6 @@ void GenerateAutoAnims(const std::vector<Animation *> &templates,
 
             Vector3 movementChangeMPS = (outgoingMovement - anim1->GetIncomingMovement()) * (100.0f / frameCount);
 
-
             // COLLECT KEYFRAMES FOR THIS NODEANIM
 
             std::list<int> keyFrames; // frames at which one of the two anims has a keyframe
@@ -276,7 +279,6 @@ void GenerateAutoAnims(const std::vector<Animation *> &templates,
             }
             keyFrames.sort();
             keyFrames.unique(); // delete duplicates
-
 
             // ITERATE AND INTERPOLATE KEYFRAMES
 
@@ -383,14 +385,12 @@ void AnimCollection::Load() {
   NodeMap nodeMap;
   FillNodeMap(playerNode, nodeMap);
 
-
   // base anim with default angles - all anims' joints will be inversely rotated by the joints in this anim. this way, the fullbody mesh doesn't need to have 0 degree angles
 
 /*
   Animation *baseAnim = new Animation();
   baseAnim->Load("media/animations/base.anim.util");
 */
-
 
   // auto generated anims
 
@@ -494,329 +494,370 @@ void AnimCollection::Load() {
   //delete baseAnim;
 
   playerNode->Exit();
+  _PrepareTraits();
 }
 
 const std::vector < Animation* > &AnimCollection::GetAnimations() const {
   return animations;
 }
 
-void AnimCollection::CrudeSelection(DataSet &dataSet,
-                                    const CrudeSelectionQuery &query) {
+static e_DefString AnimTypeForFunction(e_FunctionType functionType) {
+  switch (functionType) {
+    case e_FunctionType_Movement: return e_DefString_Movement;
+    case e_FunctionType_BallControl: return e_DefString_BallControl;
+    case e_FunctionType_Trap: return e_DefString_Trap;
+    case e_FunctionType_ShortPass: return e_DefString_ShortPass;
+    case e_FunctionType_LongPass: return e_DefString_LongPass;
+    case e_FunctionType_HighPass: return e_DefString_HighPass;
+    case e_FunctionType_Shot: return e_DefString_Shot;
+    case e_FunctionType_Deflect: return e_DefString_Deflect;
+    case e_FunctionType_Catch: return e_DefString_Catch;
+    case e_FunctionType_Interfere: return e_DefString_Interfere;
+    case e_FunctionType_Trip: return e_DefString_Trip;
+    case e_FunctionType_Sliding: return e_DefString_Sliding;
+    case e_FunctionType_Special: return e_DefString_Special;
+    default: return e_DefString_Empty;
+  }
+}
+
+static float LinearVelocity(float velocity) {
+  // treat dribble and walk the same
+  return FloatToEnumVelocity(velocity) == e_Velocity_Dribble ? walkVelocity
+                                                             : velocity;
+}
+
+void AnimCollection::_PrepareTraits() {
   DO_VALIDATION;
+  traits.clear();
+  traits.resize(animations.size());
+  for (auto &ids : animationsByType) ids.clear();
+  for (auto &bounds : touchBounds) bounds.clear();
+  bool allBounded[e_FunctionType_Special + 1];
+  std::fill(std::begin(allBounded), std::end(allBounded), true);
 
-  // makes a crude selection to later refine
+  for (unsigned int i = 0; i < animations.size(); i++) {
+    Animation *anim = animations[i];
+    AnimTraits &t = traits[i];
+    anim->collectionIndex = i;
+    e_DefString type = anim->GetAnimType();
+    animationsByType[type].push_back(i);
+    t.functionType = StringToFunctionType(type);
 
+    t.incomingVelocity = FloatToEnumVelocity(anim->GetIncomingVelocity());
+    t.outgoingVelocity = FloatToEnumVelocity(anim->GetOutgoingVelocity());
+    t.incomingVelocityID = GetVelocityID(t.incomingVelocity);
+    t.outgoingVelocityID = GetVelocityID(t.outgoingVelocity);
+    t.incomingVelocityLinear = LinearVelocity(RangeVelocity(anim->GetIncomingVelocity()));
+    t.outgoingVelocityLinear = LinearVelocity(RangeVelocity(anim->GetOutgoingVelocity()));
 
-  int animSize = animations.size();
+    t.incomingBodyDirection = anim->GetIncomingBodyDirection();
+    t.incomingBodyAngleSize = fabs(FixAngle(t.incomingBodyDirection.GetAngle2D()));
+    t.allowedIncomingBodyDirection = HumanoidBase::ForceIntoAllowedBodyDirectionVec(t.incomingBodyDirection);
+    // absolute outgoing body dir is body dir + outgoing dir
+    t.incomingToOutgoingBodyAngle = t.incomingBodyDirection.GetAngle2D(
+        Vector3(0, -1, 0).GetRotated2D(anim->GetOutgoingBodyAngle() + anim->GetOutgoingAngle()));
+    t.outgoingDirection = anim->GetOutgoingDirection();
+    t.outgoingBodyDirection = anim->GetOutgoingBodyDirection();
+    t.outgoingBodyAnglePenalty = fabs(anim->GetOutgoingBodyAngle()) * 0.05f;
+    t.lookDirection = t.outgoingDirection.GetRotated2D(anim->GetOutgoingBodyAngle());
+    t.turnAngle = t.lookDirection.GetAngle2D(t.incomingBodyDirection);
+    t.translation = anim->GetTranslation();
+    t.preferredOutgoingDirection = HumanoidBase::ForceIntoPreferredDirectionVec(t.outgoingDirection);
+    t.preferredOutgoingMovement = t.preferredOutgoingDirection * RangeVelocity(anim->GetOutgoingVelocity());
+    t.preferredLookAngle = HumanoidBase::ForceIntoAllowedBodyDirectionAngle(anim->GetOutgoingBodyAngle()) +
+                           HumanoidBase::ForceIntoPreferredDirectionAngle(anim->GetOutgoingAngle());
 
-  for (int i = 0; i < animSize; i++) {
-    DO_VALIDATION;
-
-    e_DefString animType = animations[i]->GetAnimType();
-
-    // select by TYPE
-
-    if (query.byFunctionType == true) {
-      DO_VALIDATION;
-      if (_CheckFunctionType(animType, query.functionType) == false) continue;
+    std::string variable = anim->GetVariable("incomingballdirection");
+    t.incomingBallDirection = variable.empty() ? Vector3(0) : GetVectorFromString(variable);
+    t.hasIncomingBallDirection = t.incomingBallDirection.GetLength() != 0.0f;
+    if (t.hasIncomingBallDirection) {
+      // decimate height diff
+      t.incomingBallDirection.coords[2] *= 0.4f;
+      t.incomingBallDirection.Normalize();
     }
+    t.incomingBallDirectionMaxDeviation = fabs(atof(anim->GetVariable("incomingballdirection_maxdeviation").c_str()) * pi);
+    if (t.incomingBallDirectionMaxDeviation == 0.0f) {
+      t.incomingBallDirectionMaxDeviation = maxIncomingBallDirectionDeviation;
+      if (type == e_DefString_Deflect) t.incomingBallDirectionMaxDeviation = 0.4f * pi;
+    }
+
+    variable = anim->GetVariable("balldirection");
+    t.outgoingBallDirection = variable.empty() ? Vector3(0) : GetVectorFromString(variable);
+    t.outgoingBallDirection.Normalize(Vector3(0));
+    t.outgoingBallDirectionMaxDeviation = fabs(atof(anim->GetVariable("outgoingballdirection_maxdeviation").c_str()) * pi);
+    if (t.outgoingBallDirectionMaxDeviation == 0.0) {
+      t.outgoingBallDirectionMaxDeviation = maxOutgoingBallDirectionDeviation;
+    }
+
+    t.tripType = int(round(atof(anim->GetVariable("triptype").c_str())));
+    t.tripTypeOne = anim->GetVariable("triptype").compare("1") == 0;
+    variable = anim->GetVariable("bumpdirection");
+    t.bumpDirection = variable.empty() ? Vector3(0) : GetVectorFromString(variable);
+    t.outgoingRetain = !anim->GetVariable("outgoing_retain_state").empty();
+    t.special = !anim->GetVariableCache().incoming_special_state().empty() ||
+                !anim->GetVariableCache().outgoing_special_state().empty();
+    t.priority = fabs(atof(anim->GetVariable("priority").c_str()));
+    t.difficultyFactor = atof(anim->GetVariable("animdifficultyfactor").c_str());
+    t.touchFrame = atoi(anim->GetVariable("touchframe").c_str());
+    auto football = boost::static_pointer_cast<FootballAnimationExtension>(anim->GetExtension("football"));
+    for (int touch = 0; touch < football->GetTouchCount(); touch++) {
+      std::pair<int, Vector3> entry;
+      football->GetTouch(touch, entry.second, entry.first);
+      t.touches.push_back(entry);
+    }
+
+    std::vector<Vector3> positions;
+    Quaternion orientation;
+    Vector3 position;
+    for (int frame = 0; frame < anim->GetFrameCount(); frame++) {
+      anim->GetKeyFrame(BodyPart::player, frame, orientation, position);
+      positions.push_back(position.Get2D());
+    }
+    t.movements.reserve(positions.size());
+    for (unsigned int frame = 0; frame < positions.size() && positions.size() > 1; frame++) {
+      t.movements.push_back(CalculateMovementAtFrame(positions, frame, 1));
+    }
+
+    t.touchBounded = t.touches.size() == 1 && t.touches[0].first >= 0 &&
+                     t.touches[0].first + 2 < anim->GetFrameCount();
+    if (t.touchBounded) {
+      const int frame = t.touches[0].first;
+      t.touchOffset = t.touches[0].second.Get2D() - positions[frame];
+      const float distance = t.touchOffset.GetLength();
+      auto &bounds = touchBounds[t.functionType];
+      auto bound = std::find_if(bounds.begin(), bounds.end(), [&](const TouchBound &b) { return b.frame == frame; });
+      if (bound == bounds.end()) {
+        bounds.emplace_back();
+        bounds.back().frame = frame;
+        bounds.back().nearest = bounds.back().farthest = distance;
+      } else {
+        bound->nearest = std::min(bound->nearest, distance);
+        bound->farthest = std::max(bound->farthest, distance);
+      }
+    } else {
+      allBounded[t.functionType] = false;
+    }
+  }
+  for (int type = 0; type <= e_FunctionType_Special; type++) {
+    if (!allBounded[type]) touchBounds[type].clear();
+  }
+}
+
+bool AnimCollection::GetKind(const CrudeSelectionQuery &query, Kind &kind) {
+  const VariableCache &properties = query.properties;
+  if (!properties.incoming_special_state().empty() ||
+      !properties.incoming_retain_state().empty() ||
+      properties.specialvar1() != 0.0f || properties.specialvar2() != 0.0f) return false;
+  int position = 0;
+  bool fits = true;
+  kind.bits = 0;
+  const auto add = [&](int value, int size) {
+    if (value < 0 || value >= 1 << size) fits = false;
+    kind.bits |= (uint32_t)value << position;
+    position += size;
+  };
+  add(query.functionType, 5);
+  add(query.allowLastDitchAnims, 1);
+  add(query.byIncomingVelocity, 1);
+  add(query.byIncomingVelocity ? query.incomingVelocity : 0, 2);
+  add(query.incomingVelocity_Strict, 1);
+  add(query.incomingVelocity_NoDribbleToIdle, 1);
+  add(query.incomingVelocity_NoDribbleToSprint, 1);
+  add(query.incomingVelocity_ForceLinearity, 1);
+  add(query.byOutgoingVelocity, 1);
+  add(query.byOutgoingVelocity ? query.outgoingVelocity : 0, 2);
+  add(query.byPickupBall, 1);
+  add(query.pickupBall, 1);
+  add(query.byIncomingBodyDirection, 1);
+  add(query.incomingBodyDirection_Strict, 1);
+  add(query.incomingBodyDirection_ForceLinearity, 1);
+  add(query.byTripType, 1);
+  add(query.byTripType ? query.tripType : 0, 8);
+  static_assert(5 + 1 + 1 + 2 + 4 + 1 + 2 + 2 + 3 + 1 + 8 <= 32, "too many bits");
+  kind.direction[0] = kind.direction[1] = 0.0f;
+  if (query.byIncomingBodyDirection) {
+    kind.direction[0] = query.incomingBodyDirection.coords[0];
+    kind.direction[1] = query.incomingBodyDirection.coords[1];
+    if (query.incomingBodyDirection.coords[2] != 0.0f) return false;
+  }
+  return fits;
+}
+
+void AnimCollection::SelectByKind(DataSet &dataSet,
+                                  const CrudeSelectionQuery &query) const {
+  DO_VALIDATION;
+  const radian marginRadians = 0.06f * pi; // anims can deviate a few degrees from the desired (quantized) directions
+
+  const e_Velocity velocity = query.incomingVelocity;
+  const float queryVelocityLinear = LinearVelocity(EnumToFloatVelocity(velocity));
+  const bool byBodyDirection =
+      query.byIncomingBodyDirection &&
+      !(query.byIncomingVelocity && velocity == e_Velocity_Idle);
+  const bool queryRetain = !query.properties.incoming_retain_state().empty();
+
+  auto maxIncomingBodyAngle = fabs(marginRadians) + marginRadians;
+  float maxBodyAngle = 0;
+  bool allowIdle = true;
+  if (byBodyDirection) {
+    maxIncomingBodyAngle = fabs(FixAngle(query.incomingBodyDirection.GetAngle2D())) + marginRadians;
+    maxBodyAngle = query.incomingBodyDirection_Strict ? float(marginRadians) : float(0.5f * pi + marginRadians);
+    allowIdle = !(fabs(Vector3(0, -1, 0).GetAngle2D(query.incomingBodyDirection)) >
+                  (query.incomingBodyDirection_Strict ? float(marginRadians) : float(0.25f * pi + marginRadians)));
+  }
+
+  for (int i : animationsByType[AnimTypeForFunction(query.functionType)]) {
+    const AnimTraits &t = traits[i];
+    const VariableCache &variables = animations[i]->GetVariableCache();
 
     // select by INCOMING VELOCITY
 
-    if (query.byIncomingVelocity == true) {
-      DO_VALIDATION;
-
-      e_Velocity animIncomingVelocity = FloatToEnumVelocity(animations[i]->GetIncomingVelocity());
-
-      if (query.incomingVelocity_Strict == false) {
-        DO_VALIDATION;
-
-        if (query.incomingVelocity_NoDribbleToIdle) {
-          DO_VALIDATION;
-          if (animIncomingVelocity == e_Velocity_Idle && query.incomingVelocity == e_Velocity_Dribble) continue;
-        }
-        if (animIncomingVelocity == e_Velocity_Idle && query.incomingVelocity == e_Velocity_Walk) continue;
-        if (animIncomingVelocity == e_Velocity_Idle && query.incomingVelocity == e_Velocity_Sprint) continue;
-        if (animIncomingVelocity == e_Velocity_Dribble && query.incomingVelocity == e_Velocity_Idle) continue;
-        if (animIncomingVelocity == e_Velocity_Walk && query.incomingVelocity == e_Velocity_Idle) continue;
-        if (animIncomingVelocity == e_Velocity_Sprint && query.incomingVelocity == e_Velocity_Idle) continue;
-
-        if (query.incomingVelocity_NoDribbleToSprint) {
-          DO_VALIDATION;
-          if (animIncomingVelocity == e_Velocity_Sprint && query.incomingVelocity == e_Velocity_Dribble) continue;
-        }
-
-        if (query.incomingVelocity_ForceLinearity) {
-          DO_VALIDATION;
-          // disallow going from current -> slower/faster -> current; the complete section needs to be linear
-          float animIncomingVelocityFloat = RangeVelocity(animations[i]->GetIncomingVelocity());
-          float animOutgoingVelocityFloat = RangeVelocity(animations[i]->GetOutgoingVelocity());
-          float queryVelocityFloat = EnumToFloatVelocity(query.incomingVelocity);
-
-          // treat dribble and walk the same
-          if (FloatToEnumVelocity(animIncomingVelocityFloat) == e_Velocity_Dribble) animIncomingVelocityFloat = walkVelocity;
-          if (FloatToEnumVelocity(animOutgoingVelocityFloat) == e_Velocity_Dribble) animOutgoingVelocityFloat = walkVelocity;
-          if (FloatToEnumVelocity(queryVelocityFloat) == e_Velocity_Dribble) queryVelocityFloat = walkVelocity;
-
-          if (animIncomingVelocityFloat > std::max(queryVelocityFloat, animOutgoingVelocityFloat)) continue;
-          if (animIncomingVelocityFloat < std::min(queryVelocityFloat, animOutgoingVelocityFloat)) continue;
-        }
-
+    if (query.byIncomingVelocity) {
+      if (query.incomingVelocity_Strict) {
+        if (t.incomingVelocity != velocity) continue;
       } else {
-        // strict
-        if (animIncomingVelocity != query.incomingVelocity) continue;
+        if (t.incomingVelocity == e_Velocity_Idle) {
+          if (velocity == e_Velocity_Walk || velocity == e_Velocity_Sprint) continue;
+          if (query.incomingVelocity_NoDribbleToIdle && velocity == e_Velocity_Dribble) continue;
+        } else if (velocity == e_Velocity_Idle) {
+          continue;
+        }
+        if (query.incomingVelocity_NoDribbleToSprint &&
+            t.incomingVelocity == e_Velocity_Sprint && velocity == e_Velocity_Dribble) continue;
+        if (query.incomingVelocity_ForceLinearity) {
+          // disallow going from current -> slower/faster -> current; the complete section needs to be linear
+          if (t.incomingVelocityLinear > std::max(queryVelocityLinear, t.outgoingVelocityLinear)) continue;
+          if (t.incomingVelocityLinear < std::min(queryVelocityLinear, t.outgoingVelocityLinear)) continue;
+        }
       }
-
-      // test: disallow idle -> moving and other way around
-      //e_Velocity animOutgoingVelocity = FloatToEnumVelocity(animations[i]->GetOutgoingVelocity());
-      //if (animIncomingVelocity == e_Velocity_Idle && animOutgoingVelocity != e_Velocity_Idle) continue;
-      //if (animOutgoingVelocity == e_Velocity_Idle && animIncomingVelocity != e_Velocity_Idle) continue;
     }
-
-    // test: disable all sprint anims
-    // e_Velocity animIncomingVelocity = FloatToEnumVelocity(animations[i]->GetIncomingVelocity());
-    // e_Velocity animOutgoingVelocity = FloatToEnumVelocity(animations[i]->GetOutgoingVelocity());
-    // if (animIncomingVelocity == e_Velocity_Sprint || animOutgoingVelocity == e_Velocity_Sprint) continue;
-
 
     // select by OUTGOING VELOCITY
-
-    if (query.byOutgoingVelocity == true) {
-      DO_VALIDATION;
-      if (FloatToEnumVelocity(animations[i]->GetOutgoingVelocity()) != query.outgoingVelocity) continue;
-    }
-
-    // CULL WRONG ROTATIONAL SIDE
-
-    if (query.bySide == true) {
-      DO_VALIDATION;
-
-      Vector3 animIncomingDirection = animations[i]->GetIncomingBodyDirection();
-
-      // find out in what direction the anim rotates
-      Vector3 animOutgoingDirection = animations[i]->GetOutgoingDirection().GetRotated2D(animations[i]->GetOutgoingBodyAngle());
-      radian animTurnAngle = animOutgoingDirection.GetAngle2D(animIncomingDirection);
-
-      // anim should not pass through opposite (180 deg) of desired look angle
-      Vector3 fencedDirection = query.lookAtVecRel.GetRotated2D(pi);
-
-      if (fabs(animTurnAngle) > 0.06f * pi) {
-        DO_VALIDATION;  // threshold
-        e_Side animSide = (animTurnAngle > 0) ? e_Side_Left : e_Side_Right;
-
-        radian animIncomingToFenceAngle = fencedDirection.GetAngle2D(animIncomingDirection);
-        radian queryIncomingToFenceAngle = fencedDirection.GetAngle2D(query.incomingBodyDirection);
-        radian fenceToOutgoingAngle = animOutgoingDirection.GetAngle2D(fencedDirection);
-
-        e_Side animIncomingToFenceSide = (animIncomingToFenceAngle > 0) ? e_Side_Left : e_Side_Right;
-        e_Side queryIncomingToFenceSide = (queryIncomingToFenceAngle > 0) ? e_Side_Left : e_Side_Right;
-        e_Side fenceToAnimOutgoingSide = (fenceToOutgoingAngle > 0) ? e_Side_Left : e_Side_Right;
-
-        // passes through fence! n000!
-        if (animIncomingToFenceSide  == animSide && fenceToAnimOutgoingSide == animSide && fabs(animIncomingToFenceAngle + fenceToOutgoingAngle) < pi) continue;
-        if (queryIncomingToFenceSide == animSide && fenceToAnimOutgoingSide == animSide && fabs(queryIncomingToFenceSide + fenceToOutgoingAngle) < pi) continue;
-      }
-    }
-
-    // select by RETAIN BALL
-
-    if (query.byPickupBall == true) {
-      DO_VALIDATION;
-      if ((animations[i]->GetVariable("outgoing_retain_state") == "" &&
-           query.pickupBall == true) ||
-          (animations[i]->GetVariable("outgoing_retain_state") != "" &&
-           query.pickupBall == false)) {
-        DO_VALIDATION;
-        continue;
-      }
-    }
+    if (query.byOutgoingVelocity && t.outgoingVelocity != query.outgoingVelocity) continue;
 
     // select LAST DITCH ANIMS
+    if (!query.allowLastDitchAnims && variables.lastditch()) continue;
 
-    if (query.allowLastDitchAnims == false) {
-      DO_VALIDATION;
-      if (animations[i]->GetVariableCache().lastditch()) {
-        DO_VALIDATION;
-        continue;
-      }
-    }
+    // select by RETAIN BALL
+    if (query.byPickupBall && t.outgoingRetain != query.pickupBall) continue;
+
+    // select by TRIP TYPE
+    if (query.byTripType && t.tripType != query.tripType) continue;
+
+    // select by PROPERTIES
+    if (query.properties.incoming_special_state() != variables.incoming_special_state()) continue;
+    // hax: allow switching of hands (except for deflect anims) (in future, maybe make special case for 'both hands at the same time')
+    if ((query.functionType == e_FunctionType_Deflect ||
+         queryRetain != !variables.incoming_retain_state().empty()) &&
+        query.properties.incoming_retain_state() != variables.incoming_retain_state()) continue;
+    if (query.properties.specialvar1() != variables.specialvar1()) continue;
+    if (query.properties.specialvar2() != variables.specialvar2()) continue;
 
     // select by INCOMING BODY ANGLE
 
-    if (query.byIncomingBodyDirection == true &&
-        !(query.byIncomingVelocity == true &&
-          query.incomingVelocity == e_Velocity_Idle)) {
-      DO_VALIDATION;
-
-      radian marginRadians = 0.06f * pi; // anims can deviate a few degrees from the desired (quantized) directions
-
-      if (FloatToEnumVelocity(animations[i]->GetIncomingVelocity()) !=
-          e_Velocity_Idle) {
-        DO_VALIDATION;
-
-        Vector3 incomingBodyDir = animations[i]->GetIncomingBodyDirection();
-
-        /* this is implicitly happening already because of the section after
-           this one anyway, so disable *todo: is it?
-                  //if (selectAnim) { DO_VALIDATION;
-                    if (query.incomingBodyDirection_Strict == true) {
-           DO_VALIDATION; // == non-movement, atm
-                      // strict
-                      //if (fabs(incomingBodyDir.GetAngle2D(Vector3(0, -1, 0)))
-           > fabs(query.incomingBodyDirection.GetAngle2D(Vector3(0, -1, 0))) +
-           marginRadians) continue;
-                      // allow 45
-                      //if (fabs(incomingBodyDir.GetAngle2D(Vector3(0, -1, 0)))
-           > fabs(query.incomingBodyDirection.GetAngle2D(Vector3(0, -1, 0))) +
-           0.25f * pi + marginRadians) continue;
-
-                      //} else {
-                      // if
-           (fabs(query.incomingBodyDirection.GetAngle2D(animations[i]->GetIncomingBodyDirection()))
-           > marginRadians) continue;
-                      //}
-                    }
-                  //}
-        */
-        // disallow larger than x radians diff
-        //if (fabs(query.incomingBodyDirection.GetAngle2D(animations[i]->GetIncomingBodyDirection())) > marginRadians) continue;
+    if (byBodyDirection) {
+      if (t.incomingVelocity == e_Velocity_Idle) {
+        if (!allowIdle) continue;
+      } else {
         // disallow larger incoming than current
-        if (fabs(FixAngle(animations[i]->GetIncomingBodyDirection().GetAngle2D())) > fabs(FixAngle(query.incomingBodyDirection.GetAngle2D())) + marginRadians) continue;
-
-
-        // absolute outgoing body dir is body dir + outgoing dir
-        Vector3 outgoingBodyDir = Vector3(0, -1, 0).GetRotated2D(animations[i]->GetOutgoingBodyAngle() + animations[i]->GetOutgoingAngle());
-
-        // disallow > ~135 degrees (not really needed, i guess)
-        //if (fabs(animations[i]->GetIncomingBodyDirection().GetAngle2D(query.incomingBodyDirection)) > 0.75f * pi + marginRadians) continue;
-        //if (fabs(animations[i]->GetIncomingBodyDirection().GetAngle2D(query.incomingBodyDirection)) > 0.5f * pi + marginRadians) continue;
-
-        // disallow > ~90 degrees larger incoming than current
-        //if (fabs(FixAngle(animations[i]->GetIncomingBodyDirection().GetAngle2D())) > fabs(FixAngle(query.incomingBodyDirection.GetAngle2D())) + 0.5f * pi + marginRadians) continue;
-        // disallow > ~90 degrees different incoming than current
-        //if (fabs(fabs(FixAngle(animations[i]->GetIncomingBodyDirection().GetAngle2D())) - fabs(FixAngle(query.incomingBodyDirection.GetAngle2D()))) > 0.5f * pi + marginRadians) continue;
-        //if (fabs(animations[i]->GetIncomingBodyDirection().GetAngle2D(Vector3(0, -1, 0)) - query.incomingBodyDirection.GetAngle2D(Vector3(0, -1, 0))) > 0.5f * pi + marginRadians) continue;
-        // this version is not just moar beautiful, but also allows for -135 to 135 deg and vice versa
-        if (query.incomingBodyDirection_Strict == true) {
-          DO_VALIDATION;
-          if (fabs(incomingBodyDir.GetAngle2D(query.incomingBodyDirection)) > marginRadians) continue;
-        } else {
-          if (fabs(incomingBodyDir.GetAngle2D(query.incomingBodyDirection)) > 0.5f * pi + marginRadians) continue;
-        }
-
-        // disallow > ~135 degrees between query incoming and abs outgoing body dir (kills 180 deg anims!)
-        //if (fabs(outgoingBodyDir.GetAngle2D(query.incomingBodyDirection)) > 0.75f * pi + marginRadians) continue;
+        if (t.incomingBodyAngleSize > maxIncomingBodyAngle) continue;
+        radian toQuery = t.incomingBodyDirection.GetAngle2D(query.incomingBodyDirection);
+        if (fabs(toQuery) > maxBodyAngle) continue;
 
         if (query.incomingBodyDirection_ForceLinearity) {
-          DO_VALIDATION;
           // if anim incoming body dir == between (including) query incoming and anim outgoing dir, then this anim is legal (or rather: won't look idiotic)
           // how do we check this?
           // 1. if we look at the smallest angles between (anim incoming -> query incoming) and (anim incoming -> anim outgoing), one has to be positive, the other negative.
           // 2. the (absolute) angles added up have to be < pi radians. else, we could be on the 'other side' of the 'virtual half circle' and still have the former condition met
-
-          radian shortestAngle1 = incomingBodyDir.GetAngle2D(outgoingBodyDir);
-          radian shortestAngle2 = incomingBodyDir.GetAngle2D(query.incomingBodyDirection);
-          if ((shortestAngle1 > marginRadians &&
-               shortestAngle2 > marginRadians) ||
-              (shortestAngle1 < -marginRadians &&
-               shortestAngle2 < -marginRadians)) {
-            DO_VALIDATION;
-            continue;
-          }
-          if (fabs(shortestAngle1) + fabs(shortestAngle2) > pi + marginRadians) continue;
-        }
-
-      } else if (FloatToEnumVelocity(animations[i]->GetIncomingVelocity()) ==
-                 e_Velocity_Idle) {
-        DO_VALIDATION;
-
-        // allow only same angle (which is moving anims with 0 outgoing body angle. since @ idle, that will become their only angle)
-        //if (fabs(animations[i]->GetIncomingBodyDirection().GetAngle2D(query.incomingBodyDirection)) > marginRadians) continue;
-        if (query.incomingBodyDirection_Strict == true) {
-          DO_VALIDATION;
-          if (fabs(Vector3(0, -1, 0).GetAngle2D(query.incomingBodyDirection)) > marginRadians) continue;
-        } else {
-          if (fabs(Vector3(0, -1, 0).GetAngle2D(query.incomingBodyDirection)) > 0.25f * pi + marginRadians) continue;
+          radian toOutgoing = t.incomingToOutgoingBodyAngle;
+          if ((toOutgoing > marginRadians && toQuery > marginRadians) ||
+              (toOutgoing < -marginRadians && toQuery < -marginRadians)) continue;
+          if (fabs(toOutgoing) + fabs(toQuery) > pi + marginRadians) continue;
         }
       }
-      // no backwards body angles (test) if (fabs(animations[i]->GetIncomingBodyAngle()) > 0.5 * pi || fabs(animations[i]->GetOutgoingBodyAngle()) > 0.5 * pi) continue;
     }
 
+    dataSet.push_back(i);
+  }
+}
+
+void AnimCollection::CrudeSelection(DataSet &dataSet,
+                                    const CrudeSelectionQuery &query) {
+  DO_VALIDATION;
+  assert(query.byFunctionType);
+
+  Kind kind;
+  DataSet rare;
+  const DataSet *ofKind = &rare;
+  if (GetKind(query, kind)) {
+    const auto found = selectionByKind.find(kind);
+    if (found != selectionByKind.end()) {
+      ofKind = &found->second;
+      if (checkShortcuts) {
+        SelectByKind(rare, query);
+        assert(rare == *ofKind);
+      }
+    } else {
+      if (selectionByKind.size() >= 4096) selectionByKind.clear();
+      DataSet &selection = selectionByKind[kind];
+      SelectByKind(selection, query);
+      ofKind = &selection;
+    }
+  } else {
+    SelectByKind(rare, query);
+  }
+
+  // anim should not pass through opposite (180 deg) of desired look angle
+  Vector3 fencedDirection;
+  e_Side queryIncomingToFenceSide = e_Side_Right;
+  if (query.bySide) {
+    fencedDirection = query.lookAtVecRel.GetRotated2D(pi);
+    queryIncomingToFenceSide = (fencedDirection.GetAngle2D(query.incomingBodyDirection) > 0) ? e_Side_Left : e_Side_Right;
+  }
+
+  bool byIncomingBall = query.byIncomingBallDirection && query.incomingBallDirection.GetLength() != 0.0f;
+  Vector3 incomingBallDirection = query.incomingBallDirection;
+  if (byIncomingBall) {
+    incomingBallDirection.coords[2] *= 0.4f;
+    incomingBallDirection.Normalize();
+  }
+
+  if (!query.bySide && !byIncomingBall && !query.byOutgoingBallDirection &&
+      !query.heedForcedFoot) {
+    dataSet.insert(dataSet.end(), ofKind->begin(), ofKind->end());
+    return;
+  }
+
+  for (int i : *ofKind) {
+    const AnimTraits &t = traits[i];
+
     // select by INCOMING BALL DIRECTION
-
-    if (query.byIncomingBallDirection == true) {
-      DO_VALIDATION;
-      Vector3 animBallDirection = GetVectorFromString(animations[i]->GetVariable("incomingballdirection"));
-      if (animBallDirection.GetLength() < 0.1f) {
-        DO_VALIDATION;
-        Log(e_FatalError, "AnimCollection", "Crudeselection", "Anim " + animations[i]->GetName() + " missing incoming ball direction");
-      }
-      if (animBallDirection.GetLength() != 0.0f &&
-          query.incomingBallDirection.GetLength() != 0.0f) {
-        DO_VALIDATION;
-
-        // decimate height diff
-        animBallDirection.coords[2] *= 0.4f;
-        animBallDirection.Normalize();
-        Vector3 adaptedIncomingBallDirection = query.incomingBallDirection;
-        adaptedIncomingBallDirection.coords[2] *= 0.4f;
-        adaptedIncomingBallDirection.Normalize();
-
-        //float ballDirectionSimilarity = adaptedIncomingBallDirection.GetDotProduct(animBallDirection);// * 0.5 + 0.5;
-        radian ballDirectionAngle = fabs(adaptedIncomingBallDirection.GetAngle2D(animBallDirection));
-        //printf("%s\n", animations[i]->GetName().c_str());
-        //query.incomingBallDirection.Print();
-        //animBallDirection.Print();
-        //printf("%f\n", ballDirectionDiff);
-        radian maxDeviation = fabs(atof(animations[i]->GetVariable("incomingballdirection_maxdeviation").c_str()) * pi);
-        if (maxDeviation == 0.0f) {
-          DO_VALIDATION;
-          maxDeviation = maxIncomingBallDirectionDeviation;//0.45f;
-          if (animType == e_DefString_Deflect) maxDeviation = 0.4f * pi;
-        }
-        if (ballDirectionAngle > maxDeviation) continue;
-      }
+    if (byIncomingBall && t.hasIncomingBallDirection) {
+      radian ballDirectionAngle = fabs(incomingBallDirection.GetAngle2D(t.incomingBallDirection));
+      if (ballDirectionAngle > t.incomingBallDirectionMaxDeviation) continue;
     }
 
     // select by OUTGOING BALL DIRECTION
-
-    if (query.byOutgoingBallDirection == true) {
-      DO_VALIDATION;
-      Vector3 animBallDirection = GetVectorFromString(animations[i]->GetVariable("balldirection"));
-      animBallDirection.Normalize(Vector3(0));
-      //printf("%s\n", animations[i]->GetName().c_str());
-      //float ballDirectionSimilarity = query.outgoingBallDirection.Get2D().GetNormalized(animBallDirection).GetDotProduct(animBallDirection);
-      radian ballDirectionAngle = fabs(query.outgoingBallDirection.Get2D().GetNormalized(animBallDirection).GetAngle2D(animBallDirection));
-      //query.outgoingBallDirection.Print();
-      //animBallDirection.Print();
-      //printf("%f\n", ballDirectionDiff);
-      radian maxDeviation = fabs(atof(animations[i]->GetVariable("outgoingballdirection_maxdeviation").c_str()) * pi);
-      if (maxDeviation == 0.0) {
-        DO_VALIDATION;
-        maxDeviation = maxOutgoingBallDirectionDeviation;
-      }
-      if (ballDirectionAngle > maxDeviation) continue;
+    if (query.byOutgoingBallDirection) {
+      radian ballDirectionAngle = fabs(query.outgoingBallDirection.Get2D().GetNormalized(t.outgoingBallDirection).GetAngle2D(t.outgoingBallDirection));
+      if (ballDirectionAngle > t.outgoingBallDirectionMaxDeviation) continue;
     }
 
-    // select by PROPERTIES
+    // CULL WRONG ROTATIONAL SIDE
 
-    if (query.properties.incoming_special_state().compare(animations[i]->GetVariableCache().incoming_special_state()) != 0) continue;
-    // hax: allow switching of hands (except for deflect anims) (in future, maybe make special case for 'both hands at the same time')
-    if ((query.functionType == e_FunctionType_Deflect || ((query.properties.incoming_retain_state().compare("") != 0) != (animations[i]->GetVariableCache().incoming_retain_state().compare("") != 0))) &&
-        query.properties.incoming_retain_state().compare(animations[i]->GetVariableCache().incoming_retain_state()) != 0) continue;
-    if (query.properties.specialvar1() != animations[i]->GetVariableCache().specialvar1()) continue;
-    if (query.properties.specialvar2() != animations[i]->GetVariableCache().specialvar2()) continue;
-
-
-    // select by TRIP TYPE
-
-    if (query.byTripType == true) {
-      DO_VALIDATION;
-      if (int(round(atof(animations[i]->GetVariable("triptype").c_str()))) != query.tripType) continue;
+    if (query.bySide && fabs(t.turnAngle) > 0.06f * pi) {
+      e_Side animSide = (t.turnAngle > 0) ? e_Side_Left : e_Side_Right;
+      radian fenceToOutgoingAngle = t.lookDirection.GetAngle2D(fencedDirection);
+      e_Side fenceToAnimOutgoingSide = (fenceToOutgoingAngle > 0) ? e_Side_Left : e_Side_Right;
+      if (fenceToAnimOutgoingSide == animSide) {
+        // passes through fence! n000!
+        if (queryIncomingToFenceSide == animSide && fabs(queryIncomingToFenceSide + fenceToOutgoingAngle) < pi) continue;
+        radian animIncomingToFenceAngle = fencedDirection.GetAngle2D(t.incomingBodyDirection);
+        e_Side animIncomingToFenceSide = (animIncomingToFenceAngle > 0) ? e_Side_Left : e_Side_Right;
+        if (animIncomingToFenceSide == animSide && fabs(animIncomingToFenceAngle + fenceToOutgoingAngle) < pi) continue;
+      }
     }
 
     // select by FORCED FOOT
-
 
     if (query.heedForcedFoot == true) {
       DO_VALIDATION;
@@ -840,7 +881,6 @@ void AnimCollection::CrudeSelection(DataSet &dataSet,
 
         if (which == 1 && query.strongFoot != animFoot) continue;
         if (which == 2 && query.strongFoot == animFoot) continue;
-        //if (!selectAnim) printf("deleting %s\n", animations[i]->GetName().c_str());
       }
     }
     dataSet.push_back(i);
@@ -881,6 +921,7 @@ void AnimCollection::ProcessState(EnvState *state) {
   }
   state->process(maxIncomingBallDirectionDeviation);
   state->process(maxOutgoingBallDirectionDeviation);
+  if (state->Load()) _PrepareTraits();
 }
 
 // adds touches around main touch
@@ -1065,7 +1106,6 @@ void AnimCollection::_PrepareAnim(
   int touchFrame = AddExtraTouches(animation, playerNode, bodyParts, nodeMap);
   animation->SetVariable("touchframe", int_to_str(touchFrame));
 
-
   // assign the animation its rightful quadrant
 
   Vector3 movement = animation->GetOutgoingMovement();
@@ -1075,52 +1115,4 @@ void AnimCollection::_PrepareAnim(
   animation->SetVariable("quadrant_id", int_to_str(quadrantID));
 
   animations.push_back(animation);
-}
-
-inline bool AnimCollection::_CheckFunctionType(e_DefString functionType, e_FunctionType queryFunctionType) const {
-  switch (queryFunctionType) {
-    DO_VALIDATION;
-
-    case e_FunctionType_Movement:
-      return functionType == e_DefString_Movement;
-
-    case e_FunctionType_BallControl:
-      return functionType == e_DefString_BallControl;
-
-    case e_FunctionType_Trap:
-      return functionType == e_DefString_Trap;
-
-    case e_FunctionType_ShortPass:
-      return functionType == e_DefString_ShortPass;
-
-    case e_FunctionType_LongPass:
-      return functionType == e_DefString_LongPass;
-
-    case e_FunctionType_HighPass:
-      return functionType == e_DefString_HighPass;
-
-    case e_FunctionType_Shot:
-      return functionType == e_DefString_Shot;
-
-    case e_FunctionType_Deflect:
-      return functionType == e_DefString_Deflect;
-
-    case e_FunctionType_Catch:
-      return functionType == e_DefString_Catch;
-
-    case e_FunctionType_Interfere:
-      return functionType == e_DefString_Interfere;
-
-    case e_FunctionType_Trip:
-      return functionType == e_DefString_Trip;
-
-    case e_FunctionType_Sliding:
-      return functionType == e_DefString_Sliding;
-
-    case e_FunctionType_Special:
-      return functionType == e_DefString_Special;
-
-    default:
-      return false;
-  }
 }

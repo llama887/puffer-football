@@ -14,6 +14,7 @@ from gfootball.env import config
 from gfootball.env import entity_observation
 from gfootball.env import observation_rotation
 from gfootball.env.puffer_policy import FootballPolicy, save_policy_snapshot
+from gfootball.env.recording_engine import RecordingEngine
 
 
 START = {parameter.name: parameter.start for parameter in adr.PARAMETERS}
@@ -324,17 +325,6 @@ class PufferEnvTest(absltest.TestCase):
     the episode.  Both are off by default and refuse bad values."""
     from gfootball.env import kick_hold
 
-    class Recording:
-      def __init__(self, wrapped):
-        self.wrapped, self.sent = wrapped, []
-
-      def step(self, actions):
-        self.sent.append(np.asarray(actions).copy())
-        return self.wrapped.step(actions)
-
-      def __getattr__(self, name):
-        return getattr(self.wrapped, name)
-
     shot = kick_hold.ACTION_NAMES.index('shot')
     idle = kick_hold.ACTION_NAMES.index('idle')
     for steps, expected in ((1, [shot, idle, idle, idle]),
@@ -344,7 +334,7 @@ class PufferEnvTest(absltest.TestCase):
           kick_hold_steps=steps)
       try:
         env.reset()
-        env._engine = Recording(env._engine)
+        env._engine = RecordingEngine(env._engine)
         for first in (True, False, False, False):
           actions = np.full(22, idle, dtype=np.int32)
           if first:
@@ -396,17 +386,6 @@ class PufferEnvTest(absltest.TestCase):
     every engine action stays one of the 19 default ones."""
     from gfootball.env import kick_hold
 
-    class Recording:
-      def __init__(self, wrapped):
-        self.wrapped, self.sent = wrapped, []
-
-      def step(self, actions):
-        self.sent.append(np.asarray(actions).copy())
-        return self.wrapped.step(actions)
-
-      def __getattr__(self, name):
-        return getattr(self.wrapped, name)
-
     plain = puffer_env.FootballPufferEnv(frame_stack=1, seed=5,
                                          adr_shared=adr.shared_ranges())
     self.assertEqual(plain.single_action_space.n, kick_hold.BASE_ACTION_COUNT)
@@ -418,7 +397,7 @@ class PufferEnvTest(absltest.TestCase):
     try:
       self.assertEqual(env.single_action_space.n, len(names))
       env.reset()
-      env._engine = Recording(env._engine)
+      env._engine = RecordingEngine(env._engine)
       shot, idle = names.index('shot'), names.index('idle')
       for step in range(kick_hold.MAX_STEPS + 1):
         actions = np.full(22, idle, dtype=np.int32)
@@ -452,17 +431,6 @@ class PufferEnvTest(absltest.TestCase):
         puffer_env.FootballPufferEnv(directions=16)
       return
 
-    class Recording:
-      def __init__(self, wrapped):
-        self.wrapped, self.sent = wrapped, []
-
-      def step(self, actions):
-        self.sent.append(np.asarray(actions).copy())
-        return self.wrapped.step(actions)
-
-      def __getattr__(self, name):
-        return getattr(self.wrapped, name)
-
     names = kick_hold.action_names(power_kicks=True, directions=16)
     env = puffer_env.FootballPufferEnv(frame_stack=1, seed=5,
                                        adr_shared=adr.shared_ranges(),
@@ -471,7 +439,7 @@ class PufferEnvTest(absltest.TestCase):
     try:
       self.assertEqual(env.single_action_space.n, len(names))
       env.reset()
-      env._engine = Recording(env._engine)
+      env._engine = RecordingEngine(env._engine)
       actions = np.full(22, names.index('idle'), dtype=np.int32)
       actions[3] = names.index('top_top_right')
       actions[4] = names.index('power_shot')
@@ -513,17 +481,9 @@ class PufferEnvTest(absltest.TestCase):
         puffer_env.FootballPufferEnv(directions=48, factored_actions=True)
       return
 
-    class Engine:
-      def __init__(self):
-        self.pressed = []
-
-      def perform_action(self, action, left_team, player):
-        self.pressed.append((int(action), left_team, player))
-
-    core = Engine()
+    pressed = []
     engine = SimpleNamespace(unwrapped=SimpleNamespace(
-        _config={'action_set': 'directions16'},
-        _env=SimpleNamespace(_env=core)))
+        _config={'action_set': 'directions16'}, press=pressed.append))
     layout = kick_hold.ActionLayout(48, False, factored=True)
     names = kick_hold.direction_choice_names(48)
     buttons = kick_hold.button_choice_names(False)
@@ -535,10 +495,11 @@ class PufferEnvTest(absltest.TestCase):
     puffer_env.press_engine_directions(engine, directions)
     angle = int(football_action_set.e_BackendAction.direction_angle)
     units = football_action_set.DIRECTION_ANGLE_UNITS
-    self.assertEqual(core.pressed, [
-        (angle + units * 7.5 / 360, True, 3),
-        (int(football_action_set.e_BackendAction.top_right), True, 5),
-        (angle + units * 187.5 / 360, False, 3)])
+    expected = np.full(22, -1)
+    expected[3] = angle + units * 7.5 / 360
+    expected[5] = int(football_action_set.e_BackendAction.top_right)
+    expected[14] = angle + units * 187.5 / 360
+    np.testing.assert_array_equal(pressed, [expected])
 
     env = puffer_env.FootballPufferEnv(
         frame_stack=1, seed=5, observation='entities', directions=48,
@@ -554,6 +515,34 @@ class PufferEnvTest(absltest.TestCase):
                               'top_right': round(1 / 6, 4)})
     finally:
       env.close()
+
+  def test_the_engine_writes_the_rows_build_makes(self):
+    """The rows the engine fills (entity_observation.write) are, bit for bit,
+    those built from its raw views, on every pitch size and across resets."""
+    shared = adr.shared_ranges()
+    ranges = adr.AutomaticDomainRandomization(shared=shared)
+    ranges.set_range('held_share', 0.0, 0.0)
+    ranges.set_range('formation', 0.0, 1.0)
+    rng = np.random.default_rng(0)
+    for scale in (None, 0.35):
+      env = puffer_env.FootballPufferEnv(
+          frame_stack=1, seed=9, observation='entities', adr_shared=shared,
+          factored_actions=True, pitch_scale=scale)
+      try:
+        observations, _ = env.reset()
+        episodes = 0
+        for _ in range(400):
+          rows = entity_observation.build(
+              env._raw_views, env._sticky,
+              pitch_scale=None if scale is None else env._pitch)
+          self.assertTrue(env._active_mask.all())
+          np.testing.assert_array_equal(observations, rows)
+          observations, _, _, _, infos = env.step(
+              rng.integers(0, env.single_action_space.n, size=22))
+          episodes += len(infos)
+        self.assertGreater(episodes, 0)
+      finally:
+        env.close()
 
   def test_factored_actions_press_a_direction_and_a_button_in_one_step(self):
     """factored_actions=True: each action is a (direction, button) pair.
@@ -573,17 +562,6 @@ class PufferEnvTest(absltest.TestCase):
       return (direction_names.index(direction) * len(button_names) +
               button_names.index(button))
 
-    class Recording:
-      def __init__(self, wrapped):
-        self.wrapped, self.sent = wrapped, []
-
-      def step(self, actions):
-        self.sent.append(np.asarray(actions).copy())
-        return self.wrapped.step(actions)
-
-      def __getattr__(self, name):
-        return getattr(self.wrapped, name)
-
     env = puffer_env.FootballPufferEnv(
         frame_stack=1, seed=5, observation='entities', power_kicks=True,
         directions=directions, factored_actions=True)
@@ -593,7 +571,7 @@ class PufferEnvTest(absltest.TestCase):
       env.reset()
       core = env._env.unwrapped._env
       policy_names = kick_hold.action_names(True, directions)
-      env._engine = Recording(env._engine)
+      env._engine = RecordingEngine(env._engine)
       actions = np.full(22, pair('keep', 'none'), dtype=np.int64)
       actions[3] = pair('top_right', 'shot')
       actions[14] = pair('bottom_left', 'sprint')
@@ -1315,15 +1293,17 @@ class PufferEnvTest(absltest.TestCase):
     try:
       env.reset()
       scale.value = 0.0
-      paid, infos = 0.0, []
+      paid, infos = [], []
       for _ in range(500):
         actions = self._everyone_runs_at_the_ball(env, range(11))
         _, rewards, _, _, infos = env.step(actions)
-        paid += float(np.abs(rewards).sum())
+        paid.append(rewards.copy())
         if infos:
           break
-      self.assertEqual(paid, 0.0)
       self.assertTrue(infos, 'episode must end')
+      goal = infos[0]['score_reward'] != 0
+      self.assertFalse(np.any(paid[:-1] if goal else paid))
+      self.assertEqual(infos[0]['touches'], 0.0)
     finally:
       env.close()
 
@@ -1675,6 +1655,7 @@ class PufferEnvTest(absltest.TestCase):
     attack's negated, wherever the ball is and whichever side attacks.
     """
     env = object.__new__(puffer_env.FootballPufferEnv)
+    env._observation = 'simple115'
     env._ball_potential_scale = 2.0
     env._player_potential_scale = 0.0
     env._player_potential_fade_speed = 0.0
@@ -1732,6 +1713,7 @@ class PufferEnvTest(absltest.TestCase):
   def test_both_teams_measure_distance_to_the_same_ball(self):
     """Opponent positions and ball share row zero's absolute coordinate frame."""
     env = object.__new__(puffer_env.FootballPufferEnv)
+    env._observation = 'simple115'
     env._ball_potential_scale = 0.0
     env._player_potential_scale = 1.0
     env._player_potential_fade_speed = 0.0
@@ -1762,6 +1744,7 @@ class PufferEnvTest(absltest.TestCase):
     self.assertAlmostEqual(puffer_env.settled_ball_weight(0.25, 0.5), 0.5)
     self.assertEqual(puffer_env.settled_ball_weight(0.8, 0.5), 0.0)
     env = object.__new__(puffer_env.FootballPufferEnv)
+    env._observation = 'simple115'
     env._ball_potential_scale = 0.5
     env._player_potential_scale = 1.0
     env._player_potential_fade_speed = 0.5
@@ -1944,24 +1927,12 @@ class PufferEnvTest(absltest.TestCase):
     snapshot = self.create_tempfile('frozen_defence.pt').full_path
     save_policy_snapshot(FootballPolicy(spaces, hidden_size=16), snapshot)
 
-    class RecordingEnv:
-      def __init__(self, wrapped):
-        self.wrapped = wrapped
-        self.sent = []
-
-      def step(self, actions):
-        self.sent.append(np.asarray(actions).copy())
-        return self.wrapped.step(actions)
-
-      def __getattr__(self, name):
-        return getattr(self.wrapped, name)
-
     def make():
       env = puffer_env.FootballPufferEnv(
           frame_stack=1, seed=7,
           frozen_defence_path=snapshot,
           frozen_defence_horizon=4)
-      env._env = RecordingEnv(env._env)
+      env._env = RecordingEngine(env._env)
       return env
 
     env = make()
@@ -2077,18 +2048,6 @@ class PufferEnvTest(absltest.TestCase):
     outfield player first has the ball; from then on it plays (and in
     self-play its row is visible again).  Off, the keeper plays as usual."""
 
-    class RecordingEnv:
-      def __init__(self, wrapped):
-        self.wrapped = wrapped
-        self.sent = []
-
-      def step(self, actions):
-        self.sent.append(np.asarray(actions).copy())
-        return self.wrapped.step(actions)
-
-      def __getattr__(self, name):
-        return getattr(self.wrapped, name)
-
     with self.assertRaisesRegex(ValueError, 'entity observations'):
       puffer_env.FootballPufferEnv(keeper_waits=True)
     shared = adr.shared_ranges()
@@ -2106,7 +2065,7 @@ class PufferEnvTest(absltest.TestCase):
           frame_stack=1, seed=8, observation='entities', adr_shared=shared,
           attacking_team='left', keeper_waits=waits,
           frozen_defence_path=defence_path)
-      env._env = RecordingEnv(env._env)
+      env._env = RecordingEngine(env._env)
       try:
         observations, _ = env.reset()
         if not waits:
@@ -2171,23 +2130,11 @@ class PufferEnvTest(absltest.TestCase):
     snapshot = self.create_tempfile('power_defender.pt').full_path
     save_policy_snapshot(FootballPolicy(spaces, hidden_size=16), snapshot)
 
-    class RecordingEnv:
-      def __init__(self, wrapped):
-        self.wrapped = wrapped
-        self.sent = []
-
-      def step(self, actions):
-        self.sent.append(np.asarray(actions).copy())
-        return self.wrapped.step(actions)
-
-      def __getattr__(self, name):
-        return getattr(self.wrapped, name)
-
     env = puffer_env.FootballPufferEnv(
         frame_stack=1, seed=3, observation='entities', directions=48,
         factored_actions=True, frozen_defence_path=snapshot,
         attacking_team='left')
-    env._env = RecordingEnv(env._env)
+    env._env = RecordingEngine(env._env)
     try:
       env.reset()
       self.assertEqual(env._episode_defence.layout,
@@ -2220,12 +2167,12 @@ class PufferEnvTest(absltest.TestCase):
     try:
       self.assertEqual(env._penalty_value, 0.75)
       env.reset()
-      orig_step = env._env.step
-      def fake_penalty_step(actions):
-        obs, reward, _done, info = orig_step(actions)
-        info = dict(info, score_reward=0.0)
-        return obs, 0.0, True, info
-      env._env.step = fake_penalty_step
+      football = env._env.unwrapped
+      orig_step = football.step_codes
+      def fake_penalty_step(codes):
+        orig_step(codes)
+        return 0.0, True
+      football.step_codes = fake_penalty_step
       env._outcome.ending = lambda *args, **kwargs: 'penalty_attack'
       _, rewards, terminals, _, infos = env.step(np.zeros(22, dtype=np.int64))
       self.assertTrue(terminals.all())

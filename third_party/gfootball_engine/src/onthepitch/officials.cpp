@@ -36,10 +36,7 @@ Officials::Officials(Match *match,
                      boost::shared_ptr<AnimCollection> animCollection)
     : match(match) {
   DO_VALIDATION;
-  ObjectLoader loader;
-  boost::intrusive_ptr<Node> playerNode = loader.LoadObject("media/objects/players/player.object");
-  playerNode->SetName("player");
-  playerNode->SetLocalMode(e_LocalMode_Absolute);
+  boost::intrusive_ptr<Node> playerNode = GetPlayerNode();
 
   playerData = new PlayerData();
   referee = new PlayerOfficial(e_OfficialType_Referee, match, playerData);
@@ -49,14 +46,14 @@ Officials::Officials(Match *match,
   referee->Activate(playerNode, fullbodySourceNode, colorCoords, kit, match->GetAnimCollection(), false);
   linesmen[0]->Activate(playerNode, fullbodySourceNode, colorCoords, kit, match->GetAnimCollection(), false);
   linesmen[1]->Activate(playerNode, fullbodySourceNode, colorCoords, kit, match->GetAnimCollection(), false);
-  playerNode->Exit();
-  playerNode.reset();
 
   // The linesmen start half a metre outside the touchlines.
   const Pitch &pitch = GetPitch();
   referee->CastHumanoid()->ResetPosition(Vector3(pitch.X(10.0f), -pitch.Y(10.0f), 0), Vector3(0));
   linesmen[0]->CastHumanoid()->ResetPosition(Vector3(pitch.X(25.0f), -(pitch.halfH + 0.5f), 0), Vector3(0));
   linesmen[1]->CastHumanoid()->ResetPosition(Vector3(-pitch.X(25.0f), pitch.halfH + 0.5f, 0), Vector3(0));
+
+  if (GetContext().headless) return;
 
   boost::intrusive_ptr<Resource<GeometryData> > geometry =
       GetContext().geometry_manager.Fetch(
@@ -89,9 +86,9 @@ Officials::~Officials() {
 
 void Officials::Mirror() {
   DO_VALIDATION;
-  referee->Mirror();
-  linesmen[0]->Mirror();
-  linesmen[1]->Mirror();
+  referee->Mirror(true);
+  linesmen[0]->Mirror(true);
+  linesmen[1]->Mirror(true);
 }
 
 void Officials::GetPlayers(std::vector<PlayerBase *> &players) {
@@ -128,7 +125,7 @@ void Officials::Put(bool mirror) {
        match->GetReferee()->GetCurrentFoulType() == 3)) {
     DO_VALIDATION;
     if (mirror) {
-      referee->Mirror();
+      referee->Mirror(true);
     }
     BodyPart bodyPartName = right_elbow;
     if (referee->GetCurrentAnim()->anim->GetName().find("mirror") != std::string::npos) bodyPartName = left_elbow;
@@ -148,7 +145,7 @@ void Officials::Put(bool mirror) {
       }
     }
     if (mirror) {
-      referee->Mirror();
+      referee->Mirror(true);
     }
   } else if (referee->GetPreviousFunctionType() == e_FunctionType_Special) {
     DO_VALIDATION;

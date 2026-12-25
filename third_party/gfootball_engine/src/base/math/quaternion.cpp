@@ -221,12 +221,12 @@ void Quaternion::Set(const Matrix3 &mat) {
       DO_VALIDATION;  // north and south pole
       if (singularityTest > 0) {
         DO_VALIDATION;
-        Z = 2 * std::atan2(elements[x], elements[z]);
+        Z = 2 * ArcTangent(elements[x], elements[z]);
         Y = pi * 0.5;
       }
       if (singularityTest < 0) {
         DO_VALIDATION;
-        Z = -2 * std::atan2(elements[x], elements[z]);
+        Z = -2 * ArcTangent(elements[x], elements[z]);
         Y = -pi * 0.5;
       }
       X = 0;
@@ -235,12 +235,12 @@ void Quaternion::Set(const Matrix3 &mat) {
     real sqx = elements[x] * elements[x];
     real sqy = elements[y] * elements[y];
     real sqz = elements[z] * elements[z];
-    Z = std::atan2(
+    Z = ArcTangent(
         2 * elements[y] * elements[3] - 2 * elements[x] * elements[z],
         1 - 2 * sqy - 2 * sqz);
     Y = std::asin(2 * elements[x] * elements[y] +
                   2 * elements[z] * elements[3]);
-    X = std::atan2(
+    X = ArcTangent(
         2 * elements[x] * elements[3] - 2 * elements[y] * elements[z],
         1 - 2 * sqx - 2 * sqz);
   }

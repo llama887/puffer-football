@@ -33,6 +33,8 @@ env puts in its episode info and the trainer sums in its ADR line
       up, 'other': the fetch drill's touch).
 """
 
+import math
+
 import numpy as np
 
 # A loose ball slower than this (raw pitch units per step, |ball_direction|
@@ -150,9 +152,9 @@ class EpisodeOutcome:
       self._retained += int(self._owner == self._attack)
     loose = self._owner == -1
     self._loose_steps = self._loose_steps + 1 if loose else 0
-    moving = float(np.hypot(*np.asarray(view['ball_direction'])[:2]))
-    self._still_steps = (self._still_steps + 1
-                         if loose and moving < DEAD_BALL_SPEED else 0)
+    still_now = loose and math.hypot(
+        *np.asarray(view['ball_direction'])[:2].tolist()) < DEAD_BALL_SPEED
+    self._still_steps = self._still_steps + 1 if still_now else 0
     return recovered, still
 
   @property

@@ -42,6 +42,30 @@ struct TacticalPlayerSituation {
   }
 };
 
+class BallSearch {
+ public:
+  static constexpr int capacity = 16;
+  static constexpr unsigned int never = -1;
+
+  void Add(const Vector3 &position, const Vector3 &movement, float maxVelocity,
+           bool precise, unsigned int start_ms);
+  void Run(const Ball &ball);
+
+  unsigned int GetUsual_ms(int number) const { return usual_ms[number]; }
+  unsigned int GetOptimistic_ms(int number) const { return optimistic_ms[number]; }
+
+ private:
+  void Search(const Ball &ball, int number);
+  void SearchTogether(const Ball &ball);
+
+  int count = 0;
+  Vector3 position[capacity], movement[capacity];
+  float maxVelocity[capacity];
+  bool precise[capacity];
+  unsigned int start_ms[capacity];
+  unsigned int usual_ms[capacity], optimistic_ms[capacity];
+};
+
 class Player : public PlayerBase {
 
   public:
@@ -92,7 +116,8 @@ class Player : public PlayerBase {
 
     float GetAverageVelocity(float timePeriod_sec); // is reset on ResetSituation() calls
 
-    void UpdatePossessionStats();
+    void LookForBall(BallSearch &search);
+    void UpdatePossessionStats(const BallSearch &search, int number);
 
     float GetClosestOpponentDistance() const;
 
@@ -123,6 +148,7 @@ class Player : public PlayerBase {
 
     void ProcessState(EnvState* state);
   protected:
+    bool KicksBall();
     void _CalculateTacticalSituation();
 
     Team *team = nullptr;

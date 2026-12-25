@@ -322,6 +322,9 @@ OVERLAP_ARGS=(--overlap-collection)
 if [[ ${OVERLAP_COLLECTION:-1} == 0 ]]; then
   OVERLAP_ARGS=(--no-overlap-collection)
 fi
+if [[ -n ${ACTING_LAG:-} ]]; then
+  OVERLAP_ARGS+=(--acting-lag "$ACTING_LAG")
+fi
 ENVS_PER_WORKER=${ENVS_PER_WORKER:-1}
 # The acting forward replays as one CUDA graph, and so does the update: one
 # whole-rollout step is captured per rollout and replayed UPDATE_EPOCHS

@@ -33,7 +33,7 @@ class PlayerBase {
   public:
     PlayerBase(Match *match, PlayerData *playerData);
     virtual ~PlayerBase();
-    void Mirror();
+    void Mirror(bool nodes);
 
     inline int GetStableID() const { return stable_id; }
     inline const PlayerData* GetPlayerData() { DO_VALIDATION; return playerData; }
@@ -73,6 +73,8 @@ class PlayerBase {
     bool ExternalControllerActive();
 
     boost::intrusive_ptr<Node> GetHumanoidNode() { DO_VALIDATION; return humanoid->GetHumanoidNode(); }
+    const CollisionPose &GetCollisionPose() { DO_VALIDATION; return humanoid->GetCollisionPose(); }
+    void CommitPose() { DO_VALIDATION; humanoid->CommitPose(); }
     boost::intrusive_ptr<Node> GetFullbodyNode() { DO_VALIDATION; return humanoid->GetFullbodyNode(); }
 
     float GetDecayingPositionOffsetLength() { DO_VALIDATION; return humanoid->GetDecayingPositionOffsetLength(); }

@@ -50,8 +50,9 @@ Team::~Team() { DO_VALIDATION; }
 void Team::Mirror() {
   side *= -1;
   mirrored = !mirrored;
+  const bool nodes = GetGameConfig().render;
   for (auto &p : players) {
-    p->Mirror();
+    p->Mirror(nodes);
   }
 }
 
@@ -67,22 +68,12 @@ void Team::Exit() {
 
   delete teamController;
 
-  playerNode->Exit();
-  playerNode.reset();
-
   match->GetDynamicNode()->DeleteNode(teamNode);
 }
 
 void Team::InitPlayers(boost::intrusive_ptr<Node> fullbodyNode,
                        std::map<Vector3, Vector3> &colorCoords) {
   DO_VALIDATION;
-  // first, load 1 instance of a player
-
-  ObjectLoader loader;
-  playerNode = loader.LoadObject("media/objects/players/player.object");
-  playerNode->SetName("player");
-  playerNode->SetLocalMode(e_LocalMode_Absolute);
-
   // load all players in the team, even the players who sit on the bench. aww.
   for (int i = 0; i < (signed int)teamData->GetPlayerNum(); i++) {
     DO_VALIDATION;
@@ -93,20 +84,21 @@ void Team::InitPlayers(boost::intrusive_ptr<Node> fullbodyNode,
     if (i < playerNum) {
       DO_VALIDATION;
       // activate playerCount players (the starting eleven, usually)
-      std::string kitFilename;
-      // printf("%i player id\n", player->GetID());
       auto formation = GetFormationEntry(player);
-      if (formation.role != e_PlayerRole_GK) {
-        DO_VALIDATION;
-        kitFilename = GetTeamData()->GetKitUrl() + "_kit_0" +
-                      int_to_str(GetMenuTask()->GetTeamKitNum(GetID())) +
-                      ".png";
-      } else {
-        kitFilename = "media/objects/players/textures/goalie_kit.png";
+      if (!GetContext().headless) {
+        std::string kitFilename;
+        if (formation.role != e_PlayerRole_GK) {
+          DO_VALIDATION;
+          kitFilename = GetTeamData()->GetKitUrl() + "_kit_0" +
+                        int_to_str(GetMenuTask()->GetTeamKitNum(GetID())) +
+                        ".png";
+        } else {
+          kitFilename = "media/objects/players/textures/goalie_kit.png";
+        }
+        kit = GetContext().surface_manager.Fetch(kitFilename);
       }
-      kit = GetContext().surface_manager.Fetch(kitFilename);
       player->Activate(
-          playerNode, fullbodyNode,
+          GetPlayerNode(), fullbodyNode,
           colorCoords, kit, match->GetAnimCollection(), formation.lazy);
     }
   }
@@ -512,6 +504,14 @@ void Team::Process() {
   }
 }
 
+void Team::CommitPoses() {
+  DO_VALIDATION;
+  for (Player *player : players) {
+    DO_VALIDATION;
+    if (player->IsActive()) player->CommitPose();
+  }
+}
+
 void Team::PreparePutBuffers() {
   DO_VALIDATION;
   for (unsigned int i = 0; i < players.size(); i++) {
@@ -569,12 +569,18 @@ void Team::Hide2D() {
 
 void Team::UpdatePossessionStats() {
   DO_VALIDATION;
-  for (unsigned int i = 0; i < players.size(); i++) {
-    DO_VALIDATION;
-    if (players[i]->IsActive()) {
-      DO_VALIDATION;
-      players[i]->UpdatePossessionStats();
+  unsigned int next = 0;
+  while (next < players.size()) {
+    Player *searching[BallSearch::capacity];
+    int count = 0;
+    BallSearch search;
+    for (; next < players.size() && count < BallSearch::capacity; next++) {
+      if (!players[next]->IsActive()) continue;
+      searching[count++] = players[next];
+      players[next]->LookForBall(search);
     }
+    search.Run(*match->GetBall());
+    for (int i = 0; i < count; i++) searching[i]->UpdatePossessionStats(search, i);
   }
 
   // possession?

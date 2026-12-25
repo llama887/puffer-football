@@ -60,6 +60,8 @@ class Match {
 
     void SetRandomSunParams();
     void RandomizeAdboards(boost::intrusive_ptr<Node> stadiumNode);
+    void BuildStadium();
+    void BuildGui();
     void UpdateControllerSetup();
     void SpamMessage(const std::string &msg, int time_ms = 3000);
     int GetScore(int teamID) { DO_VALIDATION; return matchData->GetGoalCount(teamID); }
@@ -80,6 +82,7 @@ class Match {
     void StartPlay() { DO_VALIDATION; inPlay = true; }
     void StopPlay() { DO_VALIDATION; inPlay = false; }
     bool IsInPlay() const { return inPlay; }
+    bool IsReportedInPlay() const { return inPlay || GetActualTime_ms() == 1900; }
 
     void StartSetPiece() { DO_VALIDATION; inSetPiece = true; }
     void StopSetPiece() { DO_VALIDATION; inSetPiece = false; }
@@ -122,7 +125,6 @@ class Match {
     unsigned long GetActualTime_ms() const { return actualTime_ms; }
     void BumpActualTime_ms(unsigned long time);
     void UpdateIngameCamera();
-
 
     boost::intrusive_ptr<Camera> GetCamera() { DO_VALIDATION; return camera; }
     void GetTeamState(SharedInfo *state, std::map<AIControlledKeyboard*, int>& controller_mapping, int team_id);
@@ -188,9 +190,9 @@ class Match {
 
     std::vector<MentalImage> mentalImages; // [index] == index * 10 ms ago ([0] == now)
 
-    Gui2ScoreBoard *scoreboard;
-    Gui2Radar *radar;
-    Gui2Caption *messageCaption;
+    Gui2ScoreBoard *scoreboard = nullptr;
+    Gui2Radar *radar = nullptr;
+    Gui2Caption *messageCaption = nullptr;
     unsigned long messageCaptionRemoveTime_ms = 0;
     unsigned long matchTime_ms = 0;
     unsigned long actualTime_ms = 0;

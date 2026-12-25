@@ -55,6 +55,7 @@ bool GameTask::StopMatch() {
 void GameTask::ProcessPhase() {
   DO_VALIDATION;
   bool process = match->Process();
+  if (!GetGameConfig().render) return;
   match->UpdateCamera();
   if (process) {
     match->PreparePutBuffers();
