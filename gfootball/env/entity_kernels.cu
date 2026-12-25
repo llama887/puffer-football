@@ -5,9 +5,9 @@
 // added up in float32 over a warp's rows; each warp stores its own sum, `parts`
 // floats after the one before it (atomic additions would queue up).
 
-#define LANES 32
 #define D 64
 #define HEAD 16
+static_assert(HEAD * HEADS == D, "the heads share the width");
 #define ALL 0xffffffffu
 #define EACH(m, count) _Pragma("unroll") for (int m = 0; m < count; ++m)
 

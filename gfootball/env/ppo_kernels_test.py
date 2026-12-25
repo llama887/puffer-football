@@ -304,6 +304,69 @@ def test_block_update_is_ppo_update():
   assert apart < 0.05 * moved, (float(apart), float(moved))
 
 
+def test_segments_stay_until_what_follows_the_update_has_read_them():
+  """An update is done, and its segments free, only once follow()'s function
+  is."""
+  policy = _policy()
+  _, collector, rollout = _collected(policy)
+  optimizer = torch.optim.Adam(
+      policy.parameters(), lr=torch.tensor(3e-4, device='cuda'), eps=1e-5,
+      capturable=True, fused=True)
+  ppo = train_puffer.PpoUpdate(
+      policy, optimizer, rollout, CONFIG, graph=True,
+      starting_memory=collector.starting_memory, compile_encoder=True)
+  updates = train_puffer.BlockUpdate(ppo, collector, rollout, CONFIG)
+  update = updates.launch(3e-4)
+  wanted = collector.slots.double().sum(0)
+
+  def slow():
+    work = torch.randn(4000, 4000, device='cuda')
+    for _ in range(200):
+      work = torch.tanh(work @ work)
+    return work.sum() * 0 + collector.slots.double().sum(0)
+
+  updates.follow(update, slow)
+  read = torch.cuda.current_stream().record_event()
+  updates.finish(update)
+  assert read.query()
+  assert torch.equal(update.diagnostics, wanted)
+
+
+def test_logging_does_not_wait_for_an_update():
+  policy = _policy()
+  _, collector, rollout = _collected(policy)
+  optimizer = torch.optim.Adam(
+      policy.parameters(), lr=torch.tensor(3e-4, device='cuda'), eps=1e-5,
+      capturable=True, fused=True)
+  ppo = train_puffer.PpoUpdate(
+      policy, optimizer, rollout, CONFIG, graph=True,
+      starting_memory=collector.starting_memory, compile_encoder=True)
+  updates = train_puffer.BlockUpdate(ppo, collector, rollout, CONFIG)
+  update = updates.launch(3e-4)
+
+  def slow():
+    work = torch.randn(4000, 4000, device='cuda')
+    for _ in range(400):
+      work = torch.tanh(work @ work)
+    return work
+
+  updates.follow(update, slow)
+  with updates.side_stream():
+    optimizer.param_groups[0]['lr'].item()
+  assert not update.done.query()
+  updates.finish(update)
+
+
+def test_no_graph_is_captured_before_adam_has_state():
+  optimizer = torch.optim.Adam([torch.zeros(3, device='cuda')],
+                               capturable=True)
+  try:
+    train_puffer.record_graph(torch.cuda.CUDAGraph(), optimizer)
+  except AssertionError:
+    return
+  raise AssertionError('captured without Adam state')
+
+
 if __name__ == '__main__':
   if torch.cuda.is_available():
     for name, test in sorted(dict(globals()).items()):

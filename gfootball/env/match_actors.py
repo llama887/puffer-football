@@ -532,11 +532,11 @@ class MatchActors:
   def poll(self):
     """What happened since the last poll: (finished blocks, the earliest
     first; episode infos; agent steps played)."""
-    finished = self.arrays['finished']
-    # A copy: the matches write to it meanwhile.
-    blocks = np.flatnonzero(finished.copy())
+    still_written = self.arrays['finished']
+    finished = still_written.copy()
+    blocks = np.flatnonzero(finished)
     blocks = blocks[np.argsort(finished[blocks], kind='stable')].tolist()
-    finished[blocks] = 0
+    still_written[blocks] = 0
     self._hand_out()
     steps = self.arrays['steps'].copy()
     played = int((steps - self._counted).sum()) * self.agents_per_match

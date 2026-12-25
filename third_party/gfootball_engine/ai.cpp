@@ -17,6 +17,7 @@
 #include "src/entity_rows.hpp"
 #include "src/entity_trainer.hpp"
 #include "src/game_env.hpp"
+#include "src/onthepitch/shortcuts.hpp"
 #include <Python.h>
 
 #ifdef WIN32
@@ -119,14 +120,16 @@ class EntityPolicy_Python : public entity_policy::EntityPolicy {
   }
 
   bool pack_python(const object& weights) {
+    const ArrayMemory<char> memory(weights, WeightsSize(), true);
+    if (!Pack(memory.get())) return false;
     keep_ = weights;
-    return Pack(ArrayMemory<char>(weights, WeightsSize(), true).get());
+    return true;
   }
 
-  // The network reads the array from now on: keep_ holds on to it.
   void use_python(const object& weights) {
+    const ArrayMemory<char> memory(weights, WeightsSize(), false);
+    Use(memory.get());
     keep_ = weights;
-    Use(ArrayMemory<char>(weights, WeightsSize(), false).get());
   }
 
   void act_python(const object& observations, int rows, const object& restart,
@@ -363,6 +366,7 @@ BOOST_PYTHON_MODULE(_gameplayfootball) {
   bp::scope().attr("PITCH_SCALE_MAX") = pitchScaleMax;
   // The length of the array GameEnv.observe fills.
   bp::scope().attr("MATCH_STATE_SIZE") = +match_state::kSize;
+  bp::scope().attr("CHECKS_SHORTCUTS") = +checkShortcuts;
   bp::def("entity_rows", &entity_rows_python);
   bp::def("press_buttons", &press_buttons_python);
 
@@ -376,6 +380,7 @@ BOOST_PYTHON_MODULE(_gameplayfootball) {
       .def("use", &EntityPolicy_Python::use_python)
       .def("act", &EntityPolicy_Python::act_python);
 
+  bp::scope().attr("ENTITY_TRAINER_STATISTICS") = +entity_trainer::kStatistics;
   bp::def("entity_trainer_supports",
           &entity_trainer::EntityTrainer::Supports);
   class_<EntityTrainer_Python, boost::noncopyable>(

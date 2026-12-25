@@ -15,8 +15,6 @@ import torch
 from gfootball.env import entity_kernels
 from gfootball.env import match_actors
 
-# PpoUpdate.LOSS_NAMES.
-_STATISTICS = 11
 _CACHE_LINE = 64
 
 
@@ -122,7 +120,7 @@ class CpuPpo:
     group, = self.optimizer.param_groups
     adam = np.array([learning_rate, *group['betas'], group['eps'],
                      self.config['max_grad_norm']], np.float64)
-    totals = np.zeros(_STATISTICS)
+    totals = np.zeros(libgame.ENTITY_TRAINER_STATISTICS)
     self.trainer.update(
         segments, self._loss(uniform_kl_weight), adam, int(self._steps),
         self._parameters, self._averages, self._squares, totals)
@@ -132,7 +130,7 @@ class CpuPpo:
   def gradient(self, segments, uniform_kl_weight):
     """The gradient of every parameter for a step on `segments` (by name,
     before clipping), and the loss statistics."""
-    flat, totals = _aligned(self.trainer.size()), np.zeros(_STATISTICS)
+    flat, totals = _aligned(self.trainer.size()), np.zeros(libgame.ENTITY_TRAINER_STATISTICS)
     self.trainer.gradient(segments, self._loss(uniform_kl_weight),
                           self._parameters, flat, totals)
     return {name: torch.from_numpy(flat[offset:offset + size]).view(

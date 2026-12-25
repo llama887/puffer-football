@@ -41,7 +41,9 @@ _ROWS_PER_WARP = 4
 # Of layer_kernels.cu: rows a thread block works on at once, its threads, and
 # the shared memory of a backward pass through attention (AttentionRoom).
 _GROUP = 2
-_BRANCH_THREADS = 256
+_LANES = 32
+_BRANCH_WARPS = 8
+_BRANCH_THREADS = _BRANCH_WARPS * _LANES
 _ATTENTION_ROOM = 2 * (10 * _GROUP * TOKENS * WIDTH + 8 * TOKENS * 32 +
                        8 * WIDTH)
 
@@ -87,7 +89,8 @@ class _Kernels:
         'BALL_OFFSET_Y': player['ball_offset_y'],
         'PITCH_X': '((float){:.9g})'.format(float(entity.PITCH_SIZE[0])),
         'PITCH_Y': '((float){:.9g})'.format(float(entity.PITCH_SIZE[1])),
-        'POST_Y': '0.044f',
+        'POST_Y': '0.044f', 'LANES': _LANES, 'GROUP': _GROUP,
+        'WARPS': _BRANCH_WARPS, 'ATTENTION_ROOM': _ATTENTION_ROOM,
     }
     source = ''.join('#define {} {}\n'.format(*item)
                      for item in defines.items())

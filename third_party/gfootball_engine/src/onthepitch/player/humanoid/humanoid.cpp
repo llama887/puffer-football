@@ -26,6 +26,7 @@
 #include "../player.hpp"
 #include "../../team.hpp"
 #include "../../match.hpp"
+#include "../../shortcuts.hpp"
 
 #include "../../../main.hpp"
 
@@ -1395,6 +1396,7 @@ bool Humanoid::SelectAnim(const PlayerCommand &command,
 
   if (localInterruptAnim != e_InterruptAnim_ReQueue || currentAnim.frameNum > 12) CalculateFactualSpatialState();
 
+  bool ruledOut = false;
   // Usually no animation of this kind can reach the ball at all.
   if (match->GetBallRetainer() == 0 &&
       (command.desiredFunctionType == e_FunctionType_BallControl ||
@@ -1410,7 +1412,8 @@ bool Humanoid::SelectAnim(const PlayerCommand &command,
     const std::vector<TouchBound> &bounds = anims->GetTouchBounds(functionType);
     if (!bounds.empty()) {
       TouchReach reach(match, currentMentalImage, player, spatialState, functionType, preferPassAndShot);
-      if (std::none_of(bounds.begin(), bounds.end(), [&](const TouchBound &bound) { return reach.Possible(bound); })) return false;
+      ruledOut = std::none_of(bounds.begin(), bounds.end(), [&](const TouchBound &bound) { return reach.Possible(bound); });
+      if (ruledOut && !checkShortcuts) return false;
     }
   }
 
@@ -1677,7 +1680,18 @@ bool Humanoid::SelectAnim(const PlayerCommand &command,
   }
 
   if (justBestMovement) {
-    dataSet.assign(1, GetBestMovementAnim(dataSet, command.useDesiredMovement, command.useDesiredLookAt));
+    const int best = GetBestMovementAnim(dataSet, command.useDesiredMovement, command.useDesiredLookAt);
+    if (checkShortcuts) {
+      if (command.useDesiredMovement) _KeepBestDirectionAnims(dataSet, command, true);
+      if (command.useDesiredMovement && command.useDesiredLookAt) _KeepBestBodyDirectionAnims(dataSet, command, true);
+      SortByPriorityVariable(dataSet);
+      SortByIdleVariable(dataSet);
+      SortByFootSimilarity(dataSet);
+      SortByIncomingBodyDirectionSimilarity(dataSet);
+      SortByIncomingVelocitySimilarity(dataSet);
+      assert(*dataSet.begin() == best);
+    }
+    dataSet.assign(1, best);
   } else {
     SortByIdleVariable(dataSet);
     SortByFootSimilarity(dataSet);
@@ -1797,6 +1811,8 @@ bool Humanoid::SelectAnim(const PlayerCommand &command,
       selectedAnimID = -1;
     }
   }
+
+  assert(!ruledOut || selectedAnimID == -1);
 
   // make it so
 
@@ -2028,6 +2044,7 @@ signed int Humanoid::GetBestCheatableAnimID(const DataSet &sortedDataSet, bool u
     Animation *anim = anims->GetAnim(*iter);
 
     const AnimTraits &traits = anims->GetTraits(*iter);
+    bool ruledOut = false;
     if (traits.touchBounded && match->GetBallRetainer() != player) {
       const int touchFrame = traits.touches[0].first;
       bool possible = reach.Possible(touchFrame, traits.touchOffset);
@@ -2035,7 +2052,8 @@ signed int Humanoid::GetBestCheatableAnimID(const DataSet &sortedDataSet, bool u
         CalculatePhysicsVector(anim, useDesiredMovement, desiredMovement, useDesiredBodyDirection, desiredBodyDirectionRel, positions_ret, rotationSmuggle_ret_tmp, touchFrame + 1);
         possible = reach.Possible(touchFrame, traits.touchOffset, positions_ret[touchFrame]);
       }
-      if (!possible) {
+      ruledOut = !possible;
+      if (ruledOut && !checkShortcuts) {
         iter++;
         continue;
       }
@@ -2213,6 +2231,7 @@ signed int Humanoid::GetBestCheatableAnimID(const DataSet &sortedDataSet, bool u
         if (bodyBallDistanceAdvantage >= 1.0f ||
             match->GetBallRetainer() == player) {
           DO_VALIDATION;
+          assert(!ruledOut);
           found = true;
 
           bestAnimID = (signed int)*iter;

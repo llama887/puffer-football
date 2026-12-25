@@ -123,6 +123,14 @@ def set_learning_rate(optimizer, value):
       group['lr'] = value
 
 
+def record_graph(graph, optimizer=None, **options):
+  """torch.cuda.graph that other threads may launch kernels during, for steps
+  of `optimizer` that find its state in place."""
+  assert optimizer is None or optimizer.state, (
+      'a captured first step would start Adam over on every replay')
+  return torch.cuda.graph(graph, capture_error_mode='thread_local', **options)
+
+
 def normalize_advantages(advantages):
   advantages = advantages.float()
   return ((advantages - advantages.mean()) /
@@ -771,9 +779,7 @@ class SegmentCollector:
         run()
     stream.synchronize()
     self._graph = torch.cuda.CUDAGraph()
-    # thread_local: the GPU filler thread keeps replaying its own graph.
-    with torch.cuda.graph(self._graph, stream=stream,
-                          capture_error_mode='thread_local'):
+    with record_graph(self._graph, stream=stream):
       run()
     self.agent_h.copy_(memory[0])
     self.agent_c.copy_(memory[1])
@@ -863,8 +869,7 @@ class ActorCollector:
     self.discarded_steps = self.dropped_segments = 0
     # `act` stays 0: the matches' own time is in vecenv.arrays.
     self.seconds = dict(batches=0, receive=0.0, act=0.0, book=0.0)
-    turns = self._turns(lag, self.num_matches, self.horizon)
-    vecenv.take_turns(turns)
+    vecenv.take_turns(self._turns(lag, self.num_matches, self.horizon))
     # Segments every match may have played so far, up to its turn.
     self._allowed = 0
     self._cuda = self.device.type == 'cuda'
@@ -878,9 +883,7 @@ class ActorCollector:
       weakref.finalize(self, torch.cuda.cudart().cudaHostUnregister,
                        self._host.data_ptr()).atexit = False
       self._upload_stream = torch.cuda.Stream(device=self.device)
-      # An update may be using an epoch's worth while the matches play theirs,
-      # and, if that is how late they are, the one after.
-      slots = (3 if turns.max() == self.horizon else 2) * self.blocks_per_epoch
+      slots = 2 * self.blocks_per_epoch
       self.slots = torch.zeros(slots, self._host.shape[1], device=self.device)
       # Another stream fills them: not before they are zeroed.
       torch.cuda.current_stream().synchronize()
@@ -918,6 +921,7 @@ class ActorCollector:
     if self.overlap:
       self._updater = concurrent.futures.ThreadPoolExecutor(
           1, thread_name_prefix='ppo-update')
+    vecenv.allow(self._allowed)
     self.publish_weights()
     self._finish_publishing(wait=True)
 
@@ -925,11 +929,15 @@ class ActorCollector:
   def _turns(lag, matches, horizon):
     """The step of its segments at which each match takes new weights: spread
     evenly, as widely as a mean of `lag` segments leaves room for."""
-    if not 0 <= lag <= 1:
-      raise ValueError('the lag is a share of an epoch, not {}'.format(lag))
+    if not 0 <= lag < 1:
+      raise ValueError('the lag is a share of an epoch below 1, not {}: '
+                       'matches a whole segment late would put two segments '
+                       'of one match into an epoch'.format(lag))
     low, high = max(0.0, 2 * lag - 1), min(1.0, 2 * lag)
     share = (np.arange(matches) + 0.5) / matches
-    return np.floor((low + (high - low) * share) * horizon).astype(np.int64)
+    turns = np.floor((low + (high - low) * share) * horizon).astype(np.int64)
+    assert turns.max() < horizon
+    return turns
 
   def publish_weights(self):
     """Send the policy's weights to the matches: starts the copy, a later
@@ -1162,6 +1170,7 @@ class PpoUpdate:
     self._gradients = None
     if (self.compile_encoder and rollout.observations.is_cuda and
         ppo_kernels.supports(self._capture_policy)):
+      assert ppo_kernels._STATISTICS == len(self.LOSS_NAMES)
       self._gradients = ppo_kernels.PpoGradients(
           self._capture_policy, rollout, config)
 
@@ -1274,8 +1283,7 @@ class PpoUpdate:
       if self._update_pool is None:
         self._update_pool = torch.cuda.graph_pool_handle()
       graph = torch.cuda.CUDAGraph()
-      with torch.cuda.graph(graph, pool=self._update_pool,
-                            capture_error_mode='thread_local'):
+      with record_graph(graph, self.optimizer, pool=self._update_pool):
         self._fused_steps(self._update_rows)
       self._update_graph = graph
       self.captures += 1
@@ -1453,9 +1461,7 @@ class PpoUpdate:
     previous = self._update_graph
     graph = torch.cuda.CUDAGraph()
     steps = self.optimizer_steps
-    # thread_local: the GPU filler thread keeps launching its own kernels.
-    with torch.cuda.graph(graph, pool=self._update_pool,
-                          capture_error_mode='thread_local'):
+    with record_graph(graph, self.optimizer, pool=self._update_pool):
       self._step(policy, self._update_rows, static)
     self.optimizer_steps = steps
     self._update_graph = graph
@@ -1521,6 +1527,7 @@ class BlockUpdate:
     steps = self.epochs * self.minibatches
     size = self.rows // self.minibatches
     self._stream = torch.cuda.Stream(device=device)
+    self._logging_stream = torch.cuda.Stream(device=device)
     # Held while updates are under way.
     self._gpu, self._under_way = GpuTurn(device), 0
     self._turns, self._turn, self._ran = [], 0, False
@@ -1550,6 +1557,7 @@ class BlockUpdate:
     if not self._under_way:
       self._gpu.take()
     self._under_way += 1
+    assert self._under_way <= len(self._turns), 'every graph is in use'
     ppo._begin()
     slots = self.collector.claim_slots()
     size = self.rows // self.minibatches
@@ -1587,8 +1595,7 @@ class BlockUpdate:
     if ppo._update_pool is None:
       ppo._update_pool = torch.cuda.graph_pool_handle()
     turn.graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(turn.graph, pool=ppo._update_pool,
-                          capture_error_mode='thread_local'):
+    with record_graph(turn.graph, ppo.optimizer, pool=ppo._update_pool):
       self._run(turn)
     ppo.captures += 1
 
@@ -1612,14 +1619,16 @@ class BlockUpdate:
         self.epoch, index, memory.get('lstm_h'), memory.get('lstm_c'))
     return outputs[..., :-1], outputs[..., -1]
 
-  @staticmethod
-  def follow(update, function):
-    """Have function() run right behind `update`: put on the GPU's queue."""
+  def follow(self, update, function):
+    """Have function() run right behind `update`, which is done when it is:
+    until then nothing may overwrite the segments function() reads."""
     update.diagnostics = function()
+    self._stream.wait_stream(torch.cuda.current_stream())
+    update.done = self._stream.record_event()
 
   def side_stream(self):
     """Context in which reading from the GPU does not wait for updates."""
-    return torch.cuda.stream(self._stream)
+    return torch.cuda.stream(self._logging_stream)
 
   def finish(self, update):
     """After update.done: the matches get the weights.  Returns the loss
@@ -1652,6 +1661,8 @@ class CpuBlockUpdate:
     self.minibatches = min(self.rows,
                            max(1, int(config.get('num_minibatches', 1))))
     ppo.last_minibatches = self.minibatches
+    assert (cpu_ppo.libgame.ENTITY_TRAINER_STATISTICS ==
+            len(PpoUpdate.LOSS_NAMES))
     # Copies of the new weights for the matches, in turns: the next update may
     # be working on the policy's.
     self._weights = published_weights(policy)
@@ -1774,9 +1785,6 @@ class FootballPuffeRL(pufferl.PuffeRL):
           eps=config['adam_eps'], capturable=True, fused=True)
     # The ADR randomizer that records probe results (set by main).
     self.adr = None
-    # The acting policy's log-probabilities of every choice (each action, or
-    # each direction and each button), per stored step: the past KL's pi_data
-    # (PpoUpdate).  PuffeRL keeps only the sampled action's.
     self.acting_log_probabilities = torch.zeros(
         *self.logprobs.shape, self.uncompiled_policy.choice_count,
         device=self.logprobs.device)
@@ -3178,8 +3186,9 @@ def build_parser():
   parser.add_argument('--acting-lag', type=float, default=0.6,
                       help='with --worker-actors: the share of the steps of '
                            'an epoch that the policy before the current one '
-                           'played, 0 to 1.  0 learns fastest at first and '
-                           'loses entropy sooner; 1 keeps the CPUs busiest; '
+                           'played, 0 to below 1.  0 learns fastest at first '
+                           'and loses entropy sooner; near 1 keeps the CPUs '
+                           'busiest; '
                            'the default has the data as old as when matches '
                            'that the trainer acts for play on during updates')
   parser.add_argument('--compile-encoder', action=argparse.BooleanOptionalAction,

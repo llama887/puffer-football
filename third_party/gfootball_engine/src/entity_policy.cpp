@@ -1,5 +1,6 @@
 #include "entity_policy.hpp"
 
+#include <cassert>
 #include <map>
 #include <stdexcept>
 #include <vector>
@@ -603,7 +604,10 @@ struct EntityPolicy::Network {
   void Reserve(int rows) {
     const size_t few = RoundUp(rows, 16);
     inputs.Resize(few * std::max(kPooled, 2 * hidden));
-    sums.Resize(few * std::max(4 * hidden, 2 * kWidth));
+    sums.Resize(few * std::max({4 * hidden, 2 * kWidth, pooled.out_stride(),
+                                direction_head.out_stride(),
+                                button_head.out_stride(),
+                                critic.out_stride()}));
     encoded.Resize(few * hidden);
     globals.Resize(few * 2 * kWidth);
     work.Resize(1);
@@ -1017,14 +1021,11 @@ struct EntityPolicy::Network {
       const float whole = _mm512_reduce_add_ps(total);
       const float log_whole = std::log(whole);
       for (int i = 0; i < count; i++) out[i] -= log_whole;
-      float left = static_cast<float>(uniform[2 * r]) * whole;
+      constexpr double kErrorOfWhole = 1e-6;
+      double left = std::min(uniform[2 * r], 1.0 - kErrorOfWhole) * whole;
       int choice = 0;
-      for (; choice < count - 1; choice++) {
-        left -= share[choice];
-        if (left < 0.0f) break;
-      }
-      // Rounding can run past the end: never pick what has no chance.
-      while (choice > 0 && share[choice] == 0.0f) choice--;
+      while (choice < count && (left -= share[choice]) >= 0.0) choice++;
+      assert(choice < count);
       choices[r] = choice;
       chosen[r] += out[choice];
     }
@@ -1121,7 +1122,18 @@ bool EntityPolicy::Load(const std::string& name, const float* values,
 
 size_t EntityPolicy::WeightsSize() const { return network_->weights_size; }
 
+namespace {
+
+void NeedCacheLines(const char* weights) {
+  if (reinterpret_cast<uintptr_t>(weights) % 64 != 0) {
+    throw std::invalid_argument("the weights must start on a cache line");
+  }
+}
+
+}  // namespace
+
 bool EntityPolicy::Pack(char* weights) {
+  NeedCacheLines(weights);
   if (!network_->missing.empty()) return false;
   network_->Place(weights);
   network_->Pack();
@@ -1137,6 +1149,7 @@ bool EntityPolicy::Finish() {
 }
 
 void EntityPolicy::Use(const char* weights) {
+  NeedCacheLines(weights);
   network_->Place(const_cast<char*>(weights));
   network_->ready = true;
 }

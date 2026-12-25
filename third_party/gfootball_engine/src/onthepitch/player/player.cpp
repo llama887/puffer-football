@@ -24,6 +24,7 @@
 #include <cmath>
 
 #include "../match.hpp"
+#include "../shortcuts.hpp"
 #include "../team.hpp"
 
 #include "controller/elizacontroller.hpp"
@@ -218,11 +219,20 @@ class BallReach {
         !Offset(target, distance, x, y) ||
         !(Obvious(x, y, time_ms, usual, optimistic) ||
           Estimate(x, y, time_ms, usual, optimistic))) {
-      const TimeNeeded result = AI_GetTimeNeededForDistance_ms(
-          position, movement, target, maxVelocity, precise, time_ms);
-      usual = result.usual_ms <= time_ms;
-      optimistic = result.optimistic_ms <= time_ms;
+      Simulate(target, time_ms, usual, optimistic);
+    } else if (checkShortcuts) {
+      bool simulatedUsual, simulatedOptimistic;
+      Simulate(target, time_ms, simulatedUsual, simulatedOptimistic);
+      assert(usual == simulatedUsual && optimistic == simulatedOptimistic);
     }
+  }
+
+  void Simulate(const Vector3 &target, unsigned int time_ms, bool &usual,
+                bool &optimistic) const {
+    const TimeNeeded result = AI_GetTimeNeededForDistance_ms(
+        position, movement, target, maxVelocity, precise, time_ms);
+    usual = result.usual_ms <= time_ms;
+    optimistic = result.optimistic_ms <= time_ms;
   }
 
  private:
@@ -395,6 +405,16 @@ void BallSearch::Add(const Vector3 &position, const Vector3 &movement,
 
 void BallSearch::Run(const Ball &ball) {
 #ifdef __AVX512F__
+  if (checkShortcuts) {
+    BallSearch alone = *this;
+    for (int i = 0; i < count; i++) alone.Search(ball, i);
+    SearchTogether(ball);
+    for (int i = 0; i < count; i++) {
+      assert(usual_ms[i] == alone.usual_ms[i]);
+      assert(optimistic_ms[i] == alone.optimistic_ms[i]);
+    }
+    return;
+  }
   SearchTogether(ball);
 #else
   for (int i = 0; i < count; i++) Search(ball, i);
@@ -411,7 +431,10 @@ void BallSearch::Search(const Ball &ball, int number) {
        ms += timeStep_ms) {
     DO_VALIDATION;
     const Vector3 ballPos = ball.Predict(ms);
-    const float ballDist = (position - ballPos.Get2D()).GetLength();
+    const Vector3 toBall = position - ballPos.Get2D();
+    const float ballDist = std::sqrt(toBall.coords[0] * toBall.coords[0] +
+                                     toBall.coords[1] * toBall.coords[1] +
+                                     toBall.coords[2] * toBall.coords[2]);
     // Most balls are obviously out of reach; no need to work out by how much.
     if (ballPos.coords[2] < 1.5f &&
         (ballDist > reach.DetailedDistance() - 0.01f ||
@@ -433,6 +456,10 @@ void BallSearch::Search(const Ball &ball, int number) {
           break;
         }
       }
+    } else if (checkShortcuts && ballPos.coords[2] < 1.5f) {
+      bool usual, optimistic;
+      reach.Simulate(ballPos.Get2D(), ms, usual, optimistic);
+      assert(!usual && !optimistic);
     }
 
     // refine timestep (optimisation)

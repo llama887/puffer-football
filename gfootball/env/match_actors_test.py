@@ -45,6 +45,15 @@ def _named_arrays(policy):
           for name, value in train_puffer.published_weights(policy)]
 
 
+def _acting(policy):
+  network = NETWORK.build()
+  load_entity_network(network, _named_arrays(policy))
+  weights = match_actors._shared_array((network.weights_size(),), np.int8)
+  assert network.pack(weights)
+  network.use(weights)
+  return network
+
+
 def _matches(count, carry_memory, shared):
   return make_vector_env(
       num_envs=count, num_workers=count, seed=11,
@@ -62,12 +71,7 @@ class MatchActorsTest(absltest.TestCase):
     """Scores, values and memory, with hidden rows, absent players and
     episode starts; the actions are drawn from the scores it reports."""
     policy = _policy()
-    network = NETWORK.build()
-    load_entity_network(network, _named_arrays(policy))
-    # Page-aligned: the policy reads whole cache lines.
-    weights = match_actors._shared_array((network.weights_size(),), np.int8)
-    self.assertTrue(network.pack(weights))
-    network.use(weights)
+    network = _acting(policy)
     rng = np.random.default_rng(0)
     state = {'lstm_h': torch.zeros(AGENTS, 256),
              'lstm_c': torch.zeros(AGENTS, 256), 'choices': True}
@@ -113,6 +117,26 @@ class MatchActorsTest(absltest.TestCase):
     # 1320 draws each: within five standard deviations.
     self.assertLess(np.abs((drawn - expected) /
                            np.sqrt(expected + 1)).max(), 5)
+
+  def test_rounding_never_draws_an_action_without_a_chance(self):
+    policy = _policy()
+    hopeless = {'actor_direction': slice(40, 50), 'actor_button': slice(5, 10)}
+    with torch.no_grad():
+      for head, choices in hopeless.items():
+        getattr(policy, head).bias[choices] -= 60
+    network = _acting(policy)
+    rng = np.random.default_rng(0)
+    actions = np.zeros(AGENTS, np.int32)
+    almost_one = np.full(2 * AGENTS, np.nextafter(1.0, 0.0))
+    for _ in range(50):
+      rows = (2 * rng.random((AGENTS, entity.SIZE)) - 1).astype(np.float32)
+      network.act(rows.reshape(-1), AGENTS, np.ones(AGENTS, bool),
+                  np.zeros(AGENTS * 256, np.float32),
+                  np.zeros(AGENTS * 256, np.float32), almost_one, actions,
+                  np.zeros(AGENTS * 60, np.float32),
+                  np.zeros(AGENTS, np.float32), np.zeros(AGENTS, np.float32))
+      self.assertLess((actions // 10).max(), 40)
+      self.assertLess((actions % 10).max(), 5)
 
   def test_training_replays_what_the_matches_recorded(self):
     """Segment for segment, the policy started from the recorded memory gives
@@ -238,6 +262,33 @@ class MatchActorsTest(absltest.TestCase):
                     segment['terminals'][:, 0])))[1].flatten().numpy()
           np.testing.assert_allclose(before['bootstrap_values'][active],
                                      wanted[active], atol=0.08)
+
+  def test_every_epoch_has_one_segment_of_every_match(self):
+    turns = train_puffer.ActorCollector._turns
+    for lag in (0.0, 0.3, 0.6, 0.999):
+      for matches in (1, 7, 48):
+        steps = turns(lag, matches, HORIZON)
+        self.assertGreaterEqual(steps.min(), 0)
+        self.assertLess(steps.max(), HORIZON)
+    for lag in (-0.1, 1, 1.5):
+      with self.assertRaises(ValueError):
+        turns(lag, 4, HORIZON)
+
+  def test_no_match_plays_before_it_is_allowed_to(self):
+    shared = adr.shared_ranges()
+    adr.AutomaticDomainRandomization(shared=shared)
+    matches = _matches(1, True, shared)
+    try:
+      matches.allow(0)
+      matches.async_reset(5)
+      matches.publish(_named_arrays(_policy()))
+      time.sleep(0.2)
+      self.assertEqual(matches.arrays['steps'][0], 0)
+      matches.allow(1)
+      while not matches.poll()[0]:
+        matches.wait()
+    finally:
+      matches.close()
 
   def test_evaluation_repeats_itself(self):
     """The same policy and seed play the same episodes, whatever the pool did

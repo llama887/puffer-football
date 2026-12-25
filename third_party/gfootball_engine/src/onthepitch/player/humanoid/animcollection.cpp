@@ -16,6 +16,7 @@
 // i do not offer support, so don't ask. to be used for inspiration :)
 
 #include "animcollection.hpp"
+#include "../../shortcuts.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -800,6 +801,10 @@ void AnimCollection::CrudeSelection(DataSet &dataSet,
     const auto found = selectionByKind.find(kind);
     if (found != selectionByKind.end()) {
       ofKind = &found->second;
+      if (checkShortcuts) {
+        SelectByKind(rare, query);
+        assert(rare == *ofKind);
+      }
     } else {
       if (selectionByKind.size() >= 4096) selectionByKind.clear();
       DataSet &selection = selectionByKind[kind];

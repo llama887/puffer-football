@@ -115,6 +115,7 @@ class Tiles {
       uint16_t bytes[16] = {};
       uint8_t rows[16] = {};
     } config;
+    static_assert(sizeof(config) == 64, "the size of a tile configuration");
     for (int i = 0; i < 8; i++) {
       config.bytes[i] = 64;
       config.rows[i] = 16;

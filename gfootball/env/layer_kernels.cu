@@ -14,11 +14,13 @@
 //   C: rows g and g + 8, columns 2t and 2t + 1, in float32.
 
 enum {
-  GROUP = 2, WARPS = 8,
   GROUP_TOKENS = GROUP * TOKENS, TILES = GROUP_TOKENS / 16,
   OWN = GROUP_TOKENS / WARPS,  // tokens a warp normalizes
   SCRATCH = 32
 };
+static_assert(TILES * 16 == GROUP_TOKENS && OWN * WARPS == GROUP_TOKENS,
+              "tiles and warps share the tokens of a group evenly");
+static_assert(WARPS == GROUP * HEADS, "a warp works on one head of one row");
 #define G (threadIdx.x % LANES / 4)
 #define PAIR (threadIdx.x % 4 * 2)
 
@@ -615,6 +617,8 @@ struct AttentionRoom {
   // Tiles read past the 24 tokens of a row (and drop what they read).
   S margin[8 * D];
 };
+static_assert(sizeof(AttentionRoom) == ATTENTION_ROOM,
+              "launch_branch reserves the memory that attention needs");
 
 extern "C" __global__ void attention_backward(
     const S* before, S* grad, const float* gain, const float* gain_bias,
