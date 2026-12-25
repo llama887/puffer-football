@@ -1,5 +1,5 @@
 """The hand-written networks must stay well ahead of PyTorch, on this machine
-and with as many threads.  Needs a CPU with AMX; also uses a GPU if there is one.
+and with as many threads.  Skips what needs an AMX CPU or a GPU without one.
 """
 
 import sys
@@ -88,7 +88,9 @@ def main():
   measured = dict(zip(TIMES_FASTER, (acting, cpu_gradients, gpu_gradients)))
   slow = False
   for name, needed in TIMES_FASTER.items():
-    if 'GPU' in name and not torch.cuda.is_available():
+    if not (torch.cuda.is_available() if 'GPU' in name else
+            match_actors.supported()):
+      print('skip {}: not on this machine'.format(name), flush=True)
       continue
     pytorch, own = measured[name]()
     slow |= pytorch < needed * own
