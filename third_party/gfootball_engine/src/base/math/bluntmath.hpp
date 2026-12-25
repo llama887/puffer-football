@@ -18,6 +18,7 @@
 #ifndef _hpp_bluntmath
 #define _hpp_bluntmath
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <assert.h>
@@ -88,6 +89,25 @@ namespace blunted {
   }
 
   radian ModulateIntoRange(real min, real max, radian value);
+
+  // std::atan2 to within rounding (2e-7), inline: players ask for angles
+  // hundreds of times a step.
+  inline float ArcTangent(float y, float x) {
+    const float absX = std::fabs(x), absY = std::fabs(y);
+    const float ratio = std::min(absX, absY) / std::max(std::max(absX, absY), 1e-30f);
+    const float square = ratio * ratio;
+    float sum = -0.00435537007f;
+    sum = sum * square + 0.0230400059f;
+    sum = sum * square - 0.0577734038f;
+    sum = sum * square + 0.0979422107f;
+    sum = sum * square - 0.139765769f;
+    sum = sum * square + 0.199627027f;
+    sum = sum * square - 0.333316594f;
+    float angle = sum * square * ratio + ratio;
+    angle = absY > absX ? 0.5f * pi - angle : angle;
+    angle = x < 0.0f ? pi - angle : angle;
+    return std::copysign(angle, y);
+  }
 }
 
 #endif

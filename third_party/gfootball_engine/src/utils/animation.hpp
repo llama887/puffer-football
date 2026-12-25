@@ -280,6 +280,11 @@ e_FunctionType StringToFunctionType(e_DefString fun);
       }
     }
 
+    // For a query: like set(), but get() doesn't find it.
+    void set_incoming_special_state(const std::string &value) {
+      _incoming_special_state = value;
+    }
+
     void set_specialvar1(float v) { DO_VALIDATION;
       _specialvar1 = v;
     }
@@ -358,6 +363,12 @@ e_FunctionType StringToFunctionType(e_DefString fun);
                  MovementHistory *movementHistory = 0, int timeDiff_ms = 10,
                  bool noPos = false, bool updateSpatial = true);
 
+      // The pose Apply() gives without smoothing or cosmetic offsets, as local
+      // joint rotations plus the position of the root ("player") node.
+      void SamplePose(int frame, const Vector3 &basePos, radian baseRot,
+                      bool noPos, Quaternion *rotations,
+                      Vector3 &rootPosition) const;
+
       // returns end position - start position
       Vector3 GetTranslation() const;
       Vector3 GetIncomingMovement() const;
@@ -393,7 +404,7 @@ e_FunctionType StringToFunctionType(e_DefString fun);
       std::vector<NodeAnimation *> &GetNodeAnimations() { DO_VALIDATION;
         return nodeAnimations;
       }
-      mutable float order_float = 0;
+      int collectionIndex = 0; // place in the AnimCollection
       void ProcessState(EnvState* state);
 
     protected:

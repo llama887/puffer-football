@@ -257,6 +257,11 @@ class GameContext {
   boost::shared_ptr<MenuTask> menuTask;
   boost::shared_ptr<Scene2D> scene2D;
   boost::shared_ptr<Scene3D> scene3D;
+  // Started without a renderer, which it can then never have: matches leave
+  // out everything that is only drawn (meshes, textures, nets, captions).
+  bool headless = false;
+  // The skeleton every humanoid is a copy of.
+  boost::intrusive_ptr<Node> playerNode;
   boost::intrusive_ptr<Node> fullbodyNode;
   boost::intrusive_ptr<Node> goalsNode;
   // The x of every vertex of the goals as the model has it (full-size pitch);
@@ -316,6 +321,9 @@ ScenarioConfig& GetScenarioConfig();
 GameConfig& GetGameConfig();
 
 const std::vector<AIControlledKeyboard*> &GetControllers();
+
+// GameContext::playerNode, loaded on first use.
+boost::intrusive_ptr<Node> GetPlayerNode();
 
 void run_game(Properties* input_config, bool render);
 void randomize(unsigned int seed);

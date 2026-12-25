@@ -111,9 +111,21 @@ void randomize(unsigned int seed) {
   randomseed(seed); // for the boost random
 }
 
+boost::intrusive_ptr<Node> GetPlayerNode() {
+  boost::intrusive_ptr<Node> &playerNode = GetContext().playerNode;
+  if (!playerNode) {
+    ObjectLoader loader;
+    playerNode = loader.LoadObject("media/objects/players/player.object");
+    playerNode->SetName("player");
+    playerNode->SetLocalMode(e_LocalMode_Absolute);
+  }
+  return playerNode;
+}
+
 void run_game(Properties* input_config, bool render) {
   DO_VALIDATION;
   game->context->config = input_config;
+  game->context->headless = !render;
   Initialize();
   randomize(0);
 

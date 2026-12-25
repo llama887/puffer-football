@@ -268,6 +268,9 @@ set(CORE_SOURCES
    src/misc/perlin.cpp
    src/misc/hungarian.cpp
    src/gametask.cpp
+   src/entity_policy.cpp
+   src/entity_rows.cpp
+   src/entity_trainer.cpp
    src/utils.cpp
    src/main.cpp
    src/gamedefines.cpp

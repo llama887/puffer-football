@@ -13,6 +13,9 @@
 
 #undef NDEBUG
 
+#include "src/entity_policy.hpp"
+#include "src/entity_rows.hpp"
+#include "src/entity_trainer.hpp"
 #include "src/game_env.hpp"
 #include <Python.h>
 
@@ -23,14 +26,290 @@
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include <boost/interprocess/sync/interprocess_mutex.hpp>
 #include <boost/python/suite/indexing/vector_indexing_suite.hpp>
+#include <type_traits>
 
 namespace bp = boost::python;
 using namespace boost::python;
 using namespace boost::interprocess;
 using std::string;
 
+// The memory of a C-contiguous array (anything with the buffer protocol) of
+// exactly `size` elements of type T.
+template <typename T>
+class ArrayMemory {
+ public:
+  ArrayMemory(const object& array, Py_ssize_t size, bool writable) {
+    if (PyObject_GetBuffer(array.ptr(), &view_,
+                           PyBUF_C_CONTIGUOUS | PyBUF_FORMAT |
+                               (writable ? PyBUF_WRITABLE : 0)) != 0) {
+      throw_error_already_set();
+    }
+    const char type = view_.format ? view_.format[0] : '\0';
+    if (type != Type() || view_.itemsize != sizeof(T) ||
+        view_.len != size * static_cast<Py_ssize_t>(sizeof(T))) {
+      PyBuffer_Release(&view_);
+      PyErr_Format(PyExc_ValueError,
+                   "expected a contiguous array of %zd '%c' elements", size,
+                   Type());
+      throw_error_already_set();
+    }
+  }
+  ~ArrayMemory() { PyBuffer_Release(&view_); }
+  ArrayMemory(const ArrayMemory&) = delete;
+  ArrayMemory& operator=(const ArrayMemory&) = delete;
+  T* get() const { return static_cast<T*>(view_.buf); }
+
+ private:
+  static char Type() {
+    return std::is_same<T, double>::value ? 'd'
+           : std::is_same<T, float>::value ? 'f'
+           : std::is_same<T, bool>::value ? '?'
+           : std::is_same<T, long>::value ? 'l'
+           : std::is_same<T, char>::value ? 'b' : 'i';
+  }
+  Py_buffer view_;
+};
+
+// entity_observation.press_buttons: what each agent holds after pressing
+// `first` and then `second` (rows of the tables `keep` and `press`).
+void press_buttons_python(const object& sticky, const object& keep,
+                          const object& press, const object& first,
+                          const object& second) {
+  constexpr int buttons = entity_rows::kSticky;
+  const int agents = len(first), codes = len(keep);
+  const ArrayMemory<float> held(sticky, agents * buttons, true);
+  const ArrayMemory<float> kept(keep, codes * buttons, false);
+  const ArrayMemory<float> pressed(press, codes * buttons, false);
+  const ArrayMemory<long> one(first, agents, false), two(second, agents, false);
+  for (const long* chosen : {one.get(), two.get()}) {
+    for (int agent = 0; agent < agents; agent++) {
+      const long code = chosen[agent];
+      if (code < 0 || code >= codes) {
+        PyErr_SetString(PyExc_IndexError, "no such action");
+        throw_error_already_set();
+      }
+      float* row = held.get() + agent * buttons;
+      for (int i = 0; i < buttons; i++) {
+        row[i] = std::max(row[i] * kept.get()[code * buttons + i],
+                          pressed.get()[code * buttons + i]);
+      }
+    }
+  }
+}
+
+void entity_rows_python(const object& state, const object& sticky,
+                        double length, double width, const object& rows) {
+  entity_rows::Write(
+      ArrayMemory<double>(state, match_state::kSize, false).get(),
+      ArrayMemory<float>(sticky, entity_rows::kAgents * entity_rows::kSticky,
+                         false).get(),
+      length, width,
+      ArrayMemory<float>(rows, entity_rows::kAgents * entity_rows::kSize,
+                         true).get());
+}
+
+// entity_policy::EntityPolicy on numpy arrays.
+class EntityPolicy_Python : public entity_policy::EntityPolicy {
+ public:
+  using entity_policy::EntityPolicy::EntityPolicy;
+
+  bool load_python(const std::string& name, const object& values) {
+    const Py_ssize_t size = len(values);
+    return Load(name, ArrayMemory<float>(values, size, false).get(), size);
+  }
+
+  bool pack_python(const object& weights) {
+    keep_ = weights;
+    return Pack(ArrayMemory<char>(weights, WeightsSize(), true).get());
+  }
+
+  // The network reads the array from now on: keep_ holds on to it.
+  void use_python(const object& weights) {
+    keep_ = weights;
+    Use(ArrayMemory<char>(weights, WeightsSize(), false).get());
+  }
+
+  void act_python(const object& observations, int rows, const object& restart,
+                  const object& hidden_, const object& cell,
+                  const object& uniform, const object& actions,
+                  const object& log_probabilities, const object& chosen,
+                  const object& values) {
+    const ArrayMemory<float> o(observations, rows * entity_rows::kSize, false);
+    const ArrayMemory<bool> r(restart, rows, false);
+    const ArrayMemory<float> h(hidden_, rows * hidden(), true);
+    const ArrayMemory<float> c(cell, rows * hidden(), true);
+    const ArrayMemory<double> u(uniform, 2 * rows, false);
+    const ArrayMemory<int> a(actions, rows, true);
+    const ArrayMemory<float> p(log_probabilities,
+                               rows * (directions() + buttons()), true);
+    const ArrayMemory<float> l(chosen, rows, true);
+    const ArrayMemory<float> v(values, rows, true);
+    Act(o.get(), rows, r.get(), h.get(), c.get(), u.get(), a.get(), p.get(),
+        l.get(), v.get());
+  }
+
+ private:
+  object keep_;
+};
+
+// Lets other Python threads run while it exists.
+class WithoutPython {
+ public:
+  WithoutPython() : state_(PyEval_SaveThread()) {}
+  ~WithoutPython() { PyEval_RestoreThread(state_); }
+  WithoutPython(const WithoutPython&) = delete;
+  WithoutPython& operator=(const WithoutPython&) = delete;
+
+ private:
+  PyThreadState* const state_;
+};
+
+// entity_trainer::EntityTrainer on numpy arrays.
+class EntityTrainer_Python : public entity_trainer::EntityTrainer {
+ public:
+  EntityTrainer_Python(int layers, int hidden, int directions, int buttons,
+                       int horizon, int threads)
+      : EntityTrainer(layers, hidden, directions, buttons, horizon, threads),
+        choices_(directions + buttons), horizon_(horizon) {}
+
+  // (name, offset, size) of every parameter.
+  list parameters_python() const {
+    list result;
+    for (const entity_trainer::Parameter& parameter : parameters()) {
+      result.append(bp::make_tuple(parameter.name, parameter.offset,
+                                   parameter.size));
+    }
+    return result;
+  }
+
+  // `offsets`: where the fields of match_actors.block_fields start in a block.
+  // The arrays of the epoch are read until the next one: `keep_` holds them.
+  long read_python(const object& blocks, const object& taken,
+                   const object& offsets, int agents, double gamma,
+                   double lambda, const object& mean, const object& values,
+                   const object& advantages, const object& returns,
+                   const object& weight, const object& starts,
+                   const object& sums, const object& squares) {
+    const long all = len(blocks), count = len(taken);
+    const long block = len(blocks[0]), steps = count * agents * horizon_;
+    const ArrayMemory<float> data(blocks, all * block, false);
+    const ArrayMemory<long> rows(taken, count, false);
+    const ArrayMemory<long> at(offsets, 12, false);
+    for (int i = 0; i < count; i++) {
+      if (rows.get()[i] < 0 || rows.get()[i] >= all) {
+        PyErr_SetString(PyExc_IndexError, "no such block");
+        throw_error_already_set();
+      }
+    }
+    entity_trainer::Blocks from = {data.get(), static_cast<size_t>(block),
+                                   rows.get(), static_cast<int>(count), agents};
+    size_t* const fields[] = {
+        &from.observations, &from.log_probabilities, &from.actions,
+        &from.logprobs, &from.values, &from.rewards, &from.terminals,
+        &from.bootstrap_rewards, &from.bootstrap_terminals,
+        &from.bootstrap_values, &from.start_hidden, &from.start_cell};
+    for (int i = 0; i < 12; i++) *fields[i] = at.get()[i];
+    const entity_trainer::Epoch epoch = {
+        ArrayMemory<float>(values, steps, true).get(),
+        ArrayMemory<float>(advantages, steps, true).get(),
+        ArrayMemory<float>(returns, steps, true).get(),
+        ArrayMemory<float>(weight, steps, true).get(),
+        ArrayMemory<bool>(starts, steps, true).get()};
+    const ArrayMemory<float> center(mean, entity_rows::kSize, false);
+    const ArrayMemory<double> sum(sums, entity_rows::kSize, true);
+    const ArrayMemory<double> square(squares, entity_rows::kSize, true);
+    keep_ = bp::make_tuple(blocks, values, advantages, returns, weight, starts);
+    segments_ = count * agents;
+    WithoutPython released;
+    return Read(from, gamma, lambda, center.get(), epoch, sum.get(),
+                square.get());
+  }
+
+  // `loss` is (clip, value clip, value, entropy, past KL, uniform KL), `adam`
+  // (rate, beta 1, beta 2, epsilon, largest norm).
+  void update_python(const object& segments, const object& loss,
+                     const object& adam, long taken, const object& parameters,
+                     const object& averages, const object& squares,
+                     const object& statistics) {
+    const int steps = len(segments), count = len(segments[0]);
+    const ArrayMemory<long> index(segments, Py_ssize_t(steps) * count, false);
+    CheckSegments(index.get(), Py_ssize_t(steps) * count);
+    const ArrayMemory<float> flat(parameters, size(), true);
+    const ArrayMemory<float> average(averages, size(), true);
+    const ArrayMemory<float> square(squares, size(), true);
+    const ArrayMemory<double> sums(statistics, entity_trainer::kStatistics,
+                                   true);
+    const ArrayMemory<double> a(adam, 5, false);
+    const double* x = a.get();
+    const entity_trainer::Adam settings = {x[0], x[1], x[2], x[3], x[4]};
+    const entity_trainer::Loss coefficients = Coefficients(loss);
+    WithoutPython released;
+    Update(index.get(), steps, count, coefficients, settings, taken, flat.get(),
+           average.get(), square.get(), sums.get());
+  }
+
+  void gradient_python(const object& segments, const object& loss,
+                       const object& parameters, const object& gradient,
+                       const object& statistics) {
+    const int count = len(segments);
+    const ArrayMemory<long> index(segments, count, false);
+    CheckSegments(index.get(), count);
+    const ArrayMemory<float> flat(parameters, size(), false);
+    const ArrayMemory<float> to(gradient, size(), true);
+    const ArrayMemory<double> sums(statistics, entity_trainer::kStatistics,
+                                   true);
+    const entity_trainer::Loss coefficients = Coefficients(loss);
+    WithoutPython released;
+    Gradient(index.get(), count, coefficients, flat.get(), to.get(),
+             sums.get());
+  }
+
+  void scores_python(const object& segments, const object& parameters,
+                     const object& scores) {
+    const int count = len(segments);
+    const ArrayMemory<long> index(segments, count, false);
+    CheckSegments(index.get(), count);
+    const ArrayMemory<float> flat(parameters, size(), false);
+    const ArrayMemory<float> to(
+        scores, Py_ssize_t(count) * horizon_ * (choices_ + 1), true);
+    WithoutPython released;
+    Scores(index.get(), count, flat.get(), to.get());
+  }
+
+ private:
+  void CheckSegments(const long* index, Py_ssize_t count) const {
+    for (Py_ssize_t i = 0; i < count; i++) {
+      if (index[i] < 0 || index[i] >= segments_) {
+        PyErr_SetString(PyExc_IndexError, "no such segment in the epoch");
+        throw_error_already_set();
+      }
+    }
+  }
+  static entity_trainer::Loss Coefficients(const object& loss) {
+    const ArrayMemory<double> a(loss, 6, false);
+    const double* x = a.get();
+    return {static_cast<float>(x[0]), static_cast<float>(x[1]),
+            static_cast<float>(x[2]), static_cast<float>(x[3]),
+            static_cast<float>(x[4]), static_cast<float>(x[5])};
+  }
+
+  const int choices_, horizon_;
+  long segments_ = 0;
+  object keep_;
+};
+
 class GameEnv_Python : public GameEnv {
  public:
+  void observe_python(const object& state) {
+    observe(ArrayMemory<double>(state, match_state::kSize, true).get());
+  }
+
+  void actions_python(const object& codes) {
+    actions(ArrayMemory<int>(
+        codes, scenario_config.left_agents + scenario_config.right_agents,
+        false).get());
+  }
+
   PyObject* get_frame_python() {
     ContextHolder c(this);
     screenshoot screen = get_frame();
@@ -82,6 +361,31 @@ BOOST_PYTHON_MODULE(_gameplayfootball) {
   // The pitch scales a scenario may set (ScenarioConfig.pitch_scale_x/y).
   bp::scope().attr("PITCH_SCALE_MIN") = pitchScaleMin;
   bp::scope().attr("PITCH_SCALE_MAX") = pitchScaleMax;
+  // The length of the array GameEnv.observe fills.
+  bp::scope().attr("MATCH_STATE_SIZE") = +match_state::kSize;
+  bp::def("entity_rows", &entity_rows_python);
+  bp::def("press_buttons", &press_buttons_python);
+
+  bp::def("entity_policy_supported", &entity_policy::Supported);
+  class_<EntityPolicy_Python, boost::noncopyable>(
+      "EntityPolicy", init<int, int, int, int>())
+      .def("load", &EntityPolicy_Python::load_python)
+      .def("finish", &EntityPolicy_Python::Finish)
+      .def("weights_size", &EntityPolicy_Python::WeightsSize)
+      .def("pack", &EntityPolicy_Python::pack_python)
+      .def("use", &EntityPolicy_Python::use_python)
+      .def("act", &EntityPolicy_Python::act_python);
+
+  bp::def("entity_trainer_supports",
+          &entity_trainer::EntityTrainer::Supports);
+  class_<EntityTrainer_Python, boost::noncopyable>(
+      "EntityTrainer", init<int, int, int, int, int, int>())
+      .def("parameters", &EntityTrainer_Python::parameters_python)
+      .def("size", &EntityTrainer_Python::size)
+      .def("read", &EntityTrainer_Python::read_python)
+      .def("update", &EntityTrainer_Python::update_python)
+      .def("gradient", &EntityTrainer_Python::gradient_python)
+      .def("scores", &EntityTrainer_Python::scores_python);
 
   class_<std::vector<float> >("FloatVec")
       .def(vector_indexing_suite<std::vector<float> >());
@@ -139,8 +443,11 @@ BOOST_PYTHON_MODULE(_gameplayfootball) {
   class_<GameEnv_Python>("GameEnv")
       .def("start_game", &GameEnv_Python::start_game)
       .def("get_info", &GameEnv_Python::get_info)
+      .def("observe", &GameEnv_Python::observe_python)
+      .def("in_play", &GameEnv_Python::in_play)
       .def("get_frame", &GameEnv_Python::get_frame_python)
       .def("perform_action", &GameEnv_Python::action)
+      .def("perform_actions", &GameEnv_Python::actions_python)
       .def("sticky_action_state", &GameEnv_Python::sticky_action_state)
       .def("step", &GameEnv_Python::step_python)
       .def("get_state", &GameEnv_Python::get_state_python)

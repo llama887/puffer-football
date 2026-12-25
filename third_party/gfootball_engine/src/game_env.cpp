@@ -25,6 +25,7 @@
 #include <ratio>
 
 #include "ai/ai_keyboard.hpp"
+#include "entity_rows.hpp"
 #include "file.h"
 #include "gametask.hpp"
 
@@ -142,6 +143,64 @@ SharedInfo GameEnv::get_info() {
   info.step = context->step;
   GetTracker()->setDisabled(false);
   return info;
+}
+
+bool GameEnv::in_play() {
+  SetGame(this);
+  return context->gameTask->GetMatch()->IsReportedInPlay();
+}
+
+void GameEnv::observe(double* state) {
+  using namespace match_state;
+  SetGame(this);
+  const SharedInfo info = get_info();
+  std::fill(state, state + kSize, 0.0);
+  state[kIsInPlay] = info.is_in_play;
+  state[kStep] = info.step;
+  state[kStepsLeft] = scenario_config.game_duration - info.step;
+  state[kGameMode] = info.game_mode;
+  state[kLeftGoals] = info.left_goals;
+  state[kRightGoals] = info.right_goals;
+  state[kBallOwnedTeam] = info.ball_owned_team;
+  state[kBallOwnedPlayer] = info.ball_owned_player;
+  state[kLeftCount] = info.left_team.size();
+  state[kRightCount] = info.right_team.size();
+  for (int axis = 0; axis < 3; ++axis) {
+    state[kBall + axis] = info.ball_position.env_coord(axis);
+    state[kBallDirection + axis] = info.ball_direction.env_coord(axis);
+    state[kBallRotation + axis] = info.ball_rotation.env_coord(axis);
+  }
+  for (int side = 0; side < 2; ++side) {
+    const auto& players = side ? info.right_team : info.left_team;
+    const auto& controllers =
+        side ? info.right_controllers : info.left_controllers;
+    const int agents =
+        side ? scenario_config.right_agents : scenario_config.left_agents;
+    CHECK(players.size() <= kPlayers);
+    double* team = state + kHeaderSize + side * kTeamSize;
+    double& designated = state[kLeftDesignated + side];
+    designated = -1;
+    for (int player = 0; player < static_cast<int>(players.size()); ++player) {
+      const PlayerInfo& from = players[player];
+      for (int axis = 0; axis < 2; ++axis) {
+        team[kPosition + 2 * player + axis] =
+            from.player_position.env_coord(axis);
+        team[kDirection + 2 * player + axis] =
+            from.player_direction.env_coord(axis);
+      }
+      team[kTired + player] = from.tired_factor;
+      team[kActive + player] = from.is_active;
+      team[kCard + player] = from.has_card;
+      team[kRole + player] = from.role;
+      if (from.designated_player) designated = player;
+    }
+    for (int agent = 0; agent < kPlayers; ++agent) {
+      team[kControlled + agent] =
+          agent < agents && agent < static_cast<int>(controllers.size())
+              ? controllers[agent].controlled_player
+              : -1;
+    }
+  }
 }
 
 screenshoot GameEnv::get_frame() {
@@ -343,6 +402,15 @@ void GameEnv::action(int action, bool left_team, int player) {
       break;
   }
   GetTracker()->setDisabled(false);
+}
+
+void GameEnv::actions(const int* codes) {
+  for (int agent = 0; agent < scenario_config.left_agents; ++agent, ++codes) {
+    if (*codes >= 0) action(*codes, true, agent);
+  }
+  for (int agent = 0; agent < scenario_config.right_agents; ++agent, ++codes) {
+    if (*codes >= 0) action(*codes, false, agent);
+  }
 }
 
 std::string GameEnv::get_state(const std::string& pickle) {

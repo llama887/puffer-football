@@ -33,11 +33,44 @@ set(PACKAGE gameplayfootball)
 
 set(CMAKE_CXX_STANDARD 14)
 
+# Speed options for headless training builds.  GFOOTBALL_FAST only removes call
+# overhead (link-time inlining, no PLT, no errno), so matches stay bit for bit
+# the same; GFOOTBALL_MARCH adds the CPU's own instructions, still without
+# fused multiply-add, which would change results in the last bit.
+option(GFOOTBALL_FAST "Link-time optimisation and direct calls" ON)
+set(GFOOTBALL_MARCH "" CACHE STRING "-march value, e.g. x86-64-v4 (empty: any x86-64)")
+set(GFOOTBALL_PGO "" CACHE STRING "Profile-guided optimisation: generate, use or empty")
+set(GFOOTBALL_PGO_DIR "${CMAKE_BINARY_DIR}/pgo" CACHE STRING "Where the profile is written or read")
+set(GFOOTBALL_EXTRA "" CACHE STRING "Extra compiler flags")
+
 if(UNIX)
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${GCC_COVERAGE_COMPILE_FLAGS} -fPIC -g -O3")
-  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fPIC -O3 -g")
+  set(GFOOTBALL_FLAGS "-fPIC -g -O3")
+  if(GFOOTBALL_FAST AND NOT APPLE)
+    set(GFOOTBALL_FLAGS "${GFOOTBALL_FLAGS} -flto=auto -fno-math-errno -fno-trapping-math -fno-semantic-interposition -fvisibility=hidden -ftls-model=initial-exec -ffp-contract=off -fno-plt")
+    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -flto=auto -O3 -Wl,-Bsymbolic")
+  endif()
+  if(GFOOTBALL_MARCH)
+    set(GFOOTBALL_FLAGS "${GFOOTBALL_FLAGS} -march=${GFOOTBALL_MARCH}")
+  endif()
+  if(GFOOTBALL_PGO STREQUAL "generate")
+    set(GFOOTBALL_FLAGS "${GFOOTBALL_FLAGS} -fprofile-generate -fprofile-update=single -fprofile-dir=${GFOOTBALL_PGO_DIR}")
+    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fprofile-generate -fprofile-dir=${GFOOTBALL_PGO_DIR}")
+  elseif(GFOOTBALL_PGO STREQUAL "use")
+    set(GFOOTBALL_FLAGS "${GFOOTBALL_FLAGS} -fprofile-use=${GFOOTBALL_PGO_DIR} -fprofile-correction -Wno-missing-profile")
+    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fprofile-use=${GFOOTBALL_PGO_DIR} -fprofile-correction")
+  endif()
+  set(GFOOTBALL_FLAGS "${GFOOTBALL_FLAGS} ${GFOOTBALL_EXTRA}")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${GCC_COVERAGE_COMPILE_FLAGS} ${GFOOTBALL_FLAGS}")
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${GFOOTBALL_FLAGS}")
   set(OpenGL_GL_PREFERENCE GLVND)
 endif(UNIX)
+
+if(UNIX AND GFOOTBALL_FAST AND NOT APPLE)
+  # Playing matches never trains, so profile-guided optimisation would take the
+  # trainer for code that hardly runs.
+  set_source_files_properties(src/entity_trainer.cpp PROPERTIES COMPILE_OPTIONS
+    "-fno-lto;-fno-profile-generate;-fno-profile-use;-fno-branch-probabilities")
+endif()
 
 # Find required libraries
 FIND_PACKAGE(OpenGL REQUIRED)

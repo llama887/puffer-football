@@ -364,6 +364,42 @@ void Animation::DirtyCache() {
     DirtyCache();
   }
 
+  void Animation::SamplePose(int frame, const Vector3 &basePos, radian baseRot,
+                             bool noPos, Quaternion *rotations,
+                             Vector3 &rootPosition) const {
+    DO_VALIDATION;
+    rootPosition = basePos;
+    for (const NodeAnimation *nodeAnimation : nodeAnimations) {
+      DO_VALIDATION;
+      Quaternion orientation, orientation_post;
+      Vector3 position, position_post;
+      GetInterpolatedValues(nodeAnimation->animation, frame, orientation, position);
+      GetInterpolatedValues(nodeAnimation->animation, frame + 1, orientation_post, position_post);
+      if (nodeAnimation->nodeName == player) {
+        DO_VALIDATION;
+        position = position * 0.5f + position_post * 0.5f;
+        if (noPos) {
+          DO_VALIDATION;
+          position.coords[0] = 0;
+          position.coords[1] = 0;
+        } else {
+          position.Rotate2D(baseRot);
+        }
+        rootPosition = position + basePos;
+        continue;
+      }
+      orientation.MakeSameNeighborhood(orientation_post);
+      orientation = orientation.GetLerped(0.5f, orientation_post);
+      if (nodeAnimation->nodeName == body) {
+        DO_VALIDATION;
+        Quaternion rotZ;
+        rotZ.SetAngleAxis(baseRot, Vector3(0, 0, 1));
+        orientation = (rotZ * orientation).GetNormalized();
+      }
+      rotations[nodeAnimation->nodeName] = orientation;
+    }
+  }
+
   void Animation::Apply(const NodeMap &nodeMap, int frame, int timeOffset_ms,
                         bool smooth, float smoothFactor, const Vector3 &basePos,
                         radian baseRot, BiasedOffsets &offsets,

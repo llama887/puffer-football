@@ -17,6 +17,8 @@
 
 #include "humanoid.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 
 #include "humanoid_utils.hpp"
@@ -58,6 +60,184 @@ constexpr bool allowMovementReQueue = true;
 constexpr bool allowBallControlReQueue = true;
 constexpr bool allowTrapReQueue = true;
 constexpr bool allowPreTouchRotationSmuggle = false;
+
+namespace {
+
+// How far away touches can be, by frame.
+float GetTouchFrameFactor(int animTouchFrame) {
+  static const std::array<float, 64> factors = [] {
+    std::array<float, 64> result;
+    for (int frame = 0; frame < 64; frame++) {
+      float touchFrameFactor = frame / 24.0f; // makes it 0.5 around the 'average touchframe' (educated guess average)
+      touchFrameFactor = std::pow(
+          touchFrameFactor,
+          0.7f);  // advantage for anims that touch the ball earlier.
+                  // rationale: more cheating, sure, but for a shorter period
+      // even steeper falloff after 1.0
+      if (touchFrameFactor > 1.0f) touchFrameFactor = 1.0f + ((touchFrameFactor - 1.0f) * 0.5f);
+      result[frame] = touchFrameFactor;
+    }
+    return result;
+  }();
+  return factors[clamp(animTouchFrame, 0, 63)];
+}
+
+// How far from the animation's own ball position a touch may be.
+void GetTouchRadius(e_FunctionType functionType, bool preferPassAndShot, float touchFrameAwkwardness, float &radiusFactor, float &radiusCheatOffset) {
+  radiusCheatOffset = 0.0f;
+  radiusFactor = 0.3f * (1.0f - touchFrameAwkwardness);
+
+  if (functionType == e_FunctionType_Deflect) {
+    radiusFactor *= 1.8f;
+    radiusCheatOffset += 0.4f;
+  }
+
+  if (functionType == e_FunctionType_Sliding) {
+    radiusFactor *= 0.2f;
+    radiusCheatOffset = 0.0f;
+  }  // prefer sliding without ball touch
+  if (functionType == e_FunctionType_Interfere) {
+    radiusFactor *= 1.4f;
+    radiusCheatOffset += 0.2f;
+  }
+
+  if (functionType == e_FunctionType_ShortPass ||
+      functionType == e_FunctionType_LongPass ||
+      functionType == e_FunctionType_HighPass ||
+      functionType == e_FunctionType_Shot) {
+    radiusFactor *= 1.3f;
+    radiusCheatOffset += 0.15f;
+  }
+
+  if ((functionType == e_FunctionType_Trap ||
+       functionType == e_FunctionType_BallControl) &&
+      preferPassAndShot == true) {
+    radiusFactor *= 0.3f;
+  }
+}
+
+// Rules out touches that GetBestCheatableAnimID would certainly turn down.
+// Nearly all of them are, with the ball metres away, and finding that out by
+// simulating every animation from start to end takes much longer. The answers
+// err on the side of 'possible': a player's velocity changes by at most
+// `velocityChange` per frame, so the body is known within a small circle, and
+// the radius is what GetBodyBallDistanceAdvantage allows in the best case.
+class TouchReach {
+ public:
+  TouchReach(Match *match, const MentalImage *mentalImage, PlayerBase *player,
+             const SpatialState &state, e_FunctionType functionType,
+             bool preferPassAndShot)
+      : match(match), mentalImage(mentalImage), player(player),
+        origin(state.position), rotationCos(std::cos(-state.angle)),
+        rotationSin(std::sin(-state.angle)),
+        ballControl(player->GetStat(technical_ballcontrol)),
+        velocityChange(functionType == e_FunctionType_Sliding ? 1.2f : 0.36f) {
+    movement = ToBody(state.movement);
+    const float velocity = movement.GetLength();
+    lateral = 0.6f - 0.3f * std::pow(NormalizedClamp(velocity, idleVelocity, sprintVelocity), 0.7f);
+    surface = std::pow(1.0f / lateral, 0.5f);
+    straight = velocity > 0.001f;
+    if (straight) forward = movement * (1.0f / velocity);
+    GetTouchRadius(functionType, preferPassAndShot, 0.0f, radius, cheat);
+  }
+
+  // Any animation with a touch like this.
+  bool Possible(const TouchBound &bound) {
+    if (bound.frame >= int(moments.size())) return true;
+    const Moment &moment = At(bound.frame);
+    const float distance = (moment.ball - moment.body).GetLength() - moment.slack - moment.drift;
+    return distance - bound.farthest <= Allowed(moment, bound.nearest, distance);
+  }
+
+  // One animation, not simulated yet.
+  bool Possible(int frame, const Vector3 &offset) {
+    if (frame >= int(moments.size())) return true;
+    const Moment &moment = At(frame);
+    return Possible(moment, offset, moment.body, moment.slack + moment.drift);
+  }
+
+  // One animation, with the body's position at the touch, as simulated.
+  bool Possible(int frame, const Vector3 &offset, const Vector3 &position) {
+    if (frame >= int(moments.size())) return true;
+    const Moment &moment = At(frame);
+    return Possible(moment, offset, ToBody(position), moment.slack);
+  }
+
+ private:
+  struct Moment {
+    bool known = false;
+    Vector3 ball;    // seen from the player's position and direction now
+    Vector3 body;    // if the movement stays the same
+    float drift;     // how far off that can be
+    float slack;     // how far along its path the ball is allowed to be
+    float radius;
+    float cheat;
+  };
+
+  Vector3 ToBody(const Vector3 &vector) const {
+    return Vector3(vector.coords[0] * rotationCos - vector.coords[1] * rotationSin,
+                   vector.coords[1] * rotationCos + vector.coords[0] * rotationSin, 0);
+  }
+
+  const Moment &At(int frame) {
+    Moment &moment = moments[frame];
+    if (moment.known) return moment;
+    moment.known = true;
+    const Vector3 ball = mentalImage->GetBallPrediction(frame * 10);
+    const Vector3 next = mentalImage->GetBallPrediction(frame * 10 + 10);
+    moment.ball = ToBody(ball - origin);
+    moment.slack = (next - ball).Get2D().GetLength() * 100.0f * 0.006f + 0.001f;
+    moment.body = movement * ((frame + 1) * 0.01f);
+    moment.drift = velocityChange * 0.01f * 0.5f * (frame + 1) * (frame + 2) + 0.001f;
+    // just touched ball
+    const float lastTouchBias = curve(player->GetLastTouchBias(600, match->GetActualTime_ms() + frame * 10), 1.0f);
+    float factor = 1.0f;
+    if (lastTouchBias > 0.0f) factor = 1.0f - lastTouchBias * 0.97f * (1.0f - ballControl * 0.1f);
+    moment.radius = radius * factor * GetTouchFrameFactor(frame) * surface;
+    moment.cheat = cheat * factor;
+    return moment;
+  }
+
+  // The largest distance GetBodyBallDistanceAdvantage can allow.
+  float Allowed(const Moment &moment, float bodyToAnimBall, float bodyToBall) const {
+    const float animBonus = 1.0f - curve(NormalizedClamp(bodyToAnimBall - 0.1f, 0.0f, 0.7f), 0.7f);
+    const float ballBonus = 1.0f - curve(NormalizedClamp(bodyToBall - 0.1f, 0.0f, 0.7f), 0.4f);
+    return moment.radius * (2.0f + animBonus + 0.6f * ballBonus + 0.8f * animBonus * ballBonus) +
+           moment.cheat * 0.8f + cheatDistanceBonus * 1.1f;
+  }
+
+  bool Possible(const Moment &moment, const Vector3 &offset, const Vector3 &body, float slack) const {
+    const Vector3 bodyToBall = moment.ball - body;
+    const Vector3 gap = bodyToBall - offset;
+    float distance = gap.GetLength() - slack;
+    if (straight) {
+      // sideways counts for more
+      const float along = gap.GetDotProduct(forward);
+      const float across = (gap.coords[0] * forward.coords[1] - gap.coords[1] * forward.coords[0]) / lateral;
+      distance = std::max(distance, std::sqrt(along * along + across * across) - slack / lateral);
+    }
+    return distance <= Allowed(moment, offset.GetLength(), bodyToBall.GetLength() - slack);
+  }
+
+  Match *match;
+  const MentalImage *mentalImage;
+  PlayerBase *player;
+  const Vector3 origin;
+  const float rotationCos;
+  const float rotationSin;
+  const float ballControl;
+  const float velocityChange;
+  Vector3 movement;
+  Vector3 forward;
+  bool straight;
+  float lateral;
+  float surface;
+  float radius;
+  float cheat;
+  std::array<Moment, 48> moments;
+};
+
+}  // namespace
 
 Humanoid::Humanoid(Player *player,
                    boost::intrusive_ptr<Node> humanoidSourceNode,
@@ -284,7 +464,7 @@ void Humanoid::Process() {
       //animApplyBuffer.offsets.clear();
 
       // decaying difficulty
-      float animDiff = atof(currentAnim.anim->GetVariable("animdifficultyfactor").c_str());
+      float animDiff = anims->GetTraits(currentAnim.anim).difficultyFactor;
       if (animDiff > decayingDifficultyFactor) decayingDifficultyFactor = animDiff;
 
       // if we just requeued, for example, from movement to ballcontrol, there's no reason we can not immediately requeue to another ballcontrol again (next time). only apply the initial requeue delay on subsequent anims of the same type
@@ -628,16 +808,14 @@ void Humanoid::Process() {
       DO_VALIDATION;
       // find body part the ball is stuck to (superglue powers)
       auto outgoing = currentAnim.anim->GetVariable("outgoing_retain_state");
-      auto bodyPart = outgoing.empty() ? nullptr : nodeMap[BodyPartFromString(outgoing)];
-      if (!bodyPart) {
-        DO_VALIDATION;
-        auto incoming = currentAnim.anim->GetVariable("incoming_retain_state");
-        bodyPart = incoming.empty() ? nullptr : nodeMap[BodyPartFromString(incoming)];
-      }
-      assert(bodyPart);
+      const BodyPart bodyPart = BodyPartFromString(
+          outgoing.empty()
+              ? currentAnim.anim->GetVariable("incoming_retain_state")
+              : outgoing);
+      const CollisionPose &pose = GetCollisionPose();
       match->GetBall()->Touch(Vector3(0));
       match->GetBall()->SetRotation(0, 0, 0, 1.0);
-      match->GetBall()->SetPosition(bodyPart->GetDerivedPosition() + bodyPart->GetDerivedRotation() * Vector3(0, 0, -0.36f));
+      match->GetBall()->SetPosition(pose.jointPosition[bodyPart] + pose.jointRotation[bodyPart] * Vector3(0, 0, -0.36f));
       team->SetLastTouchPlayer(CastPlayer(), e_TouchType_Intentional_Nonkicked);
     } else {
       // no longer retaining
@@ -1069,7 +1247,7 @@ void Humanoid::SelectRetainAnim() {
   assert(dataSet.size() != 0);
 
   GetContext().tracker_disabled++;
-  std::stable_sort(dataSet.begin(), dataSet.end(), boost::bind(&Humanoid::CompareMovementSimilarity, this, _1, _2));
+  SortByMovementSimilarity(dataSet);
   GetContext().tracker_disabled--;
 
   startAngle = FixAngle((Vector3(0) - startPos).GetAngle2D());//0.5 * pi; (facing right)
@@ -1217,6 +1395,25 @@ bool Humanoid::SelectAnim(const PlayerCommand &command,
 
   if (localInterruptAnim != e_InterruptAnim_ReQueue || currentAnim.frameNum > 12) CalculateFactualSpatialState();
 
+  // Usually no animation of this kind can reach the ball at all.
+  if (match->GetBallRetainer() == 0 &&
+      (command.desiredFunctionType == e_FunctionType_BallControl ||
+       command.desiredFunctionType == e_FunctionType_Trap ||
+       command.desiredFunctionType == e_FunctionType_Interfere ||
+       command.desiredFunctionType == e_FunctionType_Deflect ||
+       command.desiredFunctionType == e_FunctionType_ShortPass ||
+       command.desiredFunctionType == e_FunctionType_LongPass ||
+       command.desiredFunctionType == e_FunctionType_HighPass ||
+       command.desiredFunctionType == e_FunctionType_Shot)) {
+    // hax: long pass uses same anims as short pass
+    const e_FunctionType functionType = command.desiredFunctionType == e_FunctionType_LongPass ? e_FunctionType_ShortPass : command.desiredFunctionType;
+    const std::vector<TouchBound> &bounds = anims->GetTouchBounds(functionType);
+    if (!bounds.empty()) {
+      TouchReach reach(match, currentMentalImage, player, spatialState, functionType, preferPassAndShot);
+      if (std::none_of(bounds.begin(), bounds.end(), [&](const TouchBound &bound) { return reach.Possible(bound); })) return false;
+    }
+  }
+
   assert(command.desiredLookAt.coords[2] == 0.0f);
 
 
@@ -1332,7 +1529,7 @@ bool Humanoid::SelectAnim(const PlayerCommand &command,
     query.tripType = command.tripType;
   }
 
-  query.properties.set("incoming_special_state", currentAnim.anim->GetVariableCache().outgoing_special_state());
+  query.properties.set_incoming_special_state(currentAnim.anim->GetVariableCache().outgoing_special_state());
   if (match->GetBallRetainer() == player) query.properties.set("incoming_retain_state", currentAnim.anim->GetVariable("outgoing_retain_state"));
   if (command.useSpecialVar1) query.properties.set_specialvar1(command.specialVar1);
   if (command.useSpecialVar2) query.properties.set_specialvar2(command.specialVar2);
@@ -1350,7 +1547,9 @@ bool Humanoid::SelectAnim(const PlayerCommand &command,
       return false;
   }
 
-  //printf("dataset size after crude selection: %i\n", dataSet.size());
+  // The animation to move with can be found without sorting them all.
+  const bool justBestMovement = command.desiredFunctionType == e_FunctionType_Movement &&
+                                !command.useDesiredTripDirection;
 
   if (command.useDesiredMovement) {
     DO_VALIDATION;
@@ -1366,7 +1565,11 @@ bool Humanoid::SelectAnim(const PlayerCommand &command,
     SetMovementSimilarityPredicate(relDesiredDirection, FloatToEnumVelocity(desiredAnimationVelocityFloat));
     SetBodyDirectionSimilarityPredicate(command.desiredLookAt);
 
-    if (command.desiredFunctionType == e_FunctionType_Movement) {
+    if (justBestMovement) {
+      // GetBestMovementAnim does it.
+    }
+
+    else if (command.desiredFunctionType == e_FunctionType_Movement) {
       DO_VALIDATION;
       // this makes body dirs lots better, at the cost of less correct movement anims. todo: maybe it's an idea to actually use this, and then allow more deviation in the physics code to fix the incorrect movement.
       //if (command.useDesiredLookAt) _KeepBestBodyDirectionAnims(dataSet, command, false, 0.5f * pi);
@@ -1460,45 +1663,45 @@ bool Humanoid::SelectAnim(const PlayerCommand &command,
   }
 
   GetContext().tracker_disabled++;
-  std::stable_sort(dataSet.begin(), dataSet.end(), boost::bind(&Humanoid::ComparePriorityVariable, this, _1, _2));
+  if (!justBestMovement) SortByPriorityVariable(dataSet);
 
   int desiredIdleLevel = 0;
   if (!match->IsInPlay()) desiredIdleLevel = 2;
   if (match->IsInSetPiece()) desiredIdleLevel = 1;
   else if ((match->GetBall()->Predict(200) - spatialState.position).GetLength() > 16.0f) desiredIdleLevel = 1;
   SetIdlePredicate(desiredIdleLevel);
-  std::stable_sort(dataSet.begin(), dataSet.end(), boost::bind(&Humanoid::CompareIdleVariable, this, _1, _2));
-
   SetFootSimilarityPredicate(spatialState.foot);
-  std::stable_sort(dataSet.begin(), dataSet.end(), boost::bind(&Humanoid::CompareFootSimilarity, this, spatialState.foot, _1, _2));
-
+  SetIncomingVelocitySimilarityPredicate(spatialState.enumVelocity);
   if (command.desiredFunctionType != e_FunctionType_BallControl) {
-    DO_VALIDATION;
     SetIncomingBodyDirectionSimilarityPredicate(spatialState.relBodyDirectionVec);
-    std::stable_sort(dataSet.begin(), dataSet.end(), boost::bind(&Humanoid::CompareIncomingBodyDirectionSimilarity, this, _1, _2));
   }
 
-  // moved down
-  SetIncomingVelocitySimilarityPredicate(spatialState.enumVelocity);
-  std::stable_sort(dataSet.begin(), dataSet.end(), boost::bind(&Humanoid::CompareIncomingVelocitySimilarity, this, _1, _2));
+  if (justBestMovement) {
+    dataSet.assign(1, GetBestMovementAnim(dataSet, command.useDesiredMovement, command.useDesiredLookAt));
+  } else {
+    SortByIdleVariable(dataSet);
+    SortByFootSimilarity(dataSet);
+    if (command.desiredFunctionType != e_FunctionType_BallControl) SortByIncomingBodyDirectionSimilarity(dataSet);
+    SortByIncomingVelocitySimilarity(dataSet);
+  }
 
   // OLD METHOD
   if (command.useDesiredTripDirection) {
     DO_VALIDATION;
     Vector3 relDesiredTripDirection = command.desiredTripDirection.GetRotated2D(-spatialState.angle);
     SetTripDirectionSimilarityPredicate(relDesiredTripDirection);
-    std::stable_sort(dataSet.begin(), dataSet.end(), boost::bind(&Humanoid::CompareTripDirectionSimilarity, this, _1, _2));
+    SortByTripDirectionSimilarity(dataSet);
   }
 
   // OLD METHOD
   if (command.desiredFunctionType != e_FunctionType_Movement) {
     DO_VALIDATION;
-    std::stable_sort(dataSet.begin(), dataSet.end(), boost::bind(&Humanoid::CompareBaseanimSimilarity, this, _1, _2));
+    SortByBaseanim(dataSet);
   }
 
   if (command.desiredFunctionType == e_FunctionType_Deflect) {
     DO_VALIDATION;
-    std::stable_sort(dataSet.begin(), dataSet.end(), boost::bind(&Humanoid::CompareCatchOrDeflect, this, _1, _2));
+    SortByCatchOrDeflect(dataSet);
   }
   GetContext().tracker_disabled--;
 
@@ -1808,7 +2011,7 @@ signed int Humanoid::GetBestCheatableAnimID(const DataSet &sortedDataSet, bool u
   float playerHeight = player->GetPlayerData()->GetHeight();
 
   e_FunctionType functionType =
-      StringToFunctionType(anims->GetAnim(*iter)->GetAnimType());
+      anims->GetTraits(*iter).functionType;
 
   radian rotationSmuggle_ret_tmp = 0;
   radian predictedAngle = 0;
@@ -1816,11 +2019,28 @@ signed int Humanoid::GetBestCheatableAnimID(const DataSet &sortedDataSet, bool u
 
   Vector3 dud;
 
+  TouchReach reach(match, match->GetMentalImage(mentalImageTime), player, spatialState, functionType, preferPassAndShot);
+
   bool found = false;
   while (iter != sortedDataSet.end() && found == false) {
     DO_VALIDATION;
 
     Animation *anim = anims->GetAnim(*iter);
+
+    const AnimTraits &traits = anims->GetTraits(*iter);
+    if (traits.touchBounded && match->GetBallRetainer() != player) {
+      const int touchFrame = traits.touches[0].first;
+      bool possible = reach.Possible(touchFrame, traits.touchOffset);
+      if (possible) {
+        CalculatePhysicsVector(anim, useDesiredMovement, desiredMovement, useDesiredBodyDirection, desiredBodyDirectionRel, positions_ret, rotationSmuggle_ret_tmp, touchFrame + 1);
+        possible = reach.Possible(touchFrame, traits.touchOffset, positions_ret[touchFrame]);
+      }
+      if (!possible) {
+        iter++;
+        continue;
+      }
+    }
+
     bool isBase = anim->GetVariableCache().baseanim();
 
     const std::vector<Vector3> &origPositionCache = match->GetAnimPositionCache(anim);
@@ -1846,9 +2066,9 @@ signed int Humanoid::GetBestCheatableAnimID(const DataSet &sortedDataSet, bool u
 
     int frameCount = anim->GetEffectiveFrameCount();
 
-    boost::shared_ptr<FootballAnimationExtension> footballExtension = boost::static_pointer_cast<FootballAnimationExtension>(anim->GetExtension("football"));
+    const auto &touches = anims->GetTraits(anim).touches;
 
-    int totalTouches = footballExtension->GetTouchCount();
+    int totalTouches = touches.size();
 #ifdef WIN32
     std::vector<int> touchIDs(totalTouches);
 #else
@@ -1856,7 +2076,7 @@ signed int Humanoid::GetBestCheatableAnimID(const DataSet &sortedDataSet, bool u
 #endif
     int count = 0;
 
-    int defaultTouchFrame = atoi(anim->GetVariable("touchframe").c_str());
+    int defaultTouchFrame = anims->GetTraits(anim).touchFrame;
     assert(defaultTouchFrame >= 0 && defaultTouchFrame < frameCount);
 
     // first the middle one down to the first
@@ -1875,8 +2095,8 @@ signed int Humanoid::GetBestCheatableAnimID(const DataSet &sortedDataSet, bool u
     while (touchNum < totalTouches && found == false) {
       DO_VALIDATION;
 
-      bool exists = footballExtension->GetTouch(touchIDs[touchNum], animBallPos, animTouchFrame);
-      assert(exists);
+      animTouchFrame = touches[touchIDs[touchNum]].first;
+      animBallPos = touches[touchIDs[touchNum]].second;
 
       // out of bounds?
       if (match->GetBallRetainer() != player) {
@@ -1958,62 +2178,12 @@ signed int Humanoid::GetBestCheatableAnimID(const DataSet &sortedDataSet, bool u
               actionSmuggleVec2D += (flowVector).GetNormalized(0) * 0.3f;
         */
 
-        float touchFrameFactor = animTouchFrame / 24.0f; // makes it 0.5 around the 'average touchframe' (educated guess average)
-        touchFrameFactor = std::pow(
-            touchFrameFactor,
-            0.7f);  // advantage for anims that touch the ball earlier.
-                    // rationale: more cheating, sure, but for a shorter period
-        // even steeper falloff after 1.0
-        if (touchFrameFactor > 1.0f) touchFrameFactor = 1.0f + ((touchFrameFactor - 1.0f) * 0.5f);
+        float touchFrameFactor = GetTouchFrameFactor(animTouchFrame);
 
         float decayPow = 1.0f;
         float radiusCheatOffset = 0.0f;
-        float radiusFactor = 0.3f * (1.0f - touchFrameAwkwardness);
-
-        if (functionType == e_FunctionType_Deflect) {
-          DO_VALIDATION;
-          radiusFactor *= 1.8f;
-          radiusCheatOffset += 0.4f;
-        }
-
-        if (functionType == e_FunctionType_Sliding) {
-          DO_VALIDATION;
-          radiusFactor *= 0.2f;
-          radiusCheatOffset = 0.0f;
-        }  // prefer sliding without ball touch
-        if (functionType == e_FunctionType_Interfere) {
-          DO_VALIDATION;
-          radiusFactor *= 1.4f;
-          radiusCheatOffset += 0.2f;
-        }
-
-        if (functionType == e_FunctionType_ShortPass) {
-          DO_VALIDATION;
-          radiusFactor *= 1.3f;
-          radiusCheatOffset += 0.15f;
-        }
-        if (functionType == e_FunctionType_LongPass) {
-          DO_VALIDATION;
-          radiusFactor *= 1.3f;
-          radiusCheatOffset += 0.15f;
-        }
-        if (functionType == e_FunctionType_HighPass) {
-          DO_VALIDATION;
-          radiusFactor *= 1.3f;
-          radiusCheatOffset += 0.15f;
-        }
-        if (functionType == e_FunctionType_Shot) {
-          DO_VALIDATION;
-          radiusFactor *= 1.3f;
-          radiusCheatOffset += 0.15f;
-        }
-
-        if ((functionType == e_FunctionType_Trap ||
-             functionType == e_FunctionType_BallControl) &&
-            preferPassAndShot == true) {
-          DO_VALIDATION;
-          radiusFactor *= 0.3f;
-        }
+        float radiusFactor = 0.0f;
+        GetTouchRadius(functionType, preferPassAndShot, touchFrameAwkwardness, radiusFactor, radiusCheatOffset);
 
         radiusCheatOffset *= (1.0f - touchFrameAwkwardness);
 
@@ -2156,7 +2326,7 @@ Vector3 Humanoid::CalculateMovementSmuggle(const Vector3 &desiredDirection,
   if (!enableMovementSmuggle) return Vector3(0);
 
   if (team->GetDesignatedTeamPossessionPlayer() != player || match->GetDesignatedPossessionPlayer() != player ||
-      currentAnim.touchFrame != -1 || (currentAnim.functionType == e_FunctionType_Trip && currentAnim.anim->GetVariable("triptype").compare("1") != 0) || currentAnim.anim->GetVariableCache().incoming_special_state().compare("") != 0 || currentAnim.anim->GetVariableCache().outgoing_special_state().compare("") != 0 ||
+      currentAnim.touchFrame != -1 || (currentAnim.functionType == e_FunctionType_Trip && !anims->GetTraits(currentAnim.anim).tripTypeOne) || currentAnim.anim->GetVariableCache().incoming_special_state().compare("") != 0 || currentAnim.anim->GetVariableCache().outgoing_special_state().compare("") != 0 ||
       !match->IsInPlay() || match->IsInSetPiece() || match->GetBallRetainer() != 0) return Vector3(0);
 
 

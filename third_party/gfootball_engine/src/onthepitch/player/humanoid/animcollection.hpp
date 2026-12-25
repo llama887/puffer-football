@@ -18,6 +18,8 @@
 #ifndef _HPP_FOOTBALL_ONTHEPITCH_ANIMCOLLECTION
 #define _HPP_FOOTBALL_ONTHEPITCH_ANIMCOLLECTION
 
+#include <unordered_map>
+
 #include "../../../utils/animation.hpp"
 #include "../../ball.hpp"
 
@@ -154,6 +156,60 @@ struct Quadrant {
   }
 };
 
+// What animation selection wants to know about an animation. All of it is
+// constant after loading, so it is worked out (and parsed) once.
+// Where the ball is, seen from the body, when an animation touches it. Rules out
+// touches that are out of reach without simulating the movement up to them.
+struct TouchBound {
+  int frame = 0;
+  float nearest = 0.0f;                    // distance between body and ball
+  float farthest = 0.0f;
+};
+
+struct AnimTraits {
+  e_Velocity incomingVelocity;
+  e_Velocity outgoingVelocity;
+  int incomingVelocityID;
+  int outgoingVelocityID;
+  // Ranged velocities, where dribble counts as walk.
+  float incomingVelocityLinear;
+  float outgoingVelocityLinear;
+
+  Vector3 incomingBodyDirection;
+  float incomingBodyAngleSize;             // away from straight ahead
+  Vector3 allowedIncomingBodyDirection;    // quantized
+  radian incomingToOutgoingBodyAngle;      // absolute outgoing body direction
+  Vector3 lookDirection;                   // outgoing direction + body angle
+  radian turnAngle;                        // incoming body to lookDirection
+  Vector3 outgoingDirection;
+  Vector3 outgoingBodyDirection;
+  float outgoingBodyAnglePenalty;
+  Vector3 translation;
+  Vector3 preferredOutgoingDirection;      // quantized
+  Vector3 preferredOutgoingMovement;       // quantized
+  radian preferredLookAngle;               // quantized
+
+  Vector3 incomingBallDirection;           // flattened and normalized
+  bool hasIncomingBallDirection;
+  radian incomingBallDirectionMaxDeviation;
+  Vector3 outgoingBallDirection;
+  radian outgoingBallDirectionMaxDeviation;
+
+  int tripType;
+  bool tripTypeOne;
+  Vector3 bumpDirection;
+  bool outgoingRetain;
+  bool special;                            // has some special state
+  float priority;
+  float difficultyFactor;
+  int touchFrame;
+  e_FunctionType functionType;
+  std::vector<std::pair<int, Vector3>> touches; // frame, ball position
+  bool touchBounded = false;               // has one touch, before the last frames
+  Vector3 touchOffset;                     // body to ball at that touch
+  std::vector<Vector3> movements;          // smoothed movement at every frame
+};
+
 void FillNodeMap(boost::intrusive_ptr<Node> targetNode, NodeMap &nodeMap);
 
 class AnimCollection {
@@ -174,11 +230,24 @@ class AnimCollection {
       return animations.at(index);
     }
 
+    inline const AnimTraits &GetTraits(int index) const {
+      return traits[index];
+    }
+    const AnimTraits &GetTraits(const Animation *anim) const {
+      return traits[anim->collectionIndex];
+    }
+
     inline const Quadrant &GetQuadrant(int id) { DO_VALIDATION;
       return quadrants.at(id);
     }
 
     int GetQuadrantID(Animation *animation, const Vector3 &movement, radian angle) const;
+
+    // The touches of all animations of one kind, one entry per frame; empty if
+    // any of them can't be bounded.
+    const std::vector<TouchBound> &GetTouchBounds(e_FunctionType functionType) const {
+      return touchBounds[functionType];
+    }
 
     void ProcessState(EnvState* state);
 
@@ -186,9 +255,33 @@ class AnimCollection {
 
     void _PrepareAnim(Animation *animation, boost::intrusive_ptr<Node> playerNode, const std::list < boost::intrusive_ptr<Object> > &bodyParts, const NodeMap &nodeMap, bool convertAngledDribbleToWalk = false);
 
-    bool _CheckFunctionType(e_DefString functionType, e_FunctionType queryFunctionType) const;
+    void _PrepareTraits();
 
     std::vector<Animation*> animations;
+    std::vector<AnimTraits> traits;
+    std::vector<int> animationsByType[e_DefString_Size];
+
+    // CrudeSelection up to what depends on the ball or where to look.
+    void SelectByKind(DataSet &dataSet, const CrudeSelectionQuery &query) const;
+    // Everything SelectByKind reads of a query, unless it is a rare one.
+    struct Kind {
+      uint32_t bits;
+      float direction[2];
+      bool operator==(const Kind &other) const {
+        return bits == other.bits && direction[0] == other.direction[0] &&
+               direction[1] == other.direction[1];
+      }
+    };
+    struct KindHash {
+      size_t operator()(const Kind &kind) const {
+        const float weighted = kind.direction[0] * 3.0f + kind.direction[1];
+        return (kind.bits + std::hash<float>()(weighted)) * 0x9E3779B97F4A7C15u >> 20;
+      }
+    };
+    static bool GetKind(const CrudeSelectionQuery &query, Kind &kind);
+    // Players ask for the same few kinds all the time.
+    std::unordered_map<Kind, DataSet, KindHash> selectionByKind;
+    std::vector<TouchBound> touchBounds[e_FunctionType_Special + 1];
     std::vector<Quadrant> quadrants;
 
     radian maxIncomingBallDirectionDeviation;

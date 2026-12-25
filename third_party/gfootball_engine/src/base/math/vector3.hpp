@@ -272,7 +272,7 @@ namespace blunted {
 
   inline
   radian Vector3::GetAngle2D() const {
-    real angle = std::atan2(coords[1], coords[0]);
+    real angle = ArcTangent(coords[1], coords[0]);
     if (angle < 0) angle += 2 * pi;
     return angle;
   }
@@ -280,7 +280,7 @@ namespace blunted {
   inline
   radian Vector3::GetAngle2D(const Vector3 &test) const {
     radian angle =
-        -std::atan2(coords[0] * test.coords[1] - coords[1] * test.coords[0],
+        -ArcTangent(coords[0] * test.coords[1] - coords[1] * test.coords[0],
                     coords[0] * test.coords[0] + coords[1] * test.coords[1]);
     angle = ModulateIntoRange(-pi, pi, angle);
     return angle;

@@ -94,7 +94,7 @@ Match::Match(MatchData *matchData, const std::vector<AIControlledKeyboard *> &co
       }
       GetContext().animPositionCache.insert(std::pair < Animation*, std::vector<Vector3> >(someAnim, positions));
     }
-    GetVertexColors(GetContext().colorCoords);
+    if (!GetContext().headless) GetVertexColors(GetContext().colorCoords);
   } else {
     for (auto& a : anims->GetAnimations()) {
       a->DirtyCache();
@@ -102,8 +102,9 @@ Match::Match(MatchData *matchData, const std::vector<AIControlledKeyboard *> &co
   }
   // full body model template
 
+  const bool headless = GetContext().headless;
   ObjectLoader loader;
-  if (!GetContext().fullbodyNode) {
+  if (!headless && !GetContext().fullbodyNode) {
     GetContext().fullbodyNode = loader.LoadObject("media/objects/players/fullbody.object");
   }
 
@@ -135,13 +136,17 @@ Match::Match(MatchData *matchData, const std::vector<AIControlledKeyboard *> &co
 
   // officials
 
-  std::string kitFilename = "media/objects/players/textures/referee_kit.png";
-  boost::intrusive_ptr<Resource<Surface> > kit =
-      GetContext().surface_manager.Fetch(kitFilename);
+  boost::intrusive_ptr<Resource<Surface> > kit;
+  if (!headless) {
+    kit = GetContext().surface_manager.Fetch(
+        "media/objects/players/textures/referee_kit.png");
+  }
   officials = new Officials(this, GetContext().fullbodyNode, GetContext().colorCoords, kit, anims);
 
-  dynamicNode->AddObject(officials->GetYellowCardGeom());
-  dynamicNode->AddObject(officials->GetRedCardGeom());
+  if (!headless) {
+    dynamicNode->AddObject(officials->GetYellowCardGeom());
+    dynamicNode->AddObject(officials->GetRedCardGeom());
+  }
 
 
   // camera
@@ -159,6 +164,76 @@ Match::Match(MatchData *matchData, const std::vector<AIControlledKeyboard *> &co
   autoUpdateIngameCamera = true;
 
 
+  if (!headless) BuildStadium();
+
+  // pitch
+  if (GetGameConfig().render) {
+    GeneratePitch(2048, 1024, 1024, 512, 2048, 1024);
+  }
+
+  // sun
+  if (!headless) {
+    sunNode = loader.LoadObject("media/objects/lighting/generic.object");
+    GetDynamicNode()->AddNode(sunNode);
+  }
+  SetRandomSunParams();
+
+
+  // human gamers
+  UpdateControllerSetup();
+
+
+  // 12th man sound
+
+  // match params
+
+  matchTime_ms = 0;
+  lastGoalTeam = 0;
+  for (unsigned int i = 0; i < e_TouchType_SIZE; i++) {
+    DO_VALIDATION;
+    lastTouchTeamIDs[i] = -1;
+  }
+  lastTouchTeamID = -1;
+  lastGoalScorer = 0;
+  bestPossessionTeam = 0;
+  SetMatchPhase(e_MatchPhase_PreMatch);
+
+  // everybody hates him, this poor bloke
+  referee = new Referee(this, animations);
+
+
+  if (!headless) BuildGui();
+
+  // for usage in destructor
+  scene3D = GetScene3D();
+
+  lastBodyBallCollisionTime_ms = 0;
+
+}
+
+void Match::BuildGui() {
+  DO_VALIDATION;
+  Gui2Root *root = menuTask->GetWindowManager()->GetRoot();
+
+  radar = new Gui2Radar(menuTask->GetWindowManager(), "game_radar", 38, 78, 24, 18, this, matchData->GetTeamData(0).GetColor1(), matchData->GetTeamData(0).GetColor2(), matchData->GetTeamData(1).GetColor1(), matchData->GetTeamData(1).GetColor2());
+  root->AddView(radar);
+  radar->Show();
+
+  scoreboard = new Gui2ScoreBoard(menuTask->GetWindowManager(), this);
+  root->AddView(scoreboard);
+  scoreboard->Show();
+
+  messageCaption = new Gui2Caption(menuTask->GetWindowManager(), "game_messages", 0, 0, 80, 8, "");
+  messageCaption->SetTransparency(0.3f);
+  root->AddView(messageCaption);
+  messageCaptionRemoveTime_ms = actualTime_ms + 5000;
+
+  menuTask->GetWindowManager()->GetPageFactory()->CreatePage((int)e_PageID_Game, 0);
+}
+
+void Match::BuildStadium() {
+  DO_VALIDATION;
+  ObjectLoader loader;
   // stadium
   Node* tmpStadiumNode;
   if (GetGameConfig().render) {
@@ -204,64 +279,6 @@ Match::Match(MatchData *matchData, const std::vector<AIControlledKeyboard *> &co
   }
   GetScene3D()->AddNode(GetContext().goalsNode);
   PrepareGoalNetting();
-
-
-  // pitch
-  if (GetGameConfig().render) {
-    GeneratePitch(2048, 1024, 1024, 512, 2048, 1024);
-  }
-
-  // sun
-  sunNode = loader.LoadObject("media/objects/lighting/generic.object");
-  GetDynamicNode()->AddNode(sunNode);
-  SetRandomSunParams();
-
-
-  // human gamers
-  UpdateControllerSetup();
-
-
-  // 12th man sound
-
-  // match params
-
-  matchTime_ms = 0;
-  lastGoalTeam = 0;
-  for (unsigned int i = 0; i < e_TouchType_SIZE; i++) {
-    DO_VALIDATION;
-    lastTouchTeamIDs[i] = -1;
-  }
-  lastTouchTeamID = -1;
-  lastGoalScorer = 0;
-  bestPossessionTeam = 0;
-  SetMatchPhase(e_MatchPhase_PreMatch);
-
-  // everybody hates him, this poor bloke
-  referee = new Referee(this, animations);
-
-
-  // GUI
-  Gui2Root *root = menuTask->GetWindowManager()->GetRoot();
-
-  radar = new Gui2Radar(menuTask->GetWindowManager(), "game_radar", 38, 78, 24, 18, this, matchData->GetTeamData(0).GetColor1(), matchData->GetTeamData(0).GetColor2(), matchData->GetTeamData(1).GetColor1(), matchData->GetTeamData(1).GetColor2());
-  root->AddView(radar);
-  radar->Show();
-
-  scoreboard = new Gui2ScoreBoard(menuTask->GetWindowManager(), this);
-  root->AddView(scoreboard);
-  scoreboard->Show();
-
-  messageCaption = new Gui2Caption(menuTask->GetWindowManager(), "game_messages", 0, 0, 80, 8, "");
-  messageCaption->SetTransparency(0.3f);
-  root->AddView(messageCaption);
-  messageCaptionRemoveTime_ms = actualTime_ms + 5000;
-
-  // for usage in destructor
-  scene3D = GetScene3D();
-
-  lastBodyBallCollisionTime_ms = 0;
-
-  menuTask->GetWindowManager()->GetPageFactory()->CreatePage((int)e_PageID_Game, 0);
 }
 
 Match::~Match() { DO_VALIDATION; }
@@ -297,16 +314,22 @@ void Match::Exit() {
   menuTask->SetMatchData(0);
   mentalImages.clear();
 
-  messageCaption->Exit();
-  delete messageCaption;
+  if (messageCaption) {
+    messageCaption->Exit();
+    delete messageCaption;
+  }
 
   scene3D->DeleteNode(GetDynamicNode());
-  scene3D->DeleteNode(stadiumNode);
-  radar->Exit();
-  delete radar;
+  if (stadiumNode) scene3D->DeleteNode(stadiumNode);
+  if (radar) {
+    radar->Exit();
+    delete radar;
+  }
 
-  scoreboard->Exit();
-  delete scoreboard;
+  if (scoreboard) {
+    scoreboard->Exit();
+    delete scoreboard;
+  }
 
   menuTask.reset();
 }
@@ -326,11 +349,9 @@ void Match::SetRandomSunParams() {
     sunPos.coords[1] =
         -sunPos.coords[1];  // sun more often on (default) camera side (coming
                             // from front == clearer lighting on players)
-  sunNode->GetObject("sun")->SetPosition(sunPos * 10000.0f);
 
   float defaultRadius = 1000000.0f;
   float sunRadius = defaultRadius;
-  boost::static_pointer_cast<Light>(sunNode->GetObject("sun"))->SetRadius(sunRadius);
 
   Vector3 sunColorNoon(0.9, 0.8, 1.0); sunColorNoon *= 1.4f;
   Vector3 sunColorDusk(1.4, 0.9, 0.7); sunColorDusk *= 1.2f;
@@ -344,6 +365,11 @@ void Match::SetRandomSunParams() {
   randomAddition *= 1.2f;
   sunColor += randomAddition;
 
+  // Without a sun to set, the random numbers above are still drawn: the match
+  // draws from the same sequence.
+  if (!sunNode) return;
+  sunNode->GetObject("sun")->SetPosition(sunPos * 10000.0f);
+  boost::static_pointer_cast<Light>(sunNode->GetObject("sun"))->SetRadius(sunRadius);
   boost::static_pointer_cast<Light>(sunNode->GetObject("sun"))->SetColor(sunColor * brightness);
 }
 
@@ -429,6 +455,7 @@ void Match::UpdateControllerSetup() {
 
 void Match::SpamMessage(const std::string &msg, int time_ms) {
   DO_VALIDATION;
+  if (!messageCaption) return;
   messageCaption->SetCaption(msg);
   float w = messageCaption->GetTextWidthPercent();
   messageCaption->SetPosition(50 - w * 0.5f, 5);
@@ -530,7 +557,9 @@ void Match::UpdateIngameCamera() {
   if (fabs(ballPos.coords[1]) > maxH) ballPos.coords[1] = maxH * signSide(ballPos.coords[1]);
 
   Vector3 shudder =
-      Vector3(boostrandom(-0.1f, 0.1f), boostrandom(-0.1f, 0.1f), 0) *
+      // Not from the match's own generator: headless games skip the camera and
+      // must still play out like rendered ones.
+      Vector3(random_non_determ(-0.1f, 0.1f), random_non_determ(-0.1f, 0.1f), 0) *
       (ball->GetMovement().GetLength() * 0.8f + 6.0f);
   shudder *= 0.2f;
   camPos.push_back(ballPos + shudder * ((float)camPos.size() / (float)camPosSize));
@@ -819,10 +848,7 @@ void Match::GetState(SharedInfo *state) {
   state->ball_owned_team = -1;
   state->left_goals = GetScore(0);
   state->right_goals = GetScore(1);
-  // Report a step before game starts as in play, so that we know which players
-  // are controlled by agents and which are controlled using action_builtin_ai.
-  // 1900 = 2000 (game start) - 100 (single step time).
-  state->is_in_play = IsInPlay() || GetActualTime_ms() == 1900;
+  state->is_in_play = IsReportedInPlay();
   state->game_mode = IsInSetPiece() ? referee->GetBuffer().desiredSetPiece : e_GameMode_Normal;
   state->left_controllers.clear();
   state->left_controllers.resize(GetScenarioConfig().left_team.size());
@@ -946,7 +972,7 @@ bool Match::Process() {
       DO_VALIDATION;
       matchData->SetGoalCount(teams[team]->GetID(),
                               matchData->GetGoalCount(team) + 1);
-      scoreboard->SetGoalCount(team, matchData->GetGoalCount(team));
+      if (scoreboard) scoreboard->SetGoalCount(team, matchData->GetGoalCount(team));
       goalScored = true;
       lastGoalTeam = teams[team];
       teams[team]->GetController()->UpdateTactics();
@@ -1018,6 +1044,8 @@ bool Match::Process() {
        SetAutoUpdateIngameCamera(true);
      }
   }
+  teams[first_team]->CommitPoses();
+  teams[second_team]->CommitPoses();
   return true;
 }
 
@@ -1504,66 +1532,26 @@ void Match::CheckHumanoidCollision(Player *p1, Player *p2,
   if ((p2->GetCurrentFunctionType() == e_FunctionType_Sliding || p2->GetCurrentFunctionType() == e_FunctionType_Interfere) && p2->GetFrameNum() > 5 && p2->GetFrameNum() < 28) tackle += 2;
   if (distance < 2.0f && tackle > 0 && tackle < 3) {
     DO_VALIDATION;  // if tackle is 3, ignore both
-    std::list < boost::intrusive_ptr<Geometry> > tacklerObjectList;
-    std::list < boost::intrusive_ptr<Geometry> > victimObjectList;
-    /*
-    if (tackle == 0) { DO_VALIDATION;
-    advantage if (p1->GetCurrentFunctionType() == e_FunctionType_Trap ||
-          p1->GetCurrentFunctionType() == e_FunctionType_ShortPass ||
-          p1->GetCurrentFunctionType() == e_FunctionType_LongPass ||
-          p1->GetCurrentFunctionType() == e_FunctionType_HighPass ||
-          p1->GetCurrentFunctionType() == e_FunctionType_Shot ||
-          p1->GetCurrentFunctionType() == e_FunctionType_Interfere) {
-    DO_VALIDATION; p1->GetHumanoidNode()->GetObjects(e_ObjectType_Geometry,
-    tacklerObjectList); p2->GetHumanoidNode()->GetObjects(e_ObjectType_Geometry,
-    victimObjectList); p1action = true;
-      }
-      else if (p2->GetCurrentFunctionType() == e_FunctionType_Trap ||
-               p2->GetCurrentFunctionType() == e_FunctionType_ShortPass ||
-               p2->GetCurrentFunctionType() == e_FunctionType_LongPass ||
-               p2->GetCurrentFunctionType() == e_FunctionType_HighPass ||
-               p2->GetCurrentFunctionType() == e_FunctionType_Shot ||
-               p2->GetCurrentFunctionType() == e_FunctionType_Interfere) {
-    DO_VALIDATION; p2->GetHumanoidNode()->GetObjects(e_ObjectType_Geometry,
-    tacklerObjectList); p1->GetHumanoidNode()->GetObjects(e_ObjectType_Geometry,
-    victimObjectList); p2action = true;
-      }
-    }
-    */
-    if (tackle == 1) {
-      DO_VALIDATION;
-      p1->GetHumanoidNode()->GetObjects(e_ObjectType_Geometry, tacklerObjectList);
-      p2->GetHumanoidNode()->GetObjects(e_ObjectType_Geometry, victimObjectList);
-    }
-    if (tackle == 2) {
-      DO_VALIDATION;
-      p2->GetHumanoidNode()->GetObjects(e_ObjectType_Geometry, tacklerObjectList);
-      p1->GetHumanoidNode()->GetObjects(e_ObjectType_Geometry, victimObjectList);
-    }
+    const CollisionPose &tacklerPose = (tackle == 1 ? p1 : p2)->GetCollisionPose();
+    const CollisionPose &victimPose = (tackle == 1 ? p2 : p1)->GetCollisionPose();
 
     // iterate through all body parts of tackler
-    std::list < boost::intrusive_ptr<Geometry> >::iterator objIter = tacklerObjectList.begin();
-    while (objIter != tacklerObjectList.end()) {
+    for (int tacklerPart = 0; tacklerPart < tacklerPose.partCount; tacklerPart++) {
       DO_VALIDATION;
 
-      AABB objAABB = (*objIter)->GetAABB();
+      AABB objAABB = tacklerPose.parts[tacklerPart].aabb;
 
       // make a tad smaller: AABBs are usually too large.
       objAABB.minxyz += 0.1f;
       objAABB.maxxyz -= 0.1f;
 
-      std::list < boost::intrusive_ptr<Geometry> >::iterator victimIter = victimObjectList.begin();
-      while (victimIter != victimObjectList.end()) {
+      for (int victimPart = 0; victimPart < victimPose.partCount; victimPart++) {
         DO_VALIDATION;
 
-        std::string bodyPartName = (*victimIter)->GetName();
-        if (bodyPartName.compare("left_foot") == 0 || bodyPartName.compare("right_foot") == 0 ||
-            bodyPartName.compare("left_lowerleg") == 0 || bodyPartName.compare("right_lowerleg") == 0
-            /*bodyPartName == "left_upperleg" || bodyPartName == "right_upperleg"*/) {
+        if (victimPose.parts[victimPart].lowerLeg) {
           DO_VALIDATION;
-          if (objAABB.Intersects((*victimIter)->GetAABB())) {
+          if (objAABB.Intersects(victimPose.parts[victimPart].aabb)) {
             DO_VALIDATION;
-            //printf("HIT: %s hits %s\n", (*objIter)->GetName().c_str(), (*victimIter)->GetName().c_str());
 
             if (tackle == 1) {
               DO_VALIDATION;
@@ -1592,11 +1580,7 @@ void Match::CheckHumanoidCollision(Player *p1, Player *p2,
             break;
           }
         }
-
-        victimIter++;
       }
-
-      objIter++;
     }
   }
 }
@@ -1673,13 +1657,11 @@ void Match::CheckBallCollisions() {
              ball->Predict(0))
                 .GetLength() < 2.5f) {
           DO_VALIDATION;  // premature optimization is the root of all evil :D
-          std::list < boost::intrusive_ptr<Geometry> > objectList;
-          players[i]->GetHumanoidNode()->GetObjects(e_ObjectType_Geometry, objectList);
-          std::list < boost::intrusive_ptr<Geometry> >::iterator objIter = objectList.begin();
-          while (objIter != objectList.end()) {
+          const CollisionPose &pose = players[i]->GetCollisionPose();
+          for (int part = 0; part < pose.partCount; part++) {
             DO_VALIDATION;
 
-            AABB objAABB = (*objIter)->GetAABB();
+            const AABB &objAABB = pose.parts[part].aabb;
             float ballRadius = 0.11f + boundingBoxSizeOffset;
             if (objAABB.Intersects(ball->Predict(0), ballRadius)) {
               DO_VALIDATION;
@@ -1694,7 +1676,7 @@ void Match::CheckBallCollisions() {
               } else {
 
                 float movementBias = oppLastTouchBias * 0.8f + 0.2f;
-                bounceVec += (ball->Predict(0) - (*objIter)->GetDerivedPosition()).GetNormalized(Vector3(0)) * movementBias + players[i]->GetMovement() * (1.0f - movementBias);
+                bounceVec += (ball->Predict(0) - pose.parts[part].position).GetNormalized(Vector3(0)) * movementBias + players[i]->GetMovement() * (1.0f - movementBias);
                 bounceCount++;
                 players[i]->GetTeam()->SetLastTouchPlayer(players[i], e_TouchType_Accidental);
                 Vector3 aabbCenter;
@@ -1702,8 +1684,6 @@ void Match::CheckBallCollisions() {
                 bias += (1.0f - clamp(((ball->Predict(0) - aabbCenter).GetLength() - ballRadius) / objAABB.GetRadius(), 0.0f, 1.0f)) * 0.9f + 0.1f;
               }
             }
-
-            objIter++;
           }
         }
       }

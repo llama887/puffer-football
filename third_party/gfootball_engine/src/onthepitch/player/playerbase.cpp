@@ -42,8 +42,8 @@ PlayerBase::~PlayerBase() {
   if (isActive) Deactivate();
 }
 
-void PlayerBase::Mirror() {
-  humanoid->Mirror();
+void PlayerBase::Mirror(bool nodes) {
+  humanoid->Mirror(nodes);
 }
 
 void PlayerBase::Deactivate() {

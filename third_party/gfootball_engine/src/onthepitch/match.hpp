@@ -60,6 +60,8 @@ class Match {
 
     void SetRandomSunParams();
     void RandomizeAdboards(boost::intrusive_ptr<Node> stadiumNode);
+    void BuildStadium();
+    void BuildGui();
     void UpdateControllerSetup();
     void SpamMessage(const std::string &msg, int time_ms = 3000);
     int GetScore(int teamID) { DO_VALIDATION; return matchData->GetGoalCount(teamID); }
@@ -80,6 +82,11 @@ class Match {
     void StartPlay() { DO_VALIDATION; inPlay = true; }
     void StopPlay() { DO_VALIDATION; inPlay = false; }
     bool IsInPlay() const { return inPlay; }
+    // In play for those outside (SharedInfo::is_in_play): also a step before
+    // the game starts, so that we know which players are controlled by agents
+    // and which are controlled using action_builtin_ai.
+    // 1900 = 2000 (game start) - 100 (single step time).
+    bool IsReportedInPlay() const { return inPlay || GetActualTime_ms() == 1900; }
 
     void StartSetPiece() { DO_VALIDATION; inSetPiece = true; }
     void StopSetPiece() { DO_VALIDATION; inSetPiece = false; }
@@ -188,9 +195,10 @@ class Match {
 
     std::vector<MentalImage> mentalImages; // [index] == index * 10 ms ago ([0] == now)
 
-    Gui2ScoreBoard *scoreboard;
-    Gui2Radar *radar;
-    Gui2Caption *messageCaption;
+    // None of these when headless.
+    Gui2ScoreBoard *scoreboard = nullptr;
+    Gui2Radar *radar = nullptr;
+    Gui2Caption *messageCaption = nullptr;
     unsigned long messageCaptionRemoveTime_ms = 0;
     unsigned long matchTime_ms = 0;
     unsigned long actualTime_ms = 0;
