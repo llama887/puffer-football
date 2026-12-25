@@ -25,23 +25,9 @@ from gfootball.env import football_action_set
 from gfootball.env import kick_hold
 from gfootball.env import puffer_env
 from gfootball.env.puffer_policy import FootballPolicy, save_policy_snapshot
+from gfootball.env.recording_engine import RecordingEngine
 
 STEPS = 6
-
-
-class _RecordingEngine:
-  """Wraps the env's engine and records the actions step() sends."""
-
-  def __init__(self, wrapped):
-    self.wrapped = wrapped
-    self.sent = None
-
-  def step(self, actions):
-    self.sent = np.asarray(actions, dtype=np.int64).copy()
-    return self.wrapped.step(actions)
-
-  def __getattr__(self, name):
-    return getattr(self.wrapped, name)
 
 
 def _snapshot(directory, actions):
@@ -81,7 +67,7 @@ def _check_parity(learner, steps, defence_path, held_share, seeds):
   puffer_env.press_engine_directions = press
   try:
     engine = env._env
-    env._env = _RecordingEngine(engine)
+    env._env = RecordingEngine(engine)
     # reset(seed) puts each engine's episode counter back by its id.
     env._initial_episode_numbers[id(env._env)] = (
         env._initial_episode_numbers[id(engine)])
@@ -138,7 +124,7 @@ def _check_parity(learner, steps, defence_path, held_share, seeds):
         pressed, actions, _ = match.step(attack_actions, defence_actions)
         recorded['directions'] = np.zeros(22, dtype=np.int64)
         _, _, _, _, infos = env.step(caller)
-        np.testing.assert_array_equal(env._env.sent, actions,
+        np.testing.assert_array_equal(env._env.sent[-1], actions,
                                       'seed {} step {}'.format(seed, step))
         np.testing.assert_array_equal(recorded['directions'], pressed,
                                       'seed {} step {}'.format(seed, step))

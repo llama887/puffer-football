@@ -12,8 +12,7 @@ from torch.distributions import Categorical, kl_divergence
 from gfootball.env.puffer_policy import (
     hidden_size_from_state_dict, save_policy_snapshot, upgrade_state_dict)
 from gfootball.examples.train_puffer import (
-    ACTION_NAMES, SHOT_ACTION, FootballPolicy, GraphedActor, PpoUpdate,
-    SegmentCollector,
+    ACTION_NAMES, SHOT_ACTION, FootballPolicy, PpoUpdate, SegmentCollector,
     Evaluator, build_config, build_parser, defence_memory_window,
     evaluate_episodes,
     explained_variance, generalized_advantages, normalize_advantages,
@@ -619,6 +618,44 @@ def test_resume_state_restores_counts_ranges_and_the_pool():
     assert (trainer.ppo.updates, trainer.ppo.optimizer_steps) == (30, 60)
 
 
+def test_resumed_adam_keeps_its_settings_and_its_rate_tensor():
+  """An update captured as a graph fills the learning rate in place and needs
+  Adam's step counts on the GPU: loading the state of a run that had other
+  settings brings its moments and rate, nothing else."""
+  import os
+  import tempfile
+  from gfootball.examples import train_puffer
+
+  def adam(rate, **settings):
+    torch.manual_seed(0)
+    parameters = [torch.nn.Parameter(torch.randn(3, 2))]
+    parameters[0].grad = torch.ones(3, 2)
+    return torch.optim.Adam(parameters, lr=rate, **settings)
+
+  earlier = adam(2e-4)
+  earlier.step()
+  rate = torch.tensor(1e-3)
+  resumed = adam(rate, capturable=False, fused=True)
+  with tempfile.TemporaryDirectory() as directory:
+    path = os.path.join(directory, 'trainer_state.pt')
+    torch.save({'optimizer_state_dict': earlier.state_dict(), 'update': 7,
+                'global_step': 70, 'model_name': 'model_000007.pt',
+                'run_id': 'run'}, path)
+    train_puffer.restore_latest_adam(resumed, {
+        'trainer_state': path, 'epoch': 7, 'global_step': 70,
+        'checkpoint': 'run/model_000007.pt', 'optimizer_steps': 1,
+        'adr': {'epoch': 7}}, 'cpu')
+  group = resumed.param_groups[0]
+  assert group['lr'] is rate and math.isclose(rate.item(), 2e-4, rel_tol=1e-6)
+  assert group['fused'] and not group['capturable']
+  for state, loaded in zip(earlier.state.values(), resumed.state.values()):
+    assert torch.equal(state['exp_avg'], loaded['exp_avg'])
+  train_puffer.set_learning_rate(resumed, 0.0)
+  before = group['params'][0].clone()
+  resumed.step()
+  assert torch.equal(group['params'][0], before)
+
+
 def test_bot_probes_and_the_bot_check_are_the_default():
   """The built-in bot defends the ADR probes by default; the bot check runs
   every 1000 epochs on 128 episodes, raising the bot after two checks in a
@@ -1222,49 +1259,6 @@ def test_async_collection_sizes_the_rollout_buffer():
   assert config['batch_size'] // config['bptt_horizon'] == 2 * 660
 
 
-
-def test_graphed_actor_matches_the_eager_forward():
-  """Same value, memory and log-prob as forward_eval; skipped without CUDA."""
-  if not torch.cuda.is_available():
-    return
-  from gfootball.env import entity_observation as entity
-  for network, size in (('mlp', 115), ('transformer', entity.SIZE)):
-    _check_graphed_actor(network, size)
-
-
-def _check_graphed_actor(network, size):
-  torch.manual_seed(0)
-  policy = FootballPolicy(_env(size), hidden_size=32, network=network).cuda()
-  actor = GraphedActor(policy, 44, size, 'cuda', None)
-  for _ in range(2):
-    observations = (_entity_rows(44, absent_opponents=2).cuda()
-                    if network == 'transformer' else
-                    torch.randn(44, size, device='cuda'))
-    hidden = torch.randn(44, 32, device='cuda')
-    cell = torch.randn(44, 32, device='cuda')
-    done = (torch.rand(44, device='cuda') < 0.3).float()
-    action, logprob, log_probabilities, value, new_hidden, new_cell = (
-        t.clone() for t in actor(observations, hidden, cell, done))
-    state = {'lstm_h': hidden, 'lstm_c': cell, 'done': done}
-    with torch.no_grad():
-      logits, expected_value = policy.forward_eval(observations, state)
-    expected_log_probabilities = torch.log_softmax(logits.float(), -1)
-    expected_logprob = expected_log_probabilities.gather(
-        1, action.long().view(-1, 1)).squeeze(1)
-    assert torch.allclose(value, expected_value, atol=1e-5)
-    assert torch.allclose(new_hidden, state['lstm_h'], atol=1e-5)
-    assert torch.allclose(new_cell, state['lstm_c'], atol=1e-5)
-    assert torch.allclose(logprob, expected_logprob, atol=1e-5)
-    # The whole distribution the action was drawn from (the past KL's
-    # pi_data).
-    assert torch.allclose(log_probabilities, expected_log_probabilities,
-                          atol=1e-5)
-    # Parameters updated in place are picked up without recapturing.
-    with torch.no_grad():
-      for parameter in policy.parameters():
-        parameter.mul_(1.1)
-
-
 def test_graphed_update_matches_the_eager_update():
   """One graph per rollout, replayed update_epochs times; needs CUDA.
 
@@ -1550,18 +1544,20 @@ class _OneMatchPool:
     self.step += 1
 
 
-def _collector_and_update(pool, policy, horizon, carry_memory):
-  """A collector over `pool` with room for three segments, and its update."""
-  segments = 6
+def _collector_and_update(pool, policy, horizon, carry_memory, device='cpu'):
+  """A collector over `pool` with room for three segments (and on a GPU the
+  spare block its graph needs), and its update."""
+  graph = device == 'cuda'
+  segments = 8 if graph else 6
   rollout = SimpleNamespace(
-      observations=torch.zeros(segments, horizon, 115),
-      actions=torch.zeros(segments, horizon, dtype=torch.long),
+      observations=torch.zeros(segments, horizon, 115, device=device),
+      actions=torch.zeros(segments, horizon, dtype=torch.long, device=device),
       acting_log_probabilities=torch.zeros(segments, horizon,
-                                           len(ACTION_NAMES)),
-      **{name: torch.zeros(segments, horizon)
+                                           len(ACTION_NAMES), device=device),
+      **{name: torch.zeros(segments, horizon, device=device)
          for name in ('logprobs', 'rewards', 'terminals', 'values')})
-  collector = SegmentCollector(pool, policy, rollout, horizon, 'cpu',
-                               carry_memory=carry_memory)
+  collector = SegmentCollector(pool, policy, rollout, horizon, device,
+                               carry_memory=carry_memory, graph_actor=graph)
   config = dict(clip_coef=0.2, vf_clip_coef=0.2, vf_coef=0.5, ent_coef=0.0,
                 max_grad_norm=0.5, update_epochs=1, **KL_CONFIG)
   ppo = PpoUpdate(policy, torch.optim.Adam(policy.parameters(), lr=0.0),
@@ -1576,53 +1572,61 @@ def test_collector_memory_is_what_training_replays():
   start; with it, memory runs on across segments and clears only at episode
   ends.  Either way the stored log-probs must follow the actor's memory, and
   the update must reproduce them exactly (importance ratio 1 before any
-  step), including for a segment that starts mid-episode.
+  step), including for a segment that starts mid-episode.  On a GPU the
+  collector acts and stores in one CUDA graph, which must do the same.
   """
+  for device in ('cpu', 'cuda') if torch.cuda.is_available() else ('cpu',):
+    for carry_memory in (False, True):
+      _check_collector_memory(carry_memory, device)
+
+
+def _check_collector_memory(carry_memory, device):
   horizon = 4
   steps = 2 * horizon
   torch.manual_seed(0)
   observations = torch.randn(steps + 1, 2, 115)
   done = torch.zeros(steps + 1)
   done[5] = 1
-  for carry_memory in (False, True):
-    torch.manual_seed(1)
-    policy = FootballPolicy(_env(), hidden_size=16)
-    collector, ppo, rollout = _collector_and_update(
-        _OneMatchPool(observations, done), policy, horizon, carry_memory)
-    for _ in range(steps):
-      collector._collect_batch()
+  torch.manual_seed(1)
+  policy = FootballPolicy(_env(), hidden_size=16).to(device)
+  collector, ppo, rollout = _collector_and_update(
+      _OneMatchPool(observations, done), policy, horizon, carry_memory,
+      device)
+  for _ in range(steps):
+    collector._collect_batch()
 
-    state = {'lstm_h': None, 'lstm_c': None, 'done': None}
-    blocks = list(collector.complete_blocks)
-    assert len(blocks) == 2
-    for step in range(steps):
-      if step % horizon == 0 and not carry_memory:
-        state['lstm_h'] = state['lstm_c'] = None
-      state['done'] = torch.full((2,), float(done[step]))
-      with torch.no_grad():
-        logits, _ = policy.forward_eval(observations[step], state)
-      rows = blocks[step // horizon] * 2 + torch.arange(2)
-      column = step % horizon
-      log_probabilities = torch.log_softmax(logits, dim=-1)
-      expected = log_probabilities.gather(
-          1, rollout.actions[rows, column].view(-1, 1)).squeeze(1)
-      assert torch.allclose(rollout.logprobs[rows, column], expected,
-                            atol=1e-5), (carry_memory, step)
-      # The whole acting distribution is stored too: the past KL's pi_data.
-      assert torch.allclose(rollout.acting_log_probabilities[rows, column],
-                            log_probabilities, atol=1e-5), (
-                                carry_memory, step)
+  state = {'lstm_h': None, 'lstm_c': None, 'done': None}
+  blocks = list(collector.complete_blocks)
+  assert len(blocks) == 2
+  for step in range(steps):
+    if step % horizon == 0 and not carry_memory:
+      state['lstm_h'] = state['lstm_c'] = None
+    state['done'] = torch.full((2,), float(done[step]), device=device)
+    with torch.no_grad():
+      logits, _ = policy.forward_eval(observations[step].to(device), state)
+    rows = blocks[step // horizon] * 2 + torch.arange(2)
+    column = step % horizon
+    log_probabilities = torch.log_softmax(logits, dim=-1)
+    expected = log_probabilities.gather(
+        1, rollout.actions[rows, column].view(-1, 1)).squeeze(1)
+    assert torch.allclose(rollout.logprobs[rows, column], expected,
+                          atol=1e-5), (carry_memory, step)
+    # The whole acting distribution is stored too: the past KL's pi_data.
+    assert torch.allclose(rollout.acting_log_probabilities[rows, column],
+                          log_probabilities, atol=1e-5), (
+                              carry_memory, step)
 
-    # The epoch trains the newest segment, which starts mid-episode.
-    rows, training_rows = collector.claim_training_rows()
-    trainable = training_rows[:, None].expand(-1, horizon).clone()
-    totals = ppo.update(rows, rollout.values, torch.randn(6, horizon),
-                        torch.randn(6, horizon), trainable)
-    totals = dict(zip(PpoUpdate.LOSS_NAMES, totals.tolist()))
-    assert totals['approx_kl'] < 1e-10, (carry_memory, totals)
-    assert math.isclose(totals['importance'], 1.0, abs_tol=1e-6)
-    # Before any step the policy is the one that acted: no past KL.
-    assert abs(totals['past_kl']) < 1e-6, (carry_memory, totals)
+  # The epoch trains the newest segment, which starts mid-episode.
+  rows, training_rows = collector.claim_training_rows()
+  trainable = training_rows[:, None].expand(-1, horizon).clone()
+  shape = rollout.values.shape
+  totals = ppo.update(rows, rollout.values, torch.randn(shape, device=device),
+                      torch.randn(shape, device=device), trainable)
+  totals = dict(zip(PpoUpdate.LOSS_NAMES, totals.tolist()))
+  assert totals['approx_kl'] < 1e-10, (carry_memory, totals)
+  assert math.isclose(totals['importance'], 1.0, abs_tol=1e-6)
+  # Before any step the policy is the one that acted: no past KL.
+  assert abs(totals['past_kl']) < 1e-6, (carry_memory, totals)
 
 
 def test_evaluation_can_carry_memory_through_whole_episodes():

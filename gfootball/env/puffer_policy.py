@@ -6,14 +6,20 @@ during evaluation and ADR probes.  Keeping it here avoids importing the whole
 PPO loop (and PufferLib's trainer) inside every environment process.
 """
 
+import contextlib
+import copy
 import os
 from types import SimpleNamespace
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 import pufferlib.pytorch
 
+import gfootball_engine as libgame
+
+from gfootball.env import entity_kernels
 from gfootball.env import entity_observation as entity
 from gfootball.env import kick_hold
 
@@ -170,12 +176,55 @@ class EntityEncoderV2(torch.nn.Module):
         pufferlib.pytorch.layer_init(torch.nn.Linear(7 * width, output_size)),
         torch.nn.ReLU(),
         torch.nn.LayerNorm(output_size))
+    self._compiled = None
+    self._use_compiled = False
 
   def forward(self, observations):
-    features = self._build_features(observations)
-    with torch.autocast('cuda', dtype=torch.bfloat16,
-                        enabled=observations.is_cuda):
-      return self._attend(*features).float()
+    if self._use_compiled:
+      if observations.is_cuda and entity_kernels.supports(self):
+        return entity_kernels.encode(self, observations)
+      if self._compiled is None:
+        self._compiled = torch.compile(self._encode, dynamic=False)
+      return self._compiled(observations)
+    return self._encode(observations)
+
+  @contextlib.contextmanager
+  def compiled(self, enabled=True):
+    """Run the encoder on fused kernels inside this context.
+
+    The network is memory-bound on a GPU: an activation is written and read
+    back by every small kernel.  entity_kernels has the default shape written
+    out in a few of them; any other goes through torch.compile, which fuses
+    most.  Only fixed-shape callers that run the same batch size over and
+    over (the PPO step, the acting graph) are worth the compile time, so it
+    is not the default.
+    """
+    previous, self._use_compiled = self._use_compiled, bool(enabled)
+    try:
+      yield
+    finally:
+      self._use_compiled = previous
+
+  def __deepcopy__(self, memo):
+    """A copy that compiles for itself: compiled code reads the weights of
+    the module it was made from."""
+    compiled, self._compiled = self._compiled, None
+    try:
+      copied = self.__class__.__new__(self.__class__)
+      memo[id(self)] = copied
+      copied.__dict__.update(copy.deepcopy(self.__dict__, memo))
+      return copied
+    finally:
+      self._compiled = compiled
+
+  def _encode(self, observations):
+    """Encoded rows in float32.  On a GPU the attention runs in bfloat16
+    throughout (weights cast once, layer norms included): under autocast
+    the layer norms and the residual stream stay float32, which costs twice
+    the time in memory traffic and is not measurably more exact."""
+    dtype = torch.bfloat16 if observations.is_cuda else torch.float32
+    return self._attend(*self._build_features(observations),
+                        dtype=dtype).float()
 
   def _build_features(self, observations):
     """Build clamped physical inputs + true-aspect-ratio bearings in float32."""
@@ -254,21 +303,59 @@ class EntityEncoderV2(torch.nn.Module):
     return ctx_in, ball_in, player_in, role_id, present, is_mate, is_self
 
   def _attend(self, ctx_in, ball_in, player_in, role_id, present, is_mate,
-              is_self):
-    rows = ctx_in.shape[0]
-    player_tokens = (self.player(player_in) +
-                     self.role_embedding(role_id)) * present.unsqueeze(-1).to(
-                         ctx_in.dtype)
+              is_self, dtype):
+    """The pre-norm transformer over the tokens, written out.
+
+    The same function of the same parameters as running self.blocks (whose
+    modules hold them): two TransformerEncoderLayers with a padding mask.
+    """
+    def linear(module, values):
+      return F.linear(values, module.weight.to(dtype), module.bias.to(dtype))
+
+    def norm(module, values):
+      return F.layer_norm(values, module.normalized_shape,
+                          module.weight.to(dtype), module.bias.to(dtype),
+                          module.eps)
+
+    rows, width = ctx_in.shape[0], self.width
+    count = 2 + present.shape[1]
+    # The role embedding as one-hot inputs of the player projection: the
+    # backward pass of a lookup scatters every token into five rows.
+    roles = role_id.unsqueeze(-1) == torch.arange(
+        self.role_embedding.num_embeddings, device=role_id.device)
+    player_tokens = F.linear(
+        torch.cat((player_in.to(dtype), roles.to(dtype)), dim=-1),
+        torch.cat((self.player.weight,
+                   self.role_embedding.weight.T), dim=1).to(dtype),
+        self.player.bias.to(dtype)) * present.unsqueeze(-1).to(dtype)
     tokens = torch.cat((
-        self.context(ctx_in)[:, None],
-        self.ball(ball_in)[:, None],
+        linear(self.context, ctx_in.to(dtype))[:, None],
+        linear(self.ball, ball_in.to(dtype))[:, None],
         player_tokens), dim=1)
-    ignore = torch.cat((present.new_zeros(rows, 2), ~present), dim=1)
+    # Added to the attention scores: absent players are never attended to.
+    # The context and ball tokens are always there.
+    attendable = torch.cat((present.new_ones(rows, 2), present), dim=1)
+    ignore = torch.zeros(rows, 1, 1, count, dtype=dtype,
+                         device=tokens.device).masked_fill(
+                             ~attendable[:, None, None], float('-inf'))
     for block in self.blocks:
-      tokens = block(tokens, src_key_padding_mask=ignore)
-    tokens = self.norm(tokens)
+      attention = block.self_attn
+      heads = attention.num_heads
+      projected = F.linear(norm(block.norm1, tokens),
+                           attention.in_proj_weight.to(dtype),
+                           attention.in_proj_bias.to(dtype))
+      query, key, value = projected.view(
+          rows, count, 3, heads, width // heads).permute(
+              2, 0, 3, 1, 4).unbind(0)
+      scores = (torch.matmul(query, key.transpose(-1, -2)) *
+                (width // heads) ** -0.5 + ignore)
+      attended = torch.matmul(torch.softmax(scores, dim=-1), value)
+      tokens = tokens + linear(attention.out_proj, attended.transpose(
+          1, 2).reshape(rows, count, width))
+      tokens = tokens + linear(block.linear2, F.relu(
+          linear(block.linear1, norm(block.norm2, tokens))))
+    tokens = norm(self.norm, tokens)
     p_tok = tokens[:, 2:]
-    dtype = tokens.dtype
 
     def masked_mean(mask):
       w = mask.unsqueeze(-1).to(dtype)
@@ -276,17 +363,17 @@ class EntityEncoderV2(torch.nn.Module):
 
     def masked_max(mask):
       has_any = mask.any(dim=1, keepdim=True)
-      values = p_tok.masked_fill(~mask.unsqueeze(-1), -1e4).max(dim=1).values
+      values = p_tok.masked_fill(~mask.unsqueeze(-1), -1e4).amax(dim=1)
       return torch.where(has_any, values, torch.zeros_like(values))
 
     self_tok = masked_mean(present & is_self)
     mate_mask = present & is_mate & ~is_self
     opp_mask = present & ~is_mate
-    return self.output(torch.cat((
+    pooled = torch.cat((
         tokens[:, 0], tokens[:, 1], self_tok,
         masked_mean(mate_mask), masked_max(mate_mask),
-        masked_mean(opp_mask), masked_max(opp_mask)), dim=-1))
-
+        masked_mean(opp_mask), masked_max(opp_mask)), dim=-1)
+    return norm(self.output[2], F.relu(linear(self.output[0], pooled)))
 
 
 def _piece_steps(done):
@@ -461,14 +548,22 @@ class FootballPolicy(torch.nn.Module):
                               else layout.directions)
       self.actor_direction = pufferlib.pytorch.layer_init(
           torch.nn.Linear(hidden_size, direction_scores), std=0.01)
+      self.button_count = len(
+          kick_hold.button_choice_names(layout.power_kicks))
       self.actor_button = pufferlib.pytorch.layer_init(
-          torch.nn.Linear(hidden_size, len(kick_hold.button_choice_names(
-              layout.power_kicks))), std=0.01)
+          torch.nn.Linear(hidden_size, self.button_count), std=0.01)
     else:
       self.actor = pufferlib.pytorch.layer_init(
           torch.nn.Linear(hidden_size, self.action_count), std=0.01)
     self.critic = pufferlib.pytorch.layer_init(
         torch.nn.Linear(hidden_size, 1), std=1.0)
+
+  def compiled_encoder(self, enabled=True):
+    """Context in which the entity encoder runs compiled (EntityEncoderV2);
+    does nothing for the other networks."""
+    if self.network != 'entity':
+      return contextlib.nullcontext()
+    return self.encoder.compiled(enabled)
 
   def _recurrent_state(self, state, rows, reference):
     hidden = state.get('lstm_h')
@@ -501,10 +596,34 @@ class FootballPolicy(torch.nn.Module):
     prev_inactive[:, 1:] = inactive[:, :-1]
     return done_bool | prev_inactive
 
-  def _actor(self, hidden):
+  def split_choices(self, scores):
+    """The scores of each choice an action is made of, from the scores
+    forward returns with state['choices']: directions and buttons, or for a
+    flat head the actions themselves."""
+    if not self.factored:
+      return (scores,)
+    return scores.split((scores.shape[-1] - self.button_count,
+                         self.button_count), dim=-1)
+
+  def split_actions(self, actions):
+    """The choices that make up each action, in split_choices' order."""
+    if not self.factored:
+      return (actions,)
+    return (torch.div(actions, self.button_count, rounding_mode='floor'),
+            actions % self.button_count)
+
+  @property
+  def choice_count(self):
+    """How many scores split_choices splits: action_count for a flat head."""
+    return (self.action_count // self.button_count + self.button_count
+            if self.factored else self.action_count)
+
+  def _actor(self, hidden, choices=False):
     """Logits over every action (action_count): the flat head's, or for a
     factored head the direction score plus the button score of every pair,
-    in kick_hold's pair order (direction * buttons + button)."""
+    in kick_hold's pair order (direction * buttons + button).  With `choices`
+    a factored head's direction scores followed by its button scores
+    instead: the same distribution in far fewer numbers."""
     if not self.factored:
       return self.actor(hidden)
     direction = self.actor_direction(hidden)
@@ -513,7 +632,25 @@ class FootballPolicy(torch.nn.Module):
           (direction[..., :2], direction[..., 2:] @ self.direction_basis.T),
           dim=-1)
     button = self.actor_button(hidden)
+    if choices:
+      return torch.cat((direction, button), dim=-1)
     return (direction.unsqueeze(-1) + button.unsqueeze(-2)).flatten(-2)
+
+  def heads(self):
+    """(weight, bias) of a single linear layer that gives the scores of
+    split_choices and, last, the value."""
+    layers = [(self.critic.weight, self.critic.bias)]
+    if self.factored:
+      layers.insert(0, (self.actor_button.weight, self.actor_button.bias))
+      weight, bias = self.actor_direction.weight, self.actor_direction.bias
+      basis = self.direction_basis
+      if basis.shape[1] > 1:
+        weight = torch.cat((weight[:2], basis @ weight[2:]))
+        bias = torch.cat((bias[:2], basis @ bias[2:]))
+      layers.insert(0, (weight, bias))
+    else:
+      layers.insert(0, (self.actor.weight, self.actor.bias))
+    return tuple(torch.cat(parts) for parts in zip(*layers))
 
   def _encode(self, observations):
     """Trunk features of flat (rows, features) observations."""
@@ -529,6 +666,7 @@ class FootballPolicy(torch.nn.Module):
 
     Used for acting (the trainer's collector, evaluation, frozen defenders),
     where each row carries its own memory in `state` from step to step.
+    With state['choices'] the scores are those of split_choices.
     torch.lstm_cell is the fused kernel LSTMCell runs, so a CUDA graph of
     this step captures cleanly.
     """
@@ -548,7 +686,8 @@ class FootballPolicy(torch.nn.Module):
       hidden, cell = new_hidden, new_cell
     state['lstm_h'] = hidden
     state['lstm_c'] = cell
-    return self._actor(hidden), self.critic(hidden).squeeze(-1)
+    return (self._actor(hidden, state.get('choices', False)),
+            self.critic(hidden).squeeze(-1))
 
   def forward(self, observations, state=None):
     """Backprop through time over (segments, horizon) training windows.
@@ -566,6 +705,7 @@ class FootballPolicy(torch.nn.Module):
     state['episode_pieces'] (the episode_pieces of its done flags) to skip
     recomputing the layout and its host sync; with starting memory it still
     passes 'done' too, which is then only read for each window's first step.
+    With state['choices'] the scores are those of split_choices.
     """
     if observations.dim() == 2:
       return self.forward_eval(observations, dict(state or {}))
@@ -607,7 +747,8 @@ class FootballPolicy(torch.nn.Module):
     packed, _ = self.rnn(torch.nn.utils.rnn.PackedSequence(
         padded.index_select(0, order), batch_sizes), memory)
     hidden = packed.data.index_select(0, inverse)
-    return self._actor(hidden), self.critic(hidden).view(segments, horizon)
+    return (self._actor(hidden, state.get('choices', False)),
+            self.critic(hidden).view(segments, horizon))
 
 
 # Checkpoints before the packed cuDNN forward held the recurrence as an
@@ -795,3 +936,98 @@ class PolicyPlayer:
               dim=-1)
     self._steps[match_ids] += 1
     return actions, logits
+
+
+def entity_network(state_dict):
+  """An unloaded libgame.EntityPolicy (src/entity_policy.hpp) of a policy's
+  sizes, or None where it cannot act for that policy: it needs a CPU with a
+  matrix unit, the default entity encoder and freely scored factored
+  actions."""
+  if (network_from_state_dict(state_dict) != 'entity' or
+      'factored_action_count' not in state_dict or
+      int(state_dict.get('direction_harmonics', 0)) or
+      state_dict['encoder.role_embedding.weight'].shape[1] != 64 or
+      hidden_size_from_state_dict(state_dict) % 32 or
+      not hasattr(libgame, 'EntityPolicy') or
+      not libgame.entity_policy_supported()):
+    return None
+  layers = len({key.split('.')[2] for key in state_dict
+                if key.startswith('encoder.blocks.')})
+  return libgame.EntityPolicy(
+      layers, hidden_size_from_state_dict(state_dict),
+      len(state_dict['actor_direction.bias']),
+      len(state_dict['actor_button.bias']))
+
+
+def load_entity_network(network, named_arrays):
+  """Give an EntityPolicy its parameters, (name, flat float32 array) pairs
+  named as in the state_dict; what it has no use for is skipped."""
+  for name, values in named_arrays:
+    if (name.startswith(('encoder.', 'rnn.', 'actor_', 'critic.')) and
+        not network.load(name, values)):
+      raise ValueError('unexpected parameter {}'.format(name))
+
+
+class EntityPlayer:
+  """A frozen entity-encoder snapshot playing one side of one match on the
+  engine's own CPU implementation (entity_network).
+
+  Env workers play every probe episode's frozen side.  This does what a
+  PolicyPlayer of one match does (memory, memory window, seeded sampling) in
+  about a tenth of the time.  Its scores differ from PyTorch's float32 ones
+  by bfloat16 rounding, like the trainer's own acting on the GPU, and its
+  noise is another stream: a direction and a button are drawn on their own,
+  which is the same distribution as one draw among all pairs.
+  """
+
+  def __init__(self, network, state_dict, rows, memory_window, seed,
+               stream=0):
+    if memory_window is not None and memory_window < 1:
+      raise ValueError('memory_window must be positive or None')
+    self.observation_size = int(state_dict['normalizer.mean'].numel())
+    self.action_count = action_count_from_state_dict(state_dict)
+    self._rows = int(rows)
+    self._memory_window = memory_window
+    self._stream = int(stream)
+    self._network = network
+    load_entity_network(network, (
+        (name, np.ascontiguousarray(value.numpy(), np.float32).reshape(-1))
+        for name, value in state_dict.items() if value.is_floating_point()))
+    if not network.finish():
+      raise ValueError('the snapshot misses parameters')
+    self._hidden = np.zeros(
+        self._rows * hidden_size_from_state_dict(state_dict), np.float32)
+    self._cell = np.zeros_like(self._hidden)
+    self._restart = np.zeros(self._rows, dtype=bool)
+    # The rest of what the network reports, for a learner; not used here.
+    choices = (len(state_dict['actor_direction.bias']) +
+               len(state_dict['actor_button.bias']))
+    self._log_probabilities = np.empty(self._rows * choices, np.float32)
+    self._logprobs = np.empty(self._rows, np.float32)
+    self._values = np.empty(self._rows, np.float32)
+    self.reset(seed)
+
+  def reset(self, seed):
+    """Restart the sampling stream from `seed`, the clock and all memory."""
+    self._rng = np.random.default_rng((int(seed), self._stream))
+    self._steps = 0
+    self.clear()
+
+  def clear(self, match=0):
+    """Start from zero memory (an episode starts)."""
+    self._hidden.fill(0)
+    self._cell.fill(0)
+
+  def act(self, observations):
+    """Actions for the side's rows."""
+    if (self._memory_window is not None and
+        self._steps % self._memory_window == 0):
+      self.clear()
+    self._steps += 1
+    actions = np.empty(self._rows, dtype=np.int32)
+    self._network.act(
+        np.ascontiguousarray(observations, np.float32).reshape(-1),
+        self._rows, self._restart, self._hidden, self._cell,
+        self._rng.random(2 * self._rows), actions, self._log_probabilities,
+        self._logprobs, self._values)
+    return actions

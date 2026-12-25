@@ -9,7 +9,10 @@ learner actually played.
 """
 
 import argparse
+import collections
+import concurrent.futures
 import contextlib
+import fcntl
 from collections import defaultdict
 import filecmp
 import json
@@ -18,6 +21,7 @@ import multiprocessing
 import os
 import shutil
 import time
+import weakref
 from types import SimpleNamespace
 
 import numpy as np
@@ -32,8 +36,12 @@ from gfootball.env.defence import BOT as BOT_DEFENCE
 from gfootball.env.defence import IDLE as IDLE_DEFENCE
 from gfootball.env.defence import POOL as POOL_DEFENCE
 from gfootball.env.defence import RANDOM as RANDOM_DEFENCE
+from gfootball.env import cpu_ppo
 from gfootball.env import kick_hold
+from gfootball.env import match_actors
 from gfootball.env import pitch
+from gfootball.env import ppo_kernels
+from gfootball.env import rollout_kernels
 from gfootball.env.puffer_env import (
     FETCH_REWARDS, PROBE_OPPONENTS, make_vector_env, opponent_file,
     shared_touch_scale)
@@ -121,35 +129,47 @@ def normalize_advantages(advantages):
           advantages.std(unbiased=False).clamp_min(1e-8))
 
 
-def explained_variance(predictions, targets):
-  """Fraction of return variance the critic accounts for."""
-  predictions = predictions.float()
-  targets = targets.float()
-  target_variance = targets.var(unbiased=False)
-  if target_variance == 0:
-    return float('nan')
-  return (1 - (targets - predictions).var(unbiased=False) /
-          target_variance).item()
+def masked_moments(values, mask):
+  """Mean and (biased) variance of the values where `mask` is set, without
+  the data-dependent shapes that make the host wait for the GPU."""
+  values, mask = values.float(), mask.float()
+  count = mask.sum().clamp_min(1)
+  mean = (values * mask).sum() / count
+  return mean, ((values - mean).square() * mask).sum() / count
 
 
-def policy_diagnostics(logits):
-  """Small policy-health signals that expose uniform or collapsed behavior."""
-  probabilities = torch.softmax(logits.float(), dim=-1)
+def explained_variance(predictions, targets, mask=None):
+  """Fraction of return variance the critic accounts for (NaN without any),
+  where `mask` is set: a scalar tensor."""
+  if mask is None:
+    mask = torch.ones_like(targets)
+  predictions, targets = predictions.float(), targets.float()
+  _, variance = masked_moments(targets, mask)
+  _, left = masked_moments(targets - predictions, mask)
+  return torch.where(variance == 0, math.nan, 1 - left / variance)
+
+
+def policy_diagnostics(logits, mask=None):
+  """Small policy-health signals that expose uniform or collapsed behavior,
+  over the rows where `mask` is set."""
+  logits = logits.float()
+  if mask is None:
+    mask = torch.ones_like(logits[..., 0])
+  probabilities = torch.softmax(logits, dim=-1)
   top_two = probabilities.topk(2, dim=-1).values
   entropy = -(probabilities * torch.log(probabilities.clamp_min(1e-12))).sum(-1)
   return {
-      'policy_entropy_fraction': entropy.mean() / math.log(logits.shape[-1]),
-      'policy_max_abs_logit': logits.float().abs().max(),
-      'policy_max_probability': top_two[:, 0].mean(),
-      'policy_probability_margin': (top_two[:, 0] - top_two[:, 1]).mean(),
+      'policy_entropy_fraction': (masked_moments(entropy, mask)[0] /
+                                  math.log(logits.shape[-1])),
+      'policy_max_abs_logit': (logits.abs().amax(-1) * mask).max(),
+      'policy_max_probability': masked_moments(top_two[..., 0], mask)[0],
+      'policy_probability_margin': masked_moments(
+          top_two[..., 0] - top_two[..., 1], mask)[0],
   }
 
 
-def _evaluation_metrics(rows, action_counts, decisions, active_logits_rows,
-                        recurrent_horizon, action_names=ACTION_NAMES):
-  diagnostics = policy_diagnostics(torch.cat(active_logits_rows))
-  action_counts = action_counts.cpu()
-  decisions = max(1, int(decisions))
+def _episode_metrics(rows, recurrent_horizon):
+  """What finished episodes' infos say about how the attack did."""
   return {
       'success_rate': sum(float(row['success']) for row in rows) / len(rows),
       # 0: memory ran through whole episodes.
@@ -161,6 +181,16 @@ def _evaluation_metrics(rows, action_counts, decisions, active_logits_rows,
           row.get('possession_fraction', 0.0) for row in rows) / len(rows),
       'mean_ball_advance': sum(
           row.get('mean_ball_advance', 0.0) for row in rows) / len(rows),
+  }
+
+
+def _evaluation_metrics(rows, action_counts, decisions, active_logits_rows,
+                        recurrent_horizon, action_names=ACTION_NAMES):
+  diagnostics = policy_diagnostics(torch.cat(active_logits_rows))
+  action_counts = action_counts.cpu()
+  decisions = max(1, int(decisions))
+  return {
+      **_episode_metrics(rows, recurrent_horizon),
       'max_action_fraction': action_counts.max().item() / decisions,
       'shot_fraction': action_counts[
           list(action_names).index('shot')].item() / decisions,
@@ -268,67 +298,100 @@ def evaluate_episodes(policy, vecenv, episodes, seed, device,
                              action_names)
 
 
-class GraphedActor:
-  """forward_eval plus action sampling, replayed as one CUDA graph.
+def evaluate_on_actors(policy, actors, episodes, seed):
+  """evaluate_episodes on matches that act for themselves (MatchActors), many
+  times faster; the matches rest when it is done.  Returns _episode_metrics.
 
-  The async collector always acts for the same number of rows, and one
-  eager forward is ~35 small kernel launches for very little arithmetic.
-  The graph reads the policy's parameters in place, so weight updates (the
-  optimizer, or copy_ into the acting copy) need no recapture.  Outputs are
-  overwritten by the next call and must be consumed before it.
+  The same rules: match i starts from seed + i and contributes its first
+  ceil(episodes / matches) episodes, and its sampling noise is its own, so the
+  result does not depend on timing.  Memory is what the matches were built
+  with.
+  """
+  quota = -(-episodes // actors.num_matches)
+  taken = [[] for _ in range(actors.num_matches)]
+  actors.pause()
+  actors.async_reset(seed)
+  actors.publish([(name, value.float().flatten().cpu().numpy())
+                  for name, value in published_weights(policy)])
+  actors.pause(False)
+  try:
+    while any(len(rows) < quota for rows in taken):
+      actors.wait()
+      blocks, infos, _ = actors.poll()
+      actors.release(blocks)
+      for info in infos:
+        # reset(seed) gives match i the seed `seed + i`.
+        taken[int(info['env_seed']) - int(seed)].append(info)
+  finally:
+    actors.pause()
+  return _episode_metrics(
+      [row for rows in taken for row in rows[:quota]],
+      None if actors.carry_memory else actors.horizon)
 
-  Sampling uses no RNG inside the graph: uniform noise is drawn eagerly and
-  passed in, and the action is argmax(logits + Gumbel(noise)), which is an
-  exact sample from softmax(logits).  A graph that consumes the default
+
+def sample_step(policy, observations, hidden, cell, done, uniform):
+  """One acting step: forward_eval plus action sampling.
+
+  A factored action is a direction and a button, drawn on their own: their
+  joint softmax is exactly that.  Sampling uses no RNG of its own: `uniform`
+  (one number per row and choice, policy.choice_count) is drawn by the
+  caller, and each choice is argmax(logits + Gumbel(uniform)), which is an
+  exact sample from softmax(logits).  A CUDA graph that consumes the default
   generator conflicts with the training graph that also does.
 
-  Returns the action, its log-prob, the log-probabilities of every action
+  Returns the action, its log-prob, the log-probabilities of every choice
   (the distribution it was drawn from, which the past KL needs), the value
   and the new memory.
   """
+  state = {'lstm_h': hidden, 'lstm_c': cell, 'done': done, 'choices': True}
+  scores, value = policy.forward_eval(observations, state)
+  gumbel = -torch.log(-torch.log(uniform.clamp(1e-20, 1 - 1e-7)))
+  action = logprob = 0
+  log_probabilities = []
+  for logits, noise in zip(policy.split_choices(scores.float()),
+                           policy.split_choices(gumbel)):
+    log_probabilities.append(torch.log_softmax(logits, dim=-1))
+    choice = (log_probabilities[-1] + noise).argmax(dim=-1)
+    action = action * logits.shape[-1] + choice
+    logprob = logprob + log_probabilities[-1].gather(
+        1, choice[:, None]).squeeze(1)
+  return (action, logprob, torch.cat(log_probabilities, dim=-1), value,
+          state['lstm_h'], state['lstm_c'])
 
-  def __init__(self, policy, rows, observation_size, device, stream):
-    hidden = policy.hidden_size
-    self.policy = policy
-    self.rows = rows
-    self.observations = torch.zeros(rows, observation_size, device=device)
-    self.hidden = torch.zeros(rows, hidden, device=device)
-    self.cell = torch.zeros(rows, hidden, device=device)
-    self.done = torch.zeros(rows, device=device)
-    self.uniform = torch.full((rows, policy.action_count), 0.5,
-                              device=device)
-    # Graphs cannot be captured on the default stream.
-    stream = stream or torch.cuda.Stream(device=device)
-    torch.cuda.current_stream().synchronize()
-    with torch.cuda.stream(stream):
-      for _ in range(3):
-        self._act()
-    stream.synchronize()
-    self.graph = torch.cuda.CUDAGraph()
-    # thread_local: the GPU filler thread keeps replaying its own graph.
-    with torch.cuda.graph(self.graph, stream=stream,
-                          capture_error_mode='thread_local'):
-      self.outputs = self._act()
 
-  def _act(self):
-    state = {'lstm_h': self.hidden, 'lstm_c': self.cell, 'done': self.done}
-    with torch.no_grad():
-      logits, value = self.policy.forward_eval(self.observations, state)
-      log_probabilities = torch.log_softmax(logits.float(), dim=-1)
-      gumbel = -torch.log(-torch.log(self.uniform.clamp(1e-20, 1 - 1e-7)))
-      action = (log_probabilities + gumbel).argmax(dim=-1)
-      logprob = log_probabilities.gather(1, action[:, None]).squeeze(1)
-    return (action, logprob, log_probabilities, value, state['lstm_h'],
-            state['lstm_c'])
+class _BatchStaging:
+  """Everything one collected batch sends to the GPU, as one transfer.
 
-  def __call__(self, observations, hidden, cell, done):
-    self.observations.copy_(observations)
-    self.hidden.copy_(hidden)
-    self.cell.copy_(cell)
-    self.done.copy_(done)
-    self.uniform.uniform_()
-    self.graph.replay()
-    return self.outputs
+  `host` and `device` hold the same named arrays (NumPy views of one pinned
+  buffer, and tensors): per agent row its observation, reward, done flag
+  and whether its memory restarts, and the buffer rows it reads and writes.
+  """
+
+  def __init__(self, rows, observation_size, device):
+    layout = [('observations', (rows, observation_size), torch.float32)]
+    layout += [(name, (rows,), torch.float32)
+               for name in ('rewards', 'done', 'restart')]
+    layout += [(name, (rows,), torch.long) for name in (
+        'agent_rows', 'start_rows', 'pending_rows', 'record_rows',
+        'record_steps')]
+    # The 8-byte fields are aligned: they follow an even count of floats.
+    padding = rows * (observation_size + 3) % 2
+    size = sum(int(np.prod(shape)) * dtype.itemsize
+               for _, shape, dtype in layout) + 4 * padding
+    self.host_bytes = torch.zeros(size, dtype=torch.uint8).pin_memory()
+    self.device_bytes = torch.zeros(size, dtype=torch.uint8, device=device)
+    self.host, self.device = SimpleNamespace(), SimpleNamespace()
+    start = 0
+    for name, shape, dtype in layout:
+      if name == 'agent_rows':
+        start += 4 * padding
+      end = start + int(np.prod(shape)) * dtype.itemsize
+      setattr(self.host, name,
+              self.host_bytes[start:end].view(dtype).view(shape).numpy())
+      setattr(self.device, name,
+              self.device_bytes[start:end].view(dtype).view(shape))
+      start = end
+    self.actions = torch.zeros(rows, dtype=torch.long).pin_memory()
 
 
 class SegmentCollector:
@@ -351,11 +414,17 @@ class SegmentCollector:
   and is synced after every update, so an action is at most one update
   stale.  Its log-prob is stored with the transition, so PPO's importance
   ratio stays exact, and so is the whole distribution it sampled from, so
-  the past KL is taken against exactly the policy that acted.  With
-  graph_actor the acting forward replays as one CUDA graph.
+  the past KL is taken against exactly the policy that acted.
+
+  With graph_actor a whole batch is one CUDA graph: the upload, the acting
+  forward and sampling, every buffer write and the download of the actions
+  (_act_and_store).  Launched one by one those are ~60 calls for very little
+  arithmetic, and the matches wait for all of them.  A graph has fixed
+  shapes, so rows with nothing to store write to a spare block.  It reads
+  the policy's parameters in place: weight updates need no recapture.
 
   `rollout` holds the buffers (observations, actions, logprobs, the acting
-  policy's acting_log_probabilities over every action, rewards, terminals,
+  policy's acting_log_probabilities of every choice, rewards, terminals,
   values; one row per agent segment); `on_batch(infos, steps)`
   receives every batch's episode infos and its agent steps; `profile(name)`
   times the phases.
@@ -363,8 +432,10 @@ class SegmentCollector:
 
   def __init__(self, vecenv, policy, rollout, horizon, device,
                carry_memory=False, overlap=False, graph_actor=False,
-               amp_context=None, on_batch=None, profile=None):
+               amp_context=None, on_batch=None, profile=None,
+               compile_encoder=False):
     self.vecenv = vecenv
+    self.compile_encoder = bool(compile_encoder)
     self.policy = policy
     self.rollout = rollout
     self.horizon = int(horizon)
@@ -385,6 +456,13 @@ class SegmentCollector:
     if self.num_blocks < needed:
       raise ValueError('async collection needs {} segment blocks, the buffer '
                        'has {}'.format(needed, self.num_blocks))
+    # The graph's writes that go nowhere go to the last block, if the buffer
+    # has one to spare (FootballPuffeRL allocates it).
+    self.spare_block = None
+    if (self.graph_actor and self.num_blocks > needed and
+        torch.device(device).type == 'cuda'):
+      self.num_blocks -= 1
+      self.spare_block = self.num_blocks
     self.free_blocks = list(range(self.num_blocks))
     self.complete_blocks = []
     self.training_blocks = []
@@ -407,11 +485,18 @@ class SegmentCollector:
     self.agent_offsets = np.arange(self.agents_per_env)
     self.discarded_steps = 0
     self.dropped_segments = 0
-    self.graphed_actor = None
+    self._graph = None
+    self._staging = None
+    self._synced_tensors = None
+    # Batches collected, and the time spent waiting for matches, acting
+    # (staging, the GPU round trip) and on everything after it.
+    self.seconds = dict(batches=0, receive=0.0, act=0.0, book=0.0)
     self.acting_policy = policy
     self.acting_stream = None
     if self.overlap:
       import copy
+      self._updater = concurrent.futures.ThreadPoolExecutor(
+          1, thread_name_prefix='ppo-update')
       self.acting_policy = copy.deepcopy(policy)
       for parameter in self.acting_policy.parameters():
         parameter.requires_grad_(False)
@@ -427,18 +512,35 @@ class SegmentCollector:
     while len(self.complete_blocks) < self.blocks_per_epoch:
       self._collect_batch()
 
-  def collect_during_update(self):
-    """With overlap: keep the environments busy until the update queued on
-    the GPU has finished, then give the actor the new weights.  Without
-    overlap there is nothing to do."""
+  def collect_during_update(self, update):
+    """Run `update()` (the PPO steps) to its end and return its result.
+
+    With overlap it runs on a thread of its own, launching the steps and
+    waiting for the GPU to finish them, while this one keeps the
+    environments busy; then the actor gets the new weights.  Launching from
+    this thread would hold it up: a CUDA graph that is still running cannot
+    be launched again, so every launch but the first waits for the step
+    before it."""
     if not self.overlap:
-      return
-    finished = torch.cuda.Event()
-    finished.record()
-    while not finished.query():
-      if self._workers_ready():
+      return update()
+
+    main = torch.cuda.current_stream()
+
+    def run():
+      # Threads have their own current stream.
+      with torch.cuda.stream(main):
+        result = update()
+        main.record_event().synchronize()
+        return result
+
+    pending = self._updater.submit(run)
+    while not pending.done():
+      if self.vecenv.batch_ready():
         self._collect_batch()
+      else:
+        self.vecenv.wait(0.0005)
     self._sync_acting_policy()
+    return pending.result()
 
   def claim_training_rows(self):
     """Hand exactly one epoch of the newest completed segments to PPO.
@@ -475,9 +577,12 @@ class SegmentCollector:
       # Nothing the actor has queued may read weights mid-copy.
       main.wait_stream(self.acting_stream)
     with torch.no_grad():
-      for target, source in zip(self.acting_policy.state_dict().values(),
-                                self.policy.state_dict().values()):
-        target.copy_(source)
+      if self._synced_tensors is None:
+        self._synced_tensors = tuple(zip(*[
+            (target, source) for target, source in zip(
+                self.acting_policy.state_dict().values(),
+                self.policy.state_dict().values())]))
+      torch._foreach_copy_(*self._synced_tensors)
     if main is not None:
       self.acting_stream.wait_stream(main)
 
@@ -495,156 +600,488 @@ class SegmentCollector:
     return {'done': self.rollout.terminals[index],
             'lstm_h': self.segment_h[index], 'lstm_c': self.segment_c[index]}
 
-  def _workers_ready(self):
-    """True if recv() would return a batch without waiting."""
-    vecenv = self.vecenv
-    if len(vecenv.ready_workers) >= vecenv.workers_per_batch:
-      return True
-    waiting = vecenv.waiting_workers
-    if not waiting:
-      return False
-    ready = np.count_nonzero(
-        vecenv.buf['semaphores'][waiting] >= pufferlib.vector.MAIN)
-    return len(vecenv.ready_workers) + ready >= vecenv.workers_per_batch
+  def _block_rows(self, blocks):
+    """The buffer rows of the agents of each block, in agent order."""
+    return (np.asarray(blocks, dtype=np.int64)[:, None] *
+            self.agents_per_env + self.agent_offsets).ravel()
 
   def _collect_batch(self):
     """Receive one batch of matches, act for them and store the step."""
     profile = self._profile
-    device = self.device
-    horizon = self.horizon
     per_env = self.agents_per_env
-    rollout = self.rollout
 
+    started = time.perf_counter()
     profile('env')
     o, r, d, t, info, agent_ids, mask = self.vecenv.recv()
+    received = time.perf_counter()
 
     profile('eval_misc')
     agent_ids = np.asarray(agent_ids)
     matches = agent_ids[::per_env] // per_env
     pending = (self.pending_block[matches] >= 0 if self._has_bootstrap
                else np.zeros(len(matches), dtype=bool))
-    starting = matches[self.match_block[matches] < 0]
-    fresh_matches = []
-    for match in starting:
+    fresh = np.zeros(len(matches), dtype=bool)
+    for position in np.flatnonzero(self.match_block[matches] < 0):
       if self.free_blocks:
-        self.match_block[match] = self.free_blocks.pop()
-        self.match_step[match] = 0
-        fresh_matches.append(match)
-    fresh_matches = np.asarray(fresh_matches, dtype=np.int64)
+        self.match_block[matches[position]] = self.free_blocks.pop()
+        self.match_step[matches[position]] = 0
+        fresh[position] = True
+    # Only matches holding a block are stored; the rest (no free block while
+    # an update runs) act, and start a fresh segment later.
     recording = self.match_block[matches] >= 0
     self.discarded_steps += int((~recording).sum())
 
+    profile('eval_forward')
     stream = (torch.cuda.stream(self.acting_stream)
               if self.acting_stream is not None else contextlib.nullcontext())
-    with stream:
-      agent_index = torch.as_tensor(agent_ids, device=device)
-      if len(fresh_matches):
-        fresh = torch.as_tensor(
-            (fresh_matches[:, None] * per_env +
-             self.agent_offsets).ravel(), device=device)
-        if self.carry_memory:
-          # The segment continues its match's memory; keep where it started
-          # so training can replay the segment from the same state.
-          block_rows = torch.as_tensor(
-              (self.match_block[fresh_matches][:, None] * per_env +
-               self.agent_offsets).ravel(), device=device)
-          self.segment_h[block_rows] = self.agent_h[fresh]
-          self.segment_c[block_rows] = self.agent_c[fresh]
-        else:
-          # Every segment starts from zero memory, as PuffeRL's windows do.
-          self.agent_h[fresh] = 0
-          self.agent_c[fresh] = 0
+    with stream, torch.no_grad():
+      if self.spare_block is not None:
+        if self._graph is None:
+          self._capture(len(agent_ids), int(np.prod(o.shape[1:])))
+        action = self._replay(o, r, d, agent_ids, matches, fresh, pending,
+                              recording)
+      else:
+        action = self._act_eagerly(o, r, d, agent_ids, matches, fresh,
+                                   pending, recording)
+    acted = time.perf_counter()
 
-      profile('eval_copy')
-      o_device = torch.as_tensor(o).to(device)
-      r = torch.as_tensor(r).to(device)
-      d = torch.as_tensor(d).to(device)
-
-      profile('eval_forward')
-      with torch.no_grad(), self._amp_context():
-        hidden = self.agent_h[agent_index]
-        cell = self.agent_c[agent_index]
-        if self.graph_actor and self.graphed_actor is None:
-          self.graphed_actor = GraphedActor(
-              self.acting_policy, len(agent_ids), o_device.shape[-1], device,
-              self.acting_stream)
-        if (self.graphed_actor is not None and
-            self.graphed_actor.rows == len(agent_ids)):
-          (action, logprob, log_probabilities, value, new_hidden,
-           new_cell) = self.graphed_actor(o_device, hidden, cell, d)
-        else:
-          state = {'lstm_h': hidden, 'lstm_c': cell, 'done': d}
-          logits, value = self.acting_policy.forward_eval(o_device, state)
-          action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
-          log_probabilities = torch.log_softmax(logits.float(), dim=-1)
-          new_hidden, new_cell = state['lstm_h'], state['lstm_c']
-        # Rewards are stored unclipped.  Clipping to [-1, 1] cut the terminal
-        # refund of potential-based shaping (up to 2 * ball scale), so the
-        # shaping stopped telescoping and changed what is optimal.
-
-      profile('eval_copy')
-      with torch.no_grad():
-        self.agent_h[agent_index] = new_hidden
-        self.agent_c[agent_index] = new_cell
-        if pending.any():
-          # Complete the boundary transition for segments that ended at
-          # step horizon - 1 on the previous recv() for these matches.
-          p_keep = np.repeat(pending, per_env)
-          p_keep_rows = torch.as_tensor(np.flatnonzero(p_keep), device=device)
-          p_rows = torch.as_tensor(
-              (self.pending_block[matches[pending]][:, None] * per_env +
-               self.agent_offsets).ravel(), device=device)
-          rollout.bootstrap_rewards[p_rows] = r[p_keep_rows].to(
-              rollout.bootstrap_rewards.dtype)
-          rollout.bootstrap_terminals[p_rows] = d[p_keep_rows].to(
-              rollout.bootstrap_terminals.dtype)
-          rollout.bootstrap_values[p_rows] = value.flatten()[p_keep_rows].to(
-              rollout.bootstrap_values.dtype)
-        if recording.any():
-          # Only matches holding a block are stored; the rest (no free block
-          # while an update runs) act, and start a fresh segment later.
-          keep = np.repeat(recording, per_env)
-          keep_rows = torch.as_tensor(np.flatnonzero(keep), device=device)
-          rows = torch.as_tensor(
-              (self.match_block[matches[recording]][:, None] * per_env +
-               self.agent_offsets).ravel(), device=device)
-          steps = torch.as_tensor(np.repeat(
-              self.match_step[matches[recording]], per_env), device=device)
-          # Indexed writes, unlike PuffeRL's slice writes, do not cast.
-          rollout.observations[rows, steps] = o_device[keep_rows].to(
-              rollout.observations.dtype)
-          rollout.actions[rows, steps] = action[keep_rows].to(
-              rollout.actions.dtype)
-          rollout.logprobs[rows, steps] = logprob[keep_rows].to(
-              rollout.logprobs.dtype)
-          rollout.acting_log_probabilities[rows, steps] = log_probabilities[
-              keep_rows].to(rollout.acting_log_probabilities.dtype)
-          rollout.rewards[rows, steps] = r[keep_rows].to(rollout.rewards.dtype)
-          rollout.terminals[rows, steps] = d[keep_rows].to(
-              rollout.terminals.dtype)
-          rollout.values[rows, steps] = value.flatten()[keep_rows].to(
-              rollout.values.dtype)
-        action = action.cpu().numpy()
-
-    if pending.any():
-      for match in matches[pending]:
-        self.complete_blocks.append(int(self.pending_block[match]))
-        self.pending_block[match] = -1
-
+    profile('eval_misc')
+    for match in matches[pending]:
+      self.complete_blocks.append(int(self.pending_block[match]))
+      self.pending_block[match] = -1
     recorded = matches[recording]
     self.match_step[recorded] += 1
-    for match in recorded[self.match_step[recorded] >= horizon]:
+    for match in recorded[self.match_step[recorded] >= self.horizon]:
       if self._has_bootstrap:
         self.pending_block[match] = int(self.match_block[match])
       else:
         self.complete_blocks.append(int(self.match_block[match]))
       self.match_block[match] = -1
 
-    profile('eval_misc')
-    self._on_batch(info, int(mask.sum()))
-
     profile('env')
     self.vecenv.send(action)
+    self._on_batch(info, int(mask.sum()))
+    seconds = self.seconds
+    seconds['batches'] += 1
+    seconds['receive'] += received - started
+    seconds['act'] += acted - received
+    seconds['book'] += time.perf_counter() - acted
+
+  def _act_eagerly(self, o, r, d, agent_ids, matches, fresh, pending,
+                   recording):
+    """Act and store with exactly the rows that need storing."""
+    device = self.device
+    per_env = self.agents_per_env
+
+    def tensor(values):
+      return torch.as_tensor(values, device=device)
+
+    batch = SimpleNamespace(
+        observations=tensor(o), rewards=tensor(r), done=tensor(d),
+        restart=tensor(np.repeat(fresh, per_env).astype(np.float32)),
+        agent_rows=tensor(agent_ids.astype(np.int64)),
+        start_rows=tensor(self._block_rows(self.match_block[matches[fresh]])),
+        pending_rows=tensor(self._block_rows(
+            self.pending_block[matches[pending]])),
+        record_rows=tensor(self._block_rows(
+            self.match_block[matches[recording]])),
+        record_steps=tensor(np.repeat(
+            self.match_step[matches[recording]], per_env)))
+    uniform = torch.rand(len(agent_ids), self.acting_policy.choice_count,
+                         device=device)
+    with self._amp_context():
+      return self._act_and_store(batch, uniform, *(
+          tensor(np.flatnonzero(np.repeat(chosen, per_env)))
+          for chosen in (fresh, pending, recording))).cpu().numpy()
+
+  def _act_and_store(self, batch, uniform, fresh=None, pending=None,
+                     recording=None):
+    """Act for a batch and write the step to the buffers; returns the
+    actions.  The last three pick the agent rows that `batch`'s start_rows,
+    pending_rows and record_rows are for (None: all of them)."""
+    rollout = self.rollout
+
+    def put(buffer, index, values, chosen):
+      # Indexed writes, unlike PuffeRL's slice writes, do not cast.
+      buffer[index] = (values if chosen is None else values[chosen]).to(
+          buffer.dtype)
+
+    hidden = self.agent_h[batch.agent_rows]
+    cell = self.agent_c[batch.agent_rows]
+    if self.carry_memory:
+      # The segment continues its match's memory; keep where it started so
+      # training can replay the segment from the same state.
+      put(self.segment_h, batch.start_rows, hidden, fresh)
+      put(self.segment_c, batch.start_rows, cell, fresh)
+    else:
+      # Every segment starts from zero memory, as PuffeRL's windows do.
+      keep = 1 - batch.restart.unsqueeze(-1)
+      hidden, cell = hidden * keep, cell * keep
+    action, logprob, log_probabilities, value, hidden, cell = sample_step(
+        self.acting_policy, batch.observations, hidden, cell, batch.done,
+        uniform)
+    self.agent_h[batch.agent_rows] = hidden
+    self.agent_c[batch.agent_rows] = cell
+    value = value.flatten()
+    if self._has_bootstrap:
+      # Complete the boundary transition for segments that ended at step
+      # horizon - 1 on the previous recv() for these matches.
+      rows = batch.pending_rows
+      put(rollout.bootstrap_rewards, rows, batch.rewards, pending)
+      put(rollout.bootstrap_terminals, rows, batch.done, pending)
+      put(rollout.bootstrap_values, rows, value, pending)
+    # Rewards are stored unclipped.  Clipping to [-1, 1] cut the terminal
+    # refund of potential-based shaping (up to 2 * ball scale), so the
+    # shaping stopped telescoping and changed what is optimal.
+    index = (batch.record_rows, batch.record_steps)
+    for buffer, values in (
+        (rollout.observations, batch.observations),
+        (rollout.actions, action), (rollout.logprobs, logprob),
+        (rollout.acting_log_probabilities, log_probabilities),
+        (rollout.rewards, batch.rewards), (rollout.terminals, batch.done),
+        (rollout.values, value)):
+      put(buffer, index, values, recording)
+    return action
+
+  def _capture(self, rows, observation_size):
+    """Capture _act_and_store, with its transfers, for batches of `rows`."""
+    self._staging = staging = _BatchStaging(rows, observation_size,
+                                            self.device)
+    self._uniform = torch.full((rows, self.acting_policy.choice_count), 0.5,
+                               device=self.device)
+    host = staging.host
+    host.agent_rows[:] = np.arange(rows)
+    spare = np.resize(self._block_rows([self.spare_block]), rows)
+    host.start_rows[:] = host.pending_rows[:] = host.record_rows[:] = spare
+    host.record_steps[:] = 0
+
+    def run():
+      staging.device_bytes.copy_(staging.host_bytes, non_blocking=True)
+      with self.acting_policy.compiled_encoder(self.compile_encoder):
+        action = self._act_and_store(staging.device, self._uniform)
+      staging.actions.copy_(action, non_blocking=True)
+
+    # Trying it out advances real matches' memory: put that back.
+    memory = self.agent_h.clone(), self.agent_c.clone()
+    # Graphs cannot be captured on the default stream.
+    stream = self.acting_stream or torch.cuda.Stream(device=self.device)
+    torch.cuda.current_stream().synchronize()
+    with torch.cuda.stream(stream):
+      for _ in range(3):
+        run()
+    stream.synchronize()
+    self._graph = torch.cuda.CUDAGraph()
+    # thread_local: the GPU filler thread keeps replaying its own graph.
+    with torch.cuda.graph(self._graph, stream=stream,
+                          capture_error_mode='thread_local'):
+      run()
+    self.agent_h.copy_(memory[0])
+    self.agent_c.copy_(memory[1])
+    self._finished = torch.cuda.Event()
+    batch = getattr(self.vecenv, 'batch', None)
+    if batch is not None:
+      # From here on recv() gathers straight into the pinned buffer.
+      batch.update(observations=host.observations, rewards=host.rewards,
+                   terminals=host.done)
+
+  def _replay(self, o, r, d, agent_ids, matches, fresh, pending, recording):
+    host = self._staging.host
+    if o is not host.observations:
+      host.observations[:] = np.asarray(o).reshape(host.observations.shape)
+      host.rewards[:] = r
+      host.done[:] = d
+    spare = self.spare_block
+    host.agent_rows[:] = agent_ids
+    host.restart[:] = np.repeat(fresh, self.agents_per_env)
+    host.start_rows[:] = self._block_rows(
+        np.where(fresh, self.match_block[matches], spare))
+    host.pending_rows[:] = self._block_rows(
+        np.where(pending, self.pending_block[matches], spare))
+    host.record_rows[:] = self._block_rows(
+        np.where(recording, self.match_block[matches], spare))
+    host.record_steps[:] = np.repeat(
+        np.where(recording, self.match_step[matches], 0), self.agents_per_env)
+    self._uniform.uniform_()
+    self._graph.replay()
+    self._finished.record()
+    self._finished.synchronize()
+    return self._staging.actions.numpy()
+
+
+def published_weights(policy):
+  """The (name, tensor) pairs the matches get to act with."""
+  return [(name, value) for name, value in policy.state_dict().items()
+          if value.is_floating_point()]
+
+
+class ActorCollector:
+  """Collects the segments of matches that act for themselves.
+
+  The counterpart of SegmentCollector for match_actors.MatchActors, with the
+  same segments, recurrent memory and boundary values, and the same data for
+  PPO.  The matches play by themselves, so there is no batch to wait for and
+  the GPU only trains.  Finished blocks are uploaded as they come; without a
+  GPU they are trained on where they are.
+
+  An epoch trains on one segment of every match.  `lag` is the share of its
+  steps that the policy before the current one played.  When a central actor
+  served matches that never waited, each was at its own point of a segment when
+  new weights came, so about half the steps were older than the last update.
+  Here every match takes new weights at a step of its own too (_turns), and
+  waits for them there: what an epoch trains on does not depend on how fast
+  anything runs, and most matches have steps to play during the update.  How
+  old the data is matters: with nothing from before the last update the policy
+  learns fastest at first and narrows down sooner; with one to two updates it
+  took twice as many epochs to get going.
+
+  BlockUpdate trains on the uploaded blocks where they are (CpuBlockUpdate on
+  the matches' own): it takes them with claim_slots and gives them back with
+  finish_update.
+  """
+
+  def __init__(self, vecenv, policy, rollout, horizon, device,
+               carry_memory=False, overlap=False, on_batch=None, profile=None,
+               lag=0.0):
+    self.vecenv = vecenv
+    self.policy = policy
+    self.rollout = rollout
+    self.horizon = int(horizon)
+    self.device = torch.device(device)
+    self.carry_memory = bool(carry_memory)
+    self.overlap = bool(overlap)
+    self._on_batch = on_batch or (lambda infos, steps: None)
+    self._profile = profile or (lambda name: None)
+    self.agents_per_env = vecenv.agents_per_match
+    self.num_matches = self.blocks_per_epoch = vecenv.num_matches
+    if (vecenv.horizon, vecenv.carry_memory) != (self.horizon,
+                                                 self.carry_memory):
+      raise ValueError('the matches play other segments than PPO trains on')
+    rows = rollout.observations.shape[0]
+    if rows != vecenv.num_agents:
+      raise ValueError('one segment per agent makes {} rollout rows, not '
+                       '{}'.format(vecenv.num_agents, rows))
+    self.discarded_steps = self.dropped_segments = 0
+    # `act` stays 0: the matches' own time is in vecenv.arrays.
+    self.seconds = dict(batches=0, receive=0.0, act=0.0, book=0.0)
+    turns = self._turns(lag, self.num_matches, self.horizon)
+    vecenv.take_turns(turns)
+    # Segments every match may have played so far, up to its turn.
+    self._allowed = 0
+    self._cuda = self.device.type == 'cuda'
+    self._host = torch.from_numpy(vecenv.blocks)
+    if self._cuda:
+      status = torch.cuda.cudart().cudaHostRegister(
+          self._host.data_ptr(), self._host.numel() * 4, 0)
+      if int(status) != 0:
+        raise RuntimeError('cannot pin the segment blocks: {}'.format(status))
+      # Unpinned before the memory can be given to somebody else.
+      weakref.finalize(self, torch.cuda.cudart().cudaHostUnregister,
+                       self._host.data_ptr()).atexit = False
+      self._upload_stream = torch.cuda.Stream(device=self.device)
+      # An update may be using an epoch's worth while the matches play theirs,
+      # and, if that is how late they are, the one after.
+      slots = (3 if turns.max() == self.horizon else 2) * self.blocks_per_epoch
+      self.slots = torch.zeros(slots, self._host.shape[1], device=self.device)
+      # Another stream fills them: not before they are zeroed.
+      torch.cuda.current_stream().synchronize()
+      self._free_slots = list(range(slots))
+    else:
+      self.slots = self._host
+    self._finished = collections.deque()  # slots, the earliest first
+    self._uploading = collections.deque()  # (event, host block)
+    self._waiting = collections.deque()  # host blocks without a slot yet
+    hidden = policy.hidden_size
+    # Per buffer row: the actor's memory when that row's segment began.
+    self.segment_h = torch.zeros(rows, hidden, device=self.device)
+    self.segment_c = torch.zeros(rows, hidden, device=self.device)
+    targets = dict(vars(rollout), start_h=self.segment_h,
+                   start_c=self.segment_c,
+                   log_probabilities=rollout.acting_log_probabilities)
+    # (start, end, buffer) of every field of a block.
+    self._fields, start = [], 0
+    for name, shape in vecenv.fields:
+      end = start + int(np.prod(shape))
+      self._fields.append((name, start, end, targets[name]))
+      start = end
+    self._rows = torch.arange(rows, device=self.device)
+    self._all_rows = torch.ones(rows, dtype=torch.bool, device=self.device)
+    # The weights on their way to the matches.
+    self._parameters = published_weights(policy)
+    count = sum(value.numel() for _, value in self._parameters)
+    self._flat_host = torch.zeros(count, pin_memory=self._cuda)
+    self._named_arrays, start = [], 0
+    for name, value in self._parameters:
+      end = start + value.numel()
+      self._named_arrays.append((name, self._flat_host[start:end].numpy()))
+      start = end
+    self._publishing = None
+    if self.overlap:
+      self._updater = concurrent.futures.ThreadPoolExecutor(
+          1, thread_name_prefix='ppo-update')
+    self.publish_weights()
+    self._finish_publishing(wait=True)
+
+  @staticmethod
+  def _turns(lag, matches, horizon):
+    """The step of its segments at which each match takes new weights: spread
+    evenly, as widely as a mean of `lag` segments leaves room for."""
+    if not 0 <= lag <= 1:
+      raise ValueError('the lag is a share of an epoch, not {}'.format(lag))
+    low, high = max(0.0, 2 * lag - 1), min(1.0, 2 * lag)
+    share = (np.arange(matches) + 0.5) / matches
+    return np.floor((low + (high - low) * share) * horizon).astype(np.int64)
+
+  def publish_weights(self):
+    """Send the policy's weights to the matches: starts the copy, a later
+    poll finishes it (the update that comes next may then run meanwhile)."""
+    with torch.no_grad():
+      flat = torch.cat([value.detach().reshape(-1).float()
+                        for _, value in self._parameters])
+      self._flat_host.copy_(flat, non_blocking=self._cuda)
+    self._publishing = torch.cuda.Event() if self._cuda else True
+    if self._cuda:
+      self._publishing.record()
+
+  def _finish_publishing(self, wait=False):
+    if self._publishing is None:
+      return
+    if self._cuda and not self._publishing.query():
+      if not wait:
+        return
+      self._publishing.synchronize()
+    self._publishing = None
+    self._go_on(self._named_arrays)
+
+  def _go_on(self, weights):
+    """The matches go over to `weights` (named arrays), each at its turn, and
+    may play another segment."""
+    self.vecenv.publish(weights)
+    self._allowed += 1
+    self.vecenv.allow(self._allowed)
+
+  def _poll(self):
+    """Take in what the matches finished and keep them supplied."""
+    self._finish_publishing()
+    blocks, infos, steps = self.vecenv.poll()
+    self.seconds['batches'] += len(blocks)
+    if self._cuda:
+      self._waiting.extend(blocks)
+      self._upload()
+    else:
+      self._finished.extend(blocks)
+    if steps or infos:
+      self._on_batch(infos, steps)
+
+  def _upload(self):
+    """Start copying finished blocks to the GPU; those that are there can be
+    played to again."""
+    copied = []
+    while self._uploading and self._uploading[0][0].query():
+      copied.append(self._uploading.popleft()[1])
+    while self._waiting and self._free_slots:
+      block, slot = self._waiting.popleft(), self._free_slots.pop()
+      with torch.cuda.stream(self._upload_stream):
+        self.slots[slot].copy_(self._host[block], non_blocking=True)
+        self._uploading.append((self._upload_stream.record_event(), block))
+      self._finished.append(slot)
+    if copied:
+      self.vecenv.release(copied)
+
+  def _free(self, slots):
+    """What is in these slots was trained on."""
+    if self._cuda:
+      self._free_slots.extend(slots)
+    else:
+      self.vecenv.release(slots)
+
+  def collect_epoch(self):
+    """Wait until one epoch of segments is there."""
+    self._profile('env')
+    started = time.perf_counter()
+    self._poll()
+    while len(self._finished) < self.blocks_per_epoch:
+      # A copy under way has to be noticed too.
+      self.vecenv.wait(0.001 if self._uploading or self._publishing else 10)
+      self._poll()
+    self.seconds['receive'] += time.perf_counter() - started
+
+  def collect_during_update(self, update):
+    """Run `update()` (the PPO steps) to its end and return its result; then
+    the matches get the new weights.  With overlap it runs on a thread of its
+    own (see SegmentCollector), while this one looks after the matches."""
+    if not self.overlap:
+      result = update()
+    else:
+      main = torch.cuda.current_stream()
+
+      def run():
+        # Threads have their own current stream.
+        with torch.cuda.stream(main):
+          result = update()
+          main.record_event().synchronize()
+          return result
+
+      pending = self._updater.submit(run)
+      while not pending.done():
+        self._poll()
+        concurrent.futures.wait((pending,), timeout=0.001)
+      result = pending.result()
+    self._finish_publishing(wait=True)
+    self.publish_weights()
+    return result
+
+  @property
+  def ready(self):
+    """Whether one epoch of segments is there."""
+    return len(self._finished) >= self.blocks_per_epoch
+
+  def claim_slots(self):
+    """Take one epoch of segments, the earliest finished: their rows in
+    `slots`."""
+    if self._cuda:
+      torch.cuda.current_stream().wait_stream(self._upload_stream)
+    return [self._finished.popleft() for _ in range(self.blocks_per_epoch)]
+
+  def collect_until(self, done, meanwhile):
+    """Look after the matches until done(), calling meanwhile() now and
+    then."""
+    while not done():
+      self._poll()
+      meanwhile()
+      # A GPU cannot wake anybody (CpuBlockUpdate does).
+      self.vecenv.wait(0.0003 if self._cuda else 0.1)
+
+  def finish_update(self, slots, weights):
+    """After an update on `slots`: they are free again, and the matches act
+    with `weights` (named arrays) from now on."""
+    self._free(slots)
+    self._go_on(weights)
+    self._poll()
+
+  def claim_training_rows(self):
+    """Move one epoch of segments, the earliest finished, to the rollout
+    buffers; returns their rows and a mask of them: all."""
+    slots = self.claim_slots()
+    index = torch.as_tensor(slots, device=self.device)
+    for name, start, end, target in self._fields:
+      part = self.slots[:, start:end].index_select(0, index)
+      if name == 'actions':
+        part = part.view(torch.int32)
+      target.copy_(part.view(target.shape))
+    if self._cuda:
+      # Later uploads may write to these slots.
+      self._upload_stream.wait_stream(torch.cuda.current_stream())
+    self._free(slots)
+    self._poll()
+    return self._rows, self._all_rows
+
+  def starting_memory(self, index):
+    """The window-forward state that starts buffer rows `index` as collected
+    (SegmentCollector.starting_memory)."""
+    if not self.carry_memory:
+      return {}
+    return {'done': self.rollout.terminals[index],
+            'lstm_h': self.segment_h[index], 'lstm_c': self.segment_c[index]}
 
 
 class PpoUpdate:
@@ -684,6 +1121,11 @@ class PpoUpdate:
   updates (training iterations) so far, counting the current one.  The
   weight lives in a tensor filled in place before each update, so a
   captured step reads the current value as the learning rate does.
+
+  For the entity policy on a GPU, compile_encoder replaces forward, loss and
+  backward by the kernels of ppo_kernels.  They need no episode layout, so
+  their graph holds all steps of an update, is captured once and is launched
+  once per rollout.
   """
 
   # Loss statistics accumulated on the GPU inside the step and read back
@@ -693,7 +1135,9 @@ class PpoUpdate:
                 'minibatch_transitions', 'past_kl', 'uniform_kl')
 
   def __init__(self, policy, optimizer, rollout, config, graph=False,
-               starting_memory=None, capture_policy=None):
+               starting_memory=None, capture_policy=None,
+               compile_encoder=False):
+    self.compile_encoder = bool(compile_encoder)
     self.policy = policy
     self.optimizer = optimizer
     self.rollout = rollout
@@ -714,22 +1158,27 @@ class PpoUpdate:
     self._update_graph = None
     self._update_pool = None
     self._update_capacity = None
+    self._launched = torch.cuda.Event() if self.graph else None
+    self._gradients = None
+    if (self.compile_encoder and rollout.observations.is_cuda and
+        ppo_kernels.supports(self._capture_policy)):
+      self._gradients = ppo_kernels.PpoGradients(
+          self._capture_policy, rollout, config)
 
   def update(self, rows, values, advantages, returns, trainable):
     """Train on buffer rows `rows`; returns the loss totals (LOSS_NAMES),
     summed over all update_epochs * num_minibatches optimizer steps.  Each
     call is one training iteration of the uniform-KL anneal."""
-    self.updates += 1
-    self.uniform_kl_weight = max(
-        float(self.config.get('uniform_kl_min_coef', 0.0)),
-        self.config['uniform_kl_base_coef'] /
-        self.updates ** self.config['uniform_kl_power'])
+    self._begin()
     self._stage(values, advantages, returns, trainable)
     epochs = int(self.config['update_epochs'])
     requested_mb = max(1, int(self.config.get('num_minibatches', 1)))
     num_rows = int(rows.numel())
     mb_count = min(requested_mb, max(1, num_rows))
     self.last_minibatches = mb_count
+    if self._gradients is not None:
+      self._update_fused(self._minibatches(rows, mb_count, epochs, True))
+      return self.totals.clone()
     if mb_count == 1:
       reset = self._capture_policy.reset_flags(
           self.rollout.observations[rows], self.rollout.terminals[rows])
@@ -754,25 +1203,15 @@ class PpoUpdate:
         self._update_inverse.copy_(inverse)
         first = 0
       for _ in range(first, epochs):
-        self._update_graph.replay()
-        self.optimizer_steps += 1
+        self._launch()
       return self.totals.clone()
 
     # Shuffled minibatches of segments per epoch.
-    mb_size = num_rows // mb_count
-    usable = mb_size * mb_count
     schedule = []
-    for _ in range(epochs):
-      perm = rows[torch.randperm(num_rows, device=rows.device)]
-      if self.graph or num_rows % mb_count == 0:
-        chunks = perm[:usable].view(mb_count, mb_size)
-      else:
-        chunks = torch.tensor_split(perm, mb_count)
-      for mb_rows in chunks:
-        reset = self._capture_policy.reset_flags(
-            self.rollout.observations[mb_rows],
-            self.rollout.terminals[mb_rows])
-        schedule.append((mb_rows, reset))
+    for mb_rows in self._minibatches(rows, mb_count, epochs, self.graph):
+      reset = self._capture_policy.reset_flags(
+          self.rollout.observations[mb_rows], self.rollout.terminals[mb_rows])
+      schedule.append((mb_rows, reset))
     if not self.graph:
       for mb_rows, reset in schedule:
         self._step(self.policy, mb_rows, episode_pieces(reset))
@@ -790,15 +1229,89 @@ class PpoUpdate:
       first = self._warmup_steps
     else:
       first = 0
-    for index in range(first, len(schedule)):
-      mb_rows, reset = schedule[index]
-      order, inverse, _ = episode_pieces(reset, capacity)
+    # Laid out before the first launch: uploading the capacity while a step
+    # runs would wait for it, holding up the collector (see _launch).
+    prepared = [(mb_rows, *episode_pieces(reset, capacity)[:2])
+                for mb_rows, reset in schedule[first:]]
+    for mb_rows, order, inverse in prepared:
       self._update_rows.copy_(mb_rows)
       self._update_order.copy_(order)
       self._update_inverse.copy_(inverse)
-      self._update_graph.replay()
-      self.optimizer_steps += 1
+      self._launch()
     return self.totals.clone()
+
+  def _begin(self):
+    """Count an update and set the uniform KL's weight for it."""
+    self.updates += 1
+    self.uniform_kl_weight = max(
+        float(self.config.get('uniform_kl_min_coef', 0.0)),
+        self.config['uniform_kl_base_coef'] /
+        self.updates ** self.config['uniform_kl_power'])
+
+  @staticmethod
+  def _minibatches(rows, count, epochs, even):
+    """The rows of each optimizer step: every epoch shuffles the segments and
+    cuts them into `count` parts, with `even` all of one size."""
+    if count == 1:
+      return [rows] * epochs
+    size, result = len(rows) // count, []
+    for _ in range(epochs):
+      perm = rows[torch.randperm(len(rows), device=rows.device)]
+      result.extend(perm[:size * count].view(count, size) if even
+                    else torch.tensor_split(perm, count))
+    return result
+
+  def _update_fused(self, minibatches):
+    """All steps of an update on ppo_kernels."""
+    minibatches = torch.stack(minibatches)
+    if not self.graph:
+      self._fused_steps(minibatches)
+    elif (self._update_graph is None or
+          minibatches.shape != self._update_rows.shape):
+      # Creates Adam's state, which must not happen in a capture.
+      self._fused_steps(minibatches)
+      self._update_rows = minibatches.clone()
+      if self._update_pool is None:
+        self._update_pool = torch.cuda.graph_pool_handle()
+      graph = torch.cuda.CUDAGraph()
+      with torch.cuda.graph(graph, pool=self._update_pool,
+                            capture_error_mode='thread_local'):
+        self._fused_steps(self._update_rows)
+      self._update_graph = graph
+      self.captures += 1
+    else:
+      self._update_rows.copy_(minibatches)
+      # Not before the last one is done (_launch).
+      self._launched.synchronize()
+      self._update_graph.replay()
+      self._launched.record()
+    self.optimizer_steps += len(minibatches)
+
+  def _fused_steps(self, minibatches):
+    parameters = list(self._capture_policy.parameters())
+    for index in minibatches:
+      self.optimizer.zero_grad(set_to_none=True)
+      memory = self._starting_memory(index)
+      statistics = self._gradients(
+          self._epoch, index, memory.get('lstm_h'), memory.get('lstm_c'),
+          self._uniform_kl_weight)
+      norm = torch.nn.utils.clip_grad_norm_(
+          parameters, self.config['max_grad_norm'])
+      self.optimizer.step()
+      statistics[self.LOSS_NAMES.index('gradient_norm')] = norm
+      self.totals += statistics
+
+  def _launch(self):
+    """Replay the captured step once the step before it has finished.
+
+    A graph cannot run twice at once: launched again too early, the driver
+    waits for it inside the launch, holding a lock that every other thread's
+    launches need, so the collector's acting would stand still meanwhile.
+    """
+    self._launched.synchronize()
+    self._update_graph.replay()
+    self._launched.record()
+    self.optimizer_steps += 1
 
   def _stage(self, values, advantages, returns, trainable):
     """Copy the epoch into fixed buffers, which a captured step reads."""
@@ -809,6 +1322,14 @@ class PpoUpdate:
       self._epoch_weight = torch.zeros_like(values)
       self._uniform_kl_weight = torch.zeros((), device=values.device)
       self.totals = torch.zeros(len(self.LOSS_NAMES), device=values.device)
+      if self._gradients is not None:
+        self._epoch = SimpleNamespace(
+            values=self._epoch_values, advantages=self._epoch_advantages,
+            returns=self._epoch_returns, weight=self._epoch_weight,
+            starts=torch.zeros_like(values, dtype=torch.bool))
+    if self._gradients is not None:
+      self._epoch.starts.copy_(self._capture_policy.reset_flags(
+          self.rollout.observations, self.rollout.terminals))
     self._epoch_values.copy_(values)
     self._epoch_advantages.copy_(advantages)
     self._epoch_returns.copy_(returns)
@@ -833,18 +1354,30 @@ class PpoUpdate:
     def masked_mean(values):
       return (values * mask).sum() / denominator
 
-    logits, new_values = policy(
-        rollout.observations[index],
-        {'episode_pieces': pieces, **self._starting_memory(index)})
-    log_policy = torch.log_softmax(logits.float(), dim=-1)
-    probabilities = log_policy.exp()
-    new_logprobs = log_policy.gather(
-        1, rollout.actions[index].reshape(-1, 1).long()).view(mask.shape)
-    entropy = -(probabilities * log_policy).sum(-1).view(mask.shape)
-    acting = rollout.acting_log_probabilities[index].reshape(
-        log_policy.shape)
-    past_kl = (probabilities * (log_policy - acting)).sum(-1).view(mask.shape)
-    uniform_kl = math.log(log_policy.shape[-1]) - entropy
+    # The backward pass of what was compiled is compiled with it.
+    with self._capture_policy.compiled_encoder(self.compile_encoder):
+      scores, new_values = policy(
+          rollout.observations[index],
+          {'episode_pieces': pieces, 'choices': True,
+           **self._starting_memory(index)})
+    # A factored action's direction and button are independent: their joint
+    # log-probability, entropy and KL are the sums of their own.
+    split = self._capture_policy.split_choices
+    new_logprobs = entropy = past_kl = 0
+    for logits, acting, taken in zip(
+        split(scores.float()),
+        split(rollout.acting_log_probabilities[index].flatten(0, 1)),
+        self._capture_policy.split_actions(
+            rollout.actions[index].flatten().long())):
+      log_policy = torch.log_softmax(logits, dim=-1)
+      probabilities = log_policy.exp()
+      new_logprobs = new_logprobs + log_policy.gather(1, taken[:, None])
+      entropy = entropy - (probabilities * log_policy).sum(-1)
+      past_kl = past_kl + (probabilities * (log_policy - acting)).sum(-1)
+    new_logprobs = new_logprobs.view(mask.shape)
+    entropy = entropy.view(mask.shape)
+    past_kl = past_kl.view(mask.shape)
+    uniform_kl = math.log(self._capture_policy.action_count) - entropy
     old_values = self._epoch_values[index]
     mb_returns = self._epoch_returns[index]
     log_ratio = new_logprobs - rollout.logprobs[index]
@@ -930,6 +1463,270 @@ class PpoUpdate:
     self.captures += 1
 
 
+class GpuTurn:
+  """One update at a time on a GPU that several trainers share.
+
+  A GPU divides its time among processes in slices, so four updates at once
+  all end when the last one does (50 ms with four trainers on an L40S); one
+  after the other each takes the 18 ms it needs, and its matches get their
+  weights that much sooner (+21% steps per second for the four).  The turn is
+  a lock on a file named after the GPU, which a trainer that dies gives back.
+  """
+
+  def __init__(self, device):
+    path = '/dev/shm/football-gpu-turn-{}-{}'.format(
+        os.getuid(), torch.cuda.get_device_properties(device).uuid)
+    self._file = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    weakref.finalize(self, os.close, self._file).atexit = False
+
+  def take(self):
+    fcntl.flock(self._file, fcntl.LOCK_EX)
+
+  def give_back(self):
+    fcntl.flock(self._file, fcntl.LOCK_UN)
+
+
+class BlockUpdate:
+  """PpoUpdate on ActorCollector's blocks where they were uploaded, all of an
+  epoch's GPU work in one launch.
+
+  The CUDA graph reads the segments out of the blocks (BlockReader), takes
+  all PPO steps and puts the new weights and the loss totals in one buffer.
+  The host only draws the minibatches.  There are two such graphs, taking
+  turns: the next update can then be launched while one is running (one graph
+  cannot run twice at once), and the GPU goes from one to the other without
+  waiting for the host.
+  """
+
+  def __init__(self, ppo, collector, rollout, config):
+    self.ppo, self.collector = ppo, collector
+    policy = ppo._capture_policy
+    self.reader = rollout_kernels.BlockReader(
+        collector.vecenv.fields, collector.blocks_per_epoch, rollout,
+        (collector.segment_h, collector.segment_c), policy.normalizer,
+        config['gamma'], config['gae_lambda'])
+    device = collector.device
+    self.epoch = self.reader.epoch
+    self.rows, self.blocks = self.reader.rows, collector.blocks_per_epoch
+    self.epochs = int(config['update_epochs'])
+    self.minibatches = min(self.rows,
+                           max(1, int(config.get('num_minibatches', 1))))
+    ppo.last_minibatches = self.minibatches
+    ppo.totals = torch.zeros(len(PpoUpdate.LOSS_NAMES), device=device)
+    ppo._epoch = self.epoch
+    ppo._uniform_kl_weight = torch.zeros((), device=device)
+    weights = published_weights(policy)
+    self._results = [value for _, value in weights] + [ppo.totals]
+    sizes = [value.numel() for value in self._results] + [1]
+    steps = self.epochs * self.minibatches
+    size = self.rows // self.minibatches
+    self._stream = torch.cuda.Stream(device=device)
+    # Held while updates are under way.
+    self._gpu, self._under_way = GpuTurn(device), 0
+    self._turns, self._turn, self._ran = [], 0, False
+    for _ in range(2):
+      turn = SimpleNamespace(graph=None)
+      # The blocks of the epoch, then the rows of every minibatch; the
+      # learning rate and the uniform KL's weight.
+      turn.numbers = torch.zeros(self.blocks + steps * size,
+                                 dtype=torch.int64, device=device)
+      turn.rates = torch.zeros(2, device=device)
+      turn.results = torch.zeros(sum(sizes), device=device)
+      turn.host_numbers, turn.host_rates, turn.host_results = (
+          torch.zeros_like(value, device='cpu', pin_memory=True)
+          for value in (turn.numbers, turn.rates, turn.results))
+      parts = [part.numpy() for part in turn.host_results.split(sizes)]
+      turn.weights = [(name, part)
+                      for (name, _), part in zip(weights, parts)]
+      turn.totals, turn.played = parts[-2:]
+      self._turns.append(turn)
+    # Other streams fill these buffers: not before they are zeroed.
+    torch.cuda.current_stream().synchronize()
+
+  def launch(self, learning_rate):
+    """Start an update on the next epoch of segments, behind the one that is
+    running, if one is.  Returns what finish() takes."""
+    ppo, turn = self.ppo, self._turns[self._turn]
+    if not self._under_way:
+      self._gpu.take()
+    self._under_way += 1
+    ppo._begin()
+    slots = self.collector.claim_slots()
+    size = self.rows // self.minibatches
+    order = [torch.randperm(self.rows)[:size * self.minibatches]
+             for _ in range(self.epochs)]
+    turn.host_numbers.copy_(torch.cat([torch.tensor(slots), *order]))
+    turn.host_rates[0] = learning_rate
+    turn.host_rates[1] = ppo.uniform_kl_weight
+    main = torch.cuda.current_stream()
+    with torch.cuda.stream(self._stream):
+      turn.numbers.copy_(turn.host_numbers, non_blocking=True)
+      turn.rates.copy_(turn.host_rates, non_blocking=True)
+    main.wait_stream(self._stream)
+    if not (ppo.graph and self._ran):
+      # The first run creates Adam's state and the libraries' workspaces,
+      # which must not happen in a capture.
+      self._run(turn)
+      self._ran = True
+    else:
+      if turn.graph is None:
+        self._capture(turn)
+      turn.graph.replay()
+    self._stream.wait_stream(main)
+    with torch.cuda.stream(self._stream):
+      turn.host_results.copy_(turn.results, non_blocking=True)
+    self._turn = 1 - self._turn
+    ppo.optimizer_steps += self.epochs * self.minibatches
+    return SimpleNamespace(
+        slots=slots, turn=turn, done=self._stream.record_event(),
+        learning_rate=learning_rate, uniform_kl_weight=ppo.uniform_kl_weight,
+        optimizer_steps=ppo.optimizer_steps)
+
+  def _capture(self, turn):
+    ppo = self.ppo
+    if ppo._update_pool is None:
+      ppo._update_pool = torch.cuda.graph_pool_handle()
+    turn.graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(turn.graph, pool=ppo._update_pool,
+                          capture_error_mode='thread_local'):
+      self._run(turn)
+    ppo.captures += 1
+
+  def _run(self, turn):
+    ppo = self.ppo
+    set_learning_rate(ppo.optimizer, turn.rates[0])
+    ppo._uniform_kl_weight.copy_(turn.rates[1])
+    played = self.reader(self.collector.slots, turn.numbers[:self.blocks])
+    ppo.totals.zero_()
+    ppo._fused_steps(turn.numbers[self.blocks:].view(
+        self.epochs * self.minibatches, -1))
+    with torch.no_grad():
+      torch.cat([value.reshape(-1) for value in (*self._results, played)],
+                out=turn.results)
+
+  def scores(self, index):
+    """The policy's scores of every choice and its values, over the segments
+    `index` of the epoch launched last."""
+    memory = self.ppo._starting_memory(index)
+    outputs = self.ppo._gradients.forward(
+        self.epoch, index, memory.get('lstm_h'), memory.get('lstm_c'))
+    return outputs[..., :-1], outputs[..., -1]
+
+  @staticmethod
+  def follow(update, function):
+    """Have function() run right behind `update`: put on the GPU's queue."""
+    update.diagnostics = function()
+
+  def side_stream(self):
+    """Context in which reading from the GPU does not wait for updates."""
+    return torch.cuda.stream(self._stream)
+
+  def finish(self, update):
+    """After update.done: the matches get the weights.  Returns the loss
+    totals (LOSS_NAMES) and the number of steps the learner had played."""
+    update.done.synchronize()
+    self._under_way -= 1
+    if not self._under_way:
+      self._gpu.give_back()
+    totals, played = update.turn.totals.copy(), int(update.turn.played[0])
+    self.collector.finish_update(update.slots, update.turn.weights)
+    if played == 0:
+      raise RuntimeError('rollout contains no controlled agents')
+    return totals, played
+
+
+class CpuBlockUpdate:
+  """BlockUpdate without a GPU (cpu_ppo.CpuPpo): updates run one after the
+  other on a thread of their own, which has `threads` CPU cores work on them
+  (0: all this process may use).  The matches play on meanwhile."""
+
+  def __init__(self, ppo, collector, rollout, config, threads=0):
+    self.ppo, self.collector, self.rollout = ppo, collector, rollout
+    policy = ppo._capture_policy
+    self.trainer = cpu_ppo.CpuPpo(
+        policy, ppo.optimizer, collector.vecenv.fields,
+        collector.blocks_per_epoch, config,
+        threads or len(os.sched_getaffinity(0)))
+    self.epoch, self.rows = self.trainer.epoch, self.trainer.rows
+    self.epochs = int(config['update_epochs'])
+    self.minibatches = min(self.rows,
+                           max(1, int(config.get('num_minibatches', 1))))
+    ppo.last_minibatches = self.minibatches
+    # Copies of the new weights for the matches, in turns: the next update may
+    # be working on the policy's.
+    self._weights = published_weights(policy)
+    self._copies = collections.deque(
+        [(name, np.empty(value.numel(), np.float32))
+         for name, value in self._weights] for _ in range(2))
+    self._queue = concurrent.futures.ThreadPoolExecutor(
+        1, thread_name_prefix='ppo-update')
+
+  def launch(self, learning_rate):
+    """BlockUpdate.launch."""
+    ppo = self.ppo
+    ppo._begin()
+    set_learning_rate(ppo.optimizer, learning_rate)
+    size = self.rows // self.minibatches
+    segments = torch.cat(
+        [torch.randperm(self.rows)[:size * self.minibatches]
+         for _ in range(self.epochs)]).view(-1, size).numpy()
+    ppo.optimizer_steps += len(segments)
+    self._copies.rotate()
+    update = SimpleNamespace(
+        slots=self.collector.claim_slots(), segments=segments,
+        weights=self._copies[0], learning_rate=learning_rate,
+        uniform_kl_weight=ppo.uniform_kl_weight,
+        optimizer_steps=ppo.optimizer_steps)
+    self._submit(update, lambda: self._run(update))
+    return update
+
+  def _submit(self, update, function):
+    job = self._queue.submit(function)
+    job.add_done_callback(lambda _: self.collector.vecenv.nudge())
+    update.done = SimpleNamespace(query=job.done, synchronize=job.result)
+
+  def _run(self, update):
+    update.played = self.trainer.read(self.collector.vecenv.blocks,
+                                      update.slots)
+    if update.played:
+      update.totals = self.trainer.update(
+          update.segments, update.learning_rate, update.uniform_kl_weight)
+    for (_, copy), (_, value) in zip(update.weights, self._weights):
+      copy[:] = value.numpy().reshape(-1)
+
+  def follow(self, update, function):
+    """BlockUpdate.follow; the update is done when function() is."""
+    def run():
+      # Of what the epoch's log is made of, all that is not in `epoch`.
+      fields = self.collector.vecenv.fields
+      blocks = [match_actors._block_views(self.collector.vecenv.blocks[slot],
+                                          fields) for slot in update.slots]
+      for name in ('actions', 'rewards'):
+        np.concatenate([block[name] for block in blocks],
+                       out=getattr(self.rollout, name).numpy())
+      update.diagnostics = function()
+
+    first = update.done
+    self._submit(update, lambda: (first.synchronize(), run()))
+
+  def scores(self, index):
+    """BlockUpdate.scores; only to be called by what follows an update."""
+    outputs = self.trainer.scores(index.numpy())
+    return outputs[..., :-1], outputs[..., -1]
+
+  @staticmethod
+  def side_stream():
+    return contextlib.nullcontext()
+
+  def finish(self, update):
+    """BlockUpdate.finish."""
+    update.done.synchronize()
+    self.collector.finish_update(update.slots, update.weights)
+    if update.played == 0:
+      raise RuntimeError('rollout contains no controlled agents')
+    return update.totals, update.played
+
+
 class FootballPuffeRL(pufferl.PuffeRL):
   """PPO self-play: a SegmentCollector feeds a PpoUpdate.
 
@@ -940,8 +1737,18 @@ class FootballPuffeRL(pufferl.PuffeRL):
   """
 
   def __init__(self, config, vecenv, policy, logger=None,
-               log_interval_seconds=0.25, overlap_collection=False,
-               graph_actor=False, graph_update=False, carry_memory=False):
+               log_interval_seconds=1.0, overlap_collection=False,
+               graph_actor=False, graph_update=False, carry_memory=False,
+               compile_encoder=False, acting_lag=0.0, update_threads=0):
+    acts_itself = isinstance(vecenv, match_actors.MatchActors)
+    if acts_itself:
+      # One segment per agent; the collector has room for the others.
+      config = dict(config, batch_size=(vecenv.num_agents *
+                                        config['bptt_horizon']))
+    elif graph_actor and torch.device(config['device']).type == 'cuda':
+      # One more match's segments: the collector's spare block.
+      config = dict(config, batch_size=config['batch_size'] + (
+          vecenv.driver_env.num_agents * config['bptt_horizon']))
     super().__init__(config, vecenv, policy, logger=logger)
     # What the policy chooses among (power kicks and 16 directions add to
     # the 19 default actions; factored actions are direction and button
@@ -964,14 +1771,14 @@ class FootballPuffeRL(pufferl.PuffeRL):
           lr=torch.tensor(float(config['learning_rate']),
                           device=config['device']),
           betas=(config['adam_beta1'], config['adam_beta2']),
-          eps=config['adam_eps'], capturable=True)
+          eps=config['adam_eps'], capturable=True, fused=True)
     # The ADR randomizer that records probe results (set by main).
     self.adr = None
-    # The acting policy's log-probabilities over every action, per stored
-    # step: the past KL's pi_data (PpoUpdate).  PuffeRL keeps only the
-    # sampled action's.
+    # The acting policy's log-probabilities of every choice (each action, or
+    # each direction and each button), per stored step: the past KL's pi_data
+    # (PpoUpdate).  PuffeRL keeps only the sampled action's.
     self.acting_log_probabilities = torch.zeros(
-        *self.logprobs.shape, vecenv.single_action_space.n,
+        *self.logprobs.shape, self.uncompiled_policy.choice_count,
         device=self.logprobs.device)
     # One-step boundary bootstrap buffers: reward, terminal and value from
     # the step immediately after each segment's horizon - 1 action.
@@ -991,25 +1798,46 @@ class FootballPuffeRL(pufferl.PuffeRL):
         bootstrap_values=self.bootstrap_values,
         bootstrap_rewards=self.bootstrap_rewards,
         bootstrap_terminals=self.bootstrap_terminals)
-    self.collector = SegmentCollector(
-        vecenv, self.uncompiled_policy, rollout, config['bptt_horizon'],
-        config['device'], carry_memory=carry_memory,
-        overlap=overlap_collection and cuda,
-        graph_actor=graph_actor and cuda, amp_context=lambda: self.amp_context,
+    shared = dict(
+        carry_memory=carry_memory, overlap=overlap_collection and cuda,
         on_batch=self._record_batch,
         profile=lambda name: self.profile(name, self.epoch))
+    if acts_itself:
+      self.collector = ActorCollector(
+          vecenv, self.uncompiled_policy, rollout, config['bptt_horizon'],
+          config['device'], lag=acting_lag, **shared)
+    else:
+      self.collector = SegmentCollector(
+          vecenv, self.uncompiled_policy, rollout, config['bptt_horizon'],
+          config['device'], graph_actor=graph_actor and cuda,
+          amp_context=lambda: self.amp_context,
+          compile_encoder=compile_encoder and cuda, **shared)
     self.ppo = PpoUpdate(
         self.policy, self.optimizer, rollout, config, graph=graph_update,
         starting_memory=self.collector.starting_memory,
-        capture_policy=self.uncompiled_policy)
-    self.active_steps = torch.zeros((), dtype=torch.long,
-                                    device=config['device'])
+        capture_policy=self.uncompiled_policy,
+        compile_encoder=compile_encoder and cuda)
+    self.block_update = None
+    if acts_itself and self.ppo._gradients is not None and shared['overlap']:
+      self.block_update = BlockUpdate(self.ppo, self.collector, rollout, config)
+    elif (acts_itself and not cuda and compile_encoder and
+          cpu_ppo.supports(self.uncompiled_policy, config['bptt_horizon'])):
+      self.block_update = CpuBlockUpdate(
+          self.ppo, self.collector, rollout, config, threads=update_threads)
+    # An update launched before its epoch began (_launch_ahead).
+    self._launched = None
+    # Whether something outside train() reads the policy before an epoch (set
+    # by main); then no update may be under way.
+    self.reads_policy = lambda epoch: False
+    self.active_steps = 0
     self.last_active_steps = 0
     self.last_active_log_time = time.time()
     self.evaluation_metrics = {}
     # Diagnostics are only computed on epochs that are logged, so this also
     # sets how often the trainer pays for them.
     self.log_interval_seconds = float(log_interval_seconds)
+    # When the last epoch to be logged was launched.
+    self._logged_at = self.last_log_time
     self.fetch_drill_stats = FetchDrillStats()
     self.outcome_stats = OutcomeStats()
     # The pool snapshots that defended probes (ADR_PROBE_OPPONENT=newest).
@@ -1058,22 +1886,21 @@ class FootballPuffeRL(pufferl.PuffeRL):
     profile = self.profile
     profile('eval', self.epoch)
     profile('eval_misc', self.epoch, nest=True)
-    self.collector.collect_epoch()
+    if self._launched is None:
+      self.collector.collect_epoch()
     profile.end()
     return self.stats
 
   def train(self):
+    if self.block_update is not None:
+      return self._train_on_blocks()
     profile = self.profile
     epoch = self.epoch
     profile('train', epoch)
     profile('train_misc', epoch, nest=True)
     config = self.config
     collector = self.collector
-    done_training = (
-        self.global_step >= config['total_timesteps'])
-    log_epoch = (done_training or self.global_step == 0 or
-                 time.time() > self.last_log_time + self.log_interval_seconds)
-    losses = {}
+    done_training, log_epoch = self._schedule()
     # Before any buffer read: waits for the actor's stream.
     rows, training_rows = collector.claim_training_rows()
 
@@ -1088,111 +1915,207 @@ class FootballPuffeRL(pufferl.PuffeRL):
     # Only this epoch's completed segments; the rest carry over.
     trainable = active & valid & training_rows[:, None]
     segment_index = trainable.any(dim=1).nonzero().flatten()
-    num_segments = int(segment_index.numel())
-    if num_segments == 0:
+    if segment_index.numel() == 0:
       raise RuntimeError('rollout contains no controlled agents')
 
     # Statistics come only from training rollouts, never from the held-out
     # evaluation, so evaluation stays a clean measurement.
     self.uncompiled_policy.normalizer.update(self.observations[trainable])
-    if log_epoch:
-      losses['observation_scale_mean'] = float(
-          self.uncompiled_policy.normalizer.var.sqrt().mean().item())
-      losses['pre_update_explained_variance'] = explained_variance(
-          rollout_values[trainable], returns[trainable])
-
-    if config['anneal_lr']:
-      set_learning_rate(self.optimizer, cosine_learning_rate(
-          config['learning_rate'], self.global_step,
-          config['total_timesteps']))
+    set_learning_rate(self.optimizer, self._learning_rate())
     # Every loss is a masked mean over the (segment, step) grid of each
     # minibatch (a fixed count, so a captured update keeps its shapes),
     # without the data-dependent shapes that force a GPU sync on every step.
-    totals = self.ppo.update(rows, rollout_values, advantages, returns,
-                             trainable)
-    num_minibatches = config['update_epochs'] * self.ppo.last_minibatches
-
-    collector.collect_during_update()
+    totals = collector.collect_during_update(lambda: self.ppo.update(
+        rows, rollout_values, advantages, returns, trainable))
 
     profile('train_misc', epoch)
     self.active_steps += trainable.sum()
-
+    losses = None
     if log_epoch:
-      for name, value in zip(PpoUpdate.LOSS_NAMES,
-                             (totals / num_minibatches).tolist()):
-        losses[name] = value
-      active_steps = int(self.active_steps.item())
-      now = time.time()
-      reward_signs = torch.stack((
-          (self.rewards[active] > 0).float().mean(),
-          (self.rewards[active] < 0).float().mean(),
-          advantages[trainable].mean(),
-          advantages[trainable].std(unbiased=False),
-          active.float().mean())).tolist()
-      losses.update({
-          'optimizer_steps': float(self.ppo.optimizer_steps),
-          'update_captures': float(self.ppo.captures),
-          'ppo_minibatches': float(num_minibatches),
-          'active_agent_fraction': reward_signs[4],
-          'active_transitions': float(trainable.sum().item()),
-          'active_segments': float(num_segments),
-          'advantage_mean': reward_signs[2],
-          'advantage_std': reward_signs[3],
-          'positive_reward_fraction': reward_signs[0],
-          'negative_reward_fraction': reward_signs[1],
-          'learning_rate': float(self.optimizer.param_groups[0]['lr']),
-          'past_kl_coef': float(config['past_kl_coef']),
-          'uniform_kl_coef': self.ppo.uniform_kl_weight,
-          'active_SPS': (
-              (active_steps - self.last_active_steps) /
-              max(1e-6, now - self.last_active_log_time)),
-      })
-      self.last_active_steps = active_steps
-      self.last_active_log_time = now
-
       # Post-update health has to replay whole segments: a recurrent critic
       # scored from a zeroed hidden state is not the critic that acts.
+      index = segment_index[:64]
       with torch.no_grad():
-        index = segment_index[:min(64, num_segments)]
-        sample_mask = trainable[index]
         post_logits, post_values = self.policy(
             self.observations[index],
             {'done': self.terminals[index],
              **collector.starting_memory(index)})
-        post_logits = post_logits.view(*sample_mask.shape, -1)[sample_mask]
-        for name, value in policy_diagnostics(post_logits).items():
-          losses[name] = value.item()
-        losses['post_update_explained_variance'] = explained_variance(
-            post_values[sample_mask], returns[index][sample_mask])
-      losses['explained_variance'] = losses['pre_update_explained_variance']
+      diagnostics = self._diagnose(
+          active, trainable, rollout_values, advantages, returns, index,
+          post_logits.view(*post_values.shape, -1), post_values)
+      losses = self._losses(
+          diagnostics, totals.tolist(), self.ppo.optimizer_steps,
+          self._learning_rate(), self.ppo.uniform_kl_weight)
+    return self._end_epoch(losses, done_training)
 
-      # Fractions of the decisions (a factored policy's direction and
-      # button counts each add up to the decisions).
-      action_counts = self.action_layout.counts(
-          self.actions[active].long().cpu().numpy())
-      decisions = max(1, int(active.sum()))
-      action_fractions = (action_counts / decisions).tolist()
-      for index, name in enumerate(self.action_names):
-        losses['action_{}_fraction'.format(name)] = action_fractions[index]
-      losses['max_action_fraction'] = max(action_fractions)
-      losses['shot_fraction'] = action_fractions[
-          self.action_names.index('shot')]
-      losses.update(self.evaluation_metrics)
+  def _train_on_blocks(self):
+    """An epoch of BlockUpdate.  Ends when the epoch's update does; by then
+    the next one is usually waiting on the GPU (_launch_ahead)."""
+    self.profile('train', self.epoch)
+    self.profile('train_misc', self.epoch, nest=True)
+    update, self._launched = self._launched or self._launch(), None
+    self.collector.collect_until(update.done.query, self._launch_ahead)
+    totals, played = self.block_update.finish(update)
+    self.active_steps += played
+    losses = None
+    if update.diagnostics is not None:
+      losses = self._losses(
+          update.diagnostics, totals.tolist(), update.optimizer_steps,
+          update.learning_rate, update.uniform_kl_weight)
+    return self._end_epoch(losses, update.done_training)
 
-    profile.end()
+  def _launch(self):
+    """Launch the update of the next epoch of segments and, if that epoch is
+    to be logged, what the log needs right behind it."""
+    done_training, log_epoch = self._schedule()
+    update = self.block_update.launch(self._learning_rate())
+    update.done_training, update.diagnostics = done_training, None
+    if log_epoch:
+      self.block_update.follow(update, self._diagnose_blocks)
+    return update
+
+  @torch.no_grad()
+  def _diagnose_blocks(self):
+    """_diagnose for the update that was launched last."""
+    epoch = self.block_update.epoch
+    index = torch.arange(min(64, len(epoch.values)),
+                         device=epoch.values.device)
+    post_scores, post_values = self.block_update.scores(index)
+    parts = self.uncompiled_policy.split_choices(post_scores)
+    if len(parts) == 2:
+      parts = (parts[0][..., :, None] + parts[1][..., None, :]).flatten(-2),
+    active = epoch.weight > 0
+    return self._diagnose(
+        active, active, epoch.values, epoch.advantages, epoch.returns,
+        index, parts[0], post_values)
+
+  def _launch_ahead(self):
+    """Let the next update follow the running one directly if its segments
+    are there: unless the policy is read in between, or training is about to
+    end."""
+    config, following = self.config, self.epoch + 1
+    if (self._launched is None and self.collector.ready and
+        following % config['checkpoint_interval'] and
+        not self.reads_policy(following) and
+        self.global_step + 2 * config['batch_size'] <
+        config['total_timesteps']):
+      self._launched = self._launch()
+
+  def _schedule(self):
+    """Whether an epoch launched now is the last, and whether it is to be
+    logged."""
+    done_training = self.global_step >= self.config['total_timesteps']
+    now = time.time()
+    log_epoch = (done_training or self.global_step == 0 or
+                 now > self._logged_at + self.log_interval_seconds)
+    if log_epoch:
+      self._logged_at = now
+    return done_training, log_epoch
+
+  def _learning_rate(self):
+    if not self.config['anneal_lr']:
+      return float(self.config['learning_rate'])
+    return cosine_learning_rate(
+        self.config['learning_rate'], self.global_step,
+        self.config['total_timesteps'])
+
+  @torch.no_grad()
+  def _diagnose(self, active, trainable, values, advantages, returns, index,
+                post_logits, post_values):
+    """Start computing what an epoch's log needs besides the loss totals:
+    `post_*` are the updated policy's on the segments `index`.  _losses waits
+    for it."""
+    sample = trainable[index]
+    advantage_mean, advantage_variance = masked_moments(advantages, trainable)
+    numbers = {
+        'observation_scale_mean':
+            self.uncompiled_policy.normalizer.var.sqrt().mean(),
+        'pre_update_explained_variance':
+            explained_variance(values, returns, trainable),
+        'active_agent_fraction': active.float().mean(),
+        'active_transitions': trainable.sum(),
+        'active_segments': trainable.any(dim=1).sum(),
+        'advantage_mean': advantage_mean,
+        'advantage_std': advantage_variance.sqrt(),
+        'positive_reward_fraction': masked_moments(self.rewards > 0, active)[0],
+        'negative_reward_fraction': masked_moments(self.rewards < 0, active)[0],
+        'post_update_explained_variance':
+            explained_variance(post_values, returns[index], sample),
+        **policy_diagnostics(post_logits, sample)}
+    cuda = active.is_cuda
+    return SimpleNamespace(
+        names=tuple(numbers),
+        numbers=torch.stack([value.float() for value in numbers.values()]).to(
+            'cpu', non_blocking=cuda),
+        actions=self.actions.to('cpu', non_blocking=cuda, copy=True),
+        active=active.to('cpu', non_blocking=cuda),
+        done=torch.cuda.current_stream().record_event() if cuda else None)
+
+  def _losses(self, diagnostics, totals, optimizer_steps, learning_rate,
+              uniform_kl_weight):
+    """An epoch's losses/* log lines."""
+    if diagnostics.done is not None:
+      diagnostics.done.synchronize()
+    num_minibatches = self.config['update_epochs'] * self.ppo.last_minibatches
+    losses = dict(zip(diagnostics.names, diagnostics.numbers.tolist()))
+    for name, value in zip(PpoUpdate.LOSS_NAMES, totals):
+      losses[name] = value / num_minibatches
+    losses['explained_variance'] = losses['pre_update_explained_variance']
+    active_steps, now = int(self.active_steps), time.time()
+    losses.update({
+        'optimizer_steps': float(optimizer_steps),
+        'update_captures': float(self.ppo.captures),
+        'ppo_minibatches': float(num_minibatches),
+        'learning_rate': learning_rate,
+        'past_kl_coef': float(self.config['past_kl_coef']),
+        'uniform_kl_coef': uniform_kl_weight,
+        'active_SPS': (
+            (active_steps - self.last_active_steps) /
+            max(1e-6, now - self.last_active_log_time)),
+    })
+    self.last_active_steps = active_steps
+    self.last_active_log_time = now
+
+    # Fractions of the decisions (a factored policy's direction and button
+    # counts each add up to the decisions).
+    actions = diagnostics.actions[diagnostics.active].numpy()
+    action_fractions = (self.action_layout.counts(actions) /
+                        max(1, len(actions))).tolist()
+    for index, name in enumerate(self.action_names):
+      losses['action_{}_fraction'.format(name)] = action_fractions[index]
+    losses['max_action_fraction'] = max(action_fractions)
+    losses['shot_fraction'] = action_fractions[self.action_names.index('shot')]
+    losses.update(self.evaluation_metrics)
+    return losses
+
+  def _end_epoch(self, losses, done_training):
+    """Log an epoch (if it has `losses`) and save the policy when due."""
+    self.profile.end()
     logs = None
     self.epoch += 1
-    if log_epoch:
+    if losses is not None:
       self.losses = losses
-      logs = self.mean_and_log()
+      # The logger reads the learning rate from the GPU, which must not wait
+      # for an update.
+      with (self.block_update.side_stream() if self.block_update is not None
+            else contextlib.nullcontext()):
+        logs = self.mean_and_log()
       self.print_dashboard()
       self.stats = defaultdict(list)
       self.last_log_time = time.time()
       self.last_log_step = self.global_step
-      profile.clear()
-    if self.epoch % config['checkpoint_interval'] == 0 or done_training:
+      self.profile.clear()
+    if self.epoch % self.config['checkpoint_interval'] == 0 or done_training:
       self.save_checkpoint()
     return logs
+
+  def close(self):
+    if self._launched is not None:
+      # The policy saved is the one after it.
+      self.block_update.finish(self._launched)
+      self._launched = None
+      self.epoch += 1
+    return super().close()
 
 
 def _base_config():
@@ -1209,6 +2132,25 @@ def _async_batch_workers(args, num_workers):
   if args.async_batch_workers is not None:
     return args.async_batch_workers
   return max(1, num_workers // 3)
+
+
+def worker_actors(args):
+  """What the matches need to act for themselves (MatchActors), or None if
+  the trainer acts for them: --no-worker-actors, a policy the CPU code does
+  not have, or a CPU without a matrix unit."""
+  if (not args.worker_actors or args.network != 'entity' or
+      args.observation != 'entities' or args.frame_stack != 1 or
+      args.entity_width != 64 or args.hidden_size % 32 or
+      not args.factored_actions or args.direction_harmonics or
+      not match_actors.supported()):
+    return None
+  layout = kick_hold.ActionLayout(args.directions, args.power_kicks, True)
+  buttons = len(kick_hold.button_choice_names(args.power_kicks))
+  return dict(
+      network=match_actors.ActorNetwork(
+          layers=2, hidden=args.hidden_size, directions=layout.size // buttons,
+          buttons=buttons),
+      horizon=args.bptt_horizon, carry_memory=args.carry_lstm_memory)
 
 
 def memory_window(args):
@@ -1250,9 +2192,10 @@ class Evaluator:
   pool draws its scenes from its own shared ADR ranges, set to the requested
   difficulty before every evaluation, and every evaluation reseeds the pool
   in place, which replays exactly the episodes a fresh pool would.  Pools
-  play without shaping and without probes.  A snapshot defence keeps
-  memory for defence_memory_window steps.  Its arguments are checked when it
-  is built, so main builds it before any env worker starts.
+  play without shaping and without probes, and rest between checks.  A
+  snapshot defence keeps memory for defence_memory_window steps.  Its
+  arguments are checked when it is built, so main builds it before any env
+  worker starts.
   """
 
   def __init__(self, args, make_pool=make_vector_env, bot_difficulty=None):
@@ -1279,9 +2222,15 @@ class Evaluator:
     pool, ranges = self._pool(defence)
     # The workers read these ranges at every episode reset.
     ranges.set_difficulty(difficulty)
-    return evaluate_episodes(
+    return self._evaluate(
         policy, pool, self._args.evaluation_episodes,
-        self._args.seed + 1000000 + int(round(1000 * difficulty)),
+        self._args.seed + 1000000 + int(round(1000 * difficulty)))
+
+  def _evaluate(self, policy, pool, episodes, seed):
+    if isinstance(pool, match_actors.MatchActors):
+      return evaluate_on_actors(policy, pool, episodes, seed)
+    return evaluate_episodes(
+        policy, pool, episodes, seed,
         self._args.device, recurrent_horizon=self._memory_window,
         directions=self._args.directions,
         factored_actions=self._args.factored_actions,
@@ -1296,12 +2245,7 @@ class Evaluator:
     pool, pool_ranges = self._pool(defence, self._args.lateral_scaling)
     for parameter, (low, high) in zip(adr.PARAMETERS, ranges):
       pool_ranges.set_range(parameter.name, low, high)
-    return evaluate_episodes(
-        policy, pool, episodes, self._args.seed + 2000000, self._args.device,
-        recurrent_horizon=self._memory_window,
-        directions=self._args.directions,
-        factored_actions=self._args.factored_actions,
-        power_kicks=self._args.power_kicks)
+    return self._evaluate(policy, pool, episodes, self._args.seed + 2000000)
 
   def _pool(self, defence, lateral_scaling='absolute'):
     """The pool playing `defence` (placing the ball by `lateral_scaling`,
@@ -1316,6 +2260,8 @@ class Evaluator:
           num_envs=workers, num_workers=workers, batch_size=workers,
           # Its own batch size, not --async-batch-workers (training's).
           reserved_cpus=0, async_batch_workers=max(1, workers // 3),
+          # The matches act for themselves where training's do.
+          actors=worker_actors(args),
           seed=args.seed + 1000000, frame_stack=args.frame_stack,
           sort_players=args.sort_players, observation=args.observation,
           frozen_defence_path=defence,
@@ -1508,7 +2454,18 @@ def restore_latest_adam(optimizer, state, device):
       or saved['model_name'] != os.path.basename(state['checkpoint'])
       or saved['run_id'] != os.path.basename(os.path.dirname(state['checkpoint']))):
     raise ValueError('trainer state no longer matches the restart descriptor')
+  # Saved groups bring their own settings, which must not change how Adam is
+  # computed here, nor replace the rate that the update fills in place.
+  own = [{name: group[name] for name in ('lr', 'capturable', 'foreach', 'fused')}
+         for group in optimizer.param_groups]
   optimizer.load_state_dict(saved['optimizer_state_dict'])
+  for group, settings in zip(optimizer.param_groups, own):
+    rate = float(group['lr'])
+    group.update(settings)
+    if torch.is_tensor(group['lr']):
+      group['lr'].fill_(rate)
+    else:
+      group['lr'] = rate
   steps = {int(v['step'].item()) for v in optimizer.state.values()}
   if steps != {state['optimizer_steps']}:
     raise ValueError('Adam step mismatch {}'.format(steps))
@@ -1746,10 +2703,13 @@ class OpponentPool:
     self._resumed = expected
     return copied
 
+  def due(self, epoch):
+    return epoch > 0 and epoch % self._interval == 0
+
   def save_if_due(self, epoch, policy):
     """Add `policy` as the newest snapshot every --opponent-snapshot-interval
     epochs (not at epoch 0: start saved that one)."""
-    if epoch > 0 and epoch % self._interval == 0:
+    if self.due(epoch):
       save_policy_snapshot(policy, self._path(self.count.value))
       self.count.value += 1
 
@@ -2208,6 +3168,32 @@ def build_parser():
                       default=True,
                       help='replay the acting forward and sampling as one '
                            'CUDA graph during async collection')
+  parser.add_argument('--worker-actors', action=argparse.BooleanOptionalAction,
+                      default=True,
+                      help='every match chooses its own actions in its env '
+                           'worker, so the GPU only trains; needs the entity '
+                           'network, factored actions and a CPU with AMX, '
+                           'else the trainer acts for all matches as with '
+                           '--no-worker-actors')
+  parser.add_argument('--acting-lag', type=float, default=0.6,
+                      help='with --worker-actors: the share of the steps of '
+                           'an epoch that the policy before the current one '
+                           'played, 0 to 1.  0 learns fastest at first and '
+                           'loses entropy sooner; 1 keeps the CPUs busiest; '
+                           'the default has the data as old as when matches '
+                           'that the trainer acts for play on during updates')
+  parser.add_argument('--compile-encoder', action=argparse.BooleanOptionalAction,
+                      default=True,
+                      help='torch.compile the entity encoder where it runs '
+                           'as a CUDA graph (the update and the actor); '
+                           'costs about a minute at startup')
+  parser.add_argument('--update-threads', type=int, default=0,
+                      help='with --device cpu and --worker-actors: CPU cores '
+                           'an update may use (0: all this process may, each '
+                           'thread on its own; give trainers that share a '
+                           'machine their own cores with taskset); '
+                           '--no-compile-encoder has PyTorch compute it '
+                           'instead, which takes some fifty times as long')
   parser.add_argument('--async-batch-workers', type=int, default=None,
                       help='workers per collected batch (default: a third '
                            'of the workers); matches run at their own pace, '
@@ -2216,7 +3202,7 @@ def build_parser():
                       default=False,
                       help='torch.compile the BPTT forward pass')
   parser.add_argument('--compile-mode', default='max-autotune-no-cudagraphs')
-  parser.add_argument('--log-interval-seconds', type=float, default=0.25,
+  parser.add_argument('--log-interval-seconds', type=float, default=1.0,
                       help='log and compute diagnostics at most this often')
   parser.add_argument('--benchmark-epochs', type=int, default=0,
                       help='time this many training epochs after a warmup, '
@@ -2298,8 +3284,11 @@ def build_config(args, num_agents):
 def benchmark(trainer, epochs, warmup=5):
   """Steady-state rollout and update time per epoch, evaluation excluded."""
   def synchronize():
-    # Only the trainer's stream: the GPU filler has its own.
-    if trainer.config['device'] == 'cuda':
+    # Only the trainer's stream: the GPU filler has its own.  With
+    # BlockUpdate an epoch ends with its update, and the next one is already
+    # waiting for the GPU.
+    if (trainer.config['device'] == 'cuda' and
+        getattr(trainer, 'block_update', None) is None):
       torch.cuda.current_stream().synchronize()
 
   for _ in range(warmup):
@@ -2307,6 +3296,12 @@ def benchmark(trainer, epochs, warmup=5):
     trainer.train()
   rollout = update = 0.0
   steps = trainer.global_step
+  collector = trainer.collector
+  before = dict(collector.seconds)
+  arrays = getattr(collector.vecenv, 'arrays', {})
+  worked = {name: arrays[name] for name in ('busy_seconds', 'ending_seconds')
+            if name in arrays}
+  worked_before = {name: float(x.sum()) for name, x in worked.items()}
   for _ in range(epochs):
     synchronize()
     started = time.perf_counter()
@@ -2318,7 +3313,21 @@ def benchmark(trainer, epochs, warmup=5):
     rollout += middle - started
     update += time.perf_counter() - middle
   steps = trainer.global_step - steps
-  collector = trainer.collector
+  batches = max(1, collector.seconds['batches'] - before['batches'])
+  per_batch = {
+      '{}_ms_per_batch'.format(name):
+          1e3 * (collector.seconds[name] - before[name]) / batches
+      for name in ('receive', 'act', 'book')}
+  if worked:
+    # How busy the matches were, and what a match step costs its worker
+    # (with episode ends and resets, and those alone spread over all steps).
+    busy, ending = (float(worked[name].sum()) - worked_before[name]
+                    for name in ('busy_seconds', 'ending_seconds'))
+    match_steps = steps / collector.agents_per_env
+    per_batch['match_busy'] = busy / (
+        collector.num_matches * (rollout + update))
+    per_batch['match_step_ms'] = 1e3 * busy / match_steps
+    per_batch['match_ending_ms'] = 1e3 * ending / match_steps
   trained = (epochs * collector.blocks_per_epoch * collector.agents_per_env *
              trainer.config['bptt_horizon'])
   return {
@@ -2332,6 +3341,11 @@ def benchmark(trainer, epochs, warmup=5):
       'rollout_sps': steps / rollout,
       'update_fraction': update / (rollout + update),
       'optimizer_steps': trainer.ppo.optimizer_steps,
+      'epoch_ms': 1e3 * (rollout + update) / epochs,
+      'batches_per_epoch': batches / epochs,
+      'dropped_segments': collector.dropped_segments,
+      'discarded_steps': collector.discarded_steps,
+      **per_batch,
   }
 
 
@@ -2441,9 +3455,14 @@ def main():
         args.pitch_scale_ladder, args.pitch_scale_start,
         args.pitch_scale_end))
   num_envs = args.num_workers * args.envs_per_worker
+  actors = worker_actors(args)
+  print('Actions are chosen {}'.format(
+      'by the trainer' if actors is None else 'in the env workers'),
+        flush=True)
   env = make_vector_env(
       num_envs=num_envs, num_workers=args.num_workers, batch_size=num_envs,
       async_batch_workers=_async_batch_workers(args, args.num_workers),
+      actors=actors,
       reserved_cpus=0, seed=args.seed, frame_stack=args.frame_stack,
       sort_players=args.sort_players, observation=args.observation,
       # Shaping is a training signal only.  Evaluation is judged on goals,
@@ -2556,6 +3575,7 @@ def main():
       'bot_toothless_checks': args.bot_toothless_checks,
       'bot_minimum_idle_rate': args.bot_minimum_idle_rate,
       'overlap_collection': args.overlap_collection,
+      'acting_lag': args.acting_lag,
       'carry_lstm_memory': args.carry_lstm_memory,
       'frozen_defence_horizon': args.frozen_defence_horizon,
   }, sort_keys=True), flush=True)
@@ -2607,9 +3627,11 @@ def main():
       config, env, policy, logger=logger,
       log_interval_seconds=args.log_interval_seconds,
       overlap_collection=args.overlap_collection,
+      acting_lag=args.acting_lag, update_threads=args.update_threads,
       graph_actor=args.graph_actor,
       graph_update=args.graph_update,
-      carry_memory=args.carry_lstm_memory)
+      carry_memory=args.carry_lstm_memory,
+      compile_encoder=args.compile_encoder)
   # Probe results arrive in the episode infos the collector hands over.
   trainer.adr = adr.AutomaticDomainRandomization(
       shared=adr_shared, buffer_size=args.adr_buffer_size,
@@ -2624,6 +3646,9 @@ def main():
       minimums=adr_minimums)
   if resume is not None:
     resume_trainer(trainer, resume)
+  trainer.reads_policy = lambda epoch: (
+      epoch % args.evaluation_interval == 0 or
+      opponent_pool is not None and opponent_pool.due(epoch))
   filler = None
   if args.gpu_filler and args.device == 'cuda':
     from gfootball.examples.gpu_filler import GpuFiller

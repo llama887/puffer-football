@@ -32,6 +32,7 @@ directions, so a frame that turned with the player would no longer match
 what an action does.
 """
 
+import gfootball_engine as libgame
 import numpy as np
 
 from gfootball.env import football_action_set
@@ -158,14 +159,18 @@ def _button_tables():
 _KEEP_BUTTONS, _PRESS_BUTTONS = _button_tables()
 
 
-def press_buttons(sticky, actions):
+def press_buttons(sticky, actions, then=None):
   """Update each agent's held sticky buttons after it sends `actions`.
 
   The engine holds direction, sprint and dribble until they are replaced or
   released, and resets them all at every episode start (so does the env).
   Tracking them here from the actions sent is exact and avoids the ten
-  engine queries per player per step of asking the engine.
+  engine queries per player per step of asking the engine.  `then` are
+  sent right after `actions` (int64 arrays both).
   """
+  if then is not None:
+    libgame.press_buttons(sticky, _KEEP_BUTTONS, _PRESS_BUTTONS, actions, then)
+    return sticky
   sticky *= _KEEP_BUTTONS[actions]
   np.maximum(sticky, _PRESS_BUTTONS[actions], out=sticky)
   return sticky
@@ -302,4 +307,12 @@ def build(views, sticky, out=None, pitch_scale=None):
     out.fill(0)
   for side in (slice(0, TEAM), slice(TEAM, PLAYERS)):
     _build_side(views[side], np.asarray(sticky)[side], out[side], pitch_scale)
+  return out
+
+
+def write(match_state, sticky, out, pitch_scale=None):
+  """`build`, to the last bit, by the engine (src/entity_rows.cpp) from the
+  array it wrote the match to (FootballEnv.match_state)."""
+  length, width = (1.0, 1.0) if pitch_scale is None else pitch_scale
+  libgame.entity_rows(match_state, sticky, float(length), float(width), out)
   return out

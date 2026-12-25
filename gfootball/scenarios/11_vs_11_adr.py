@@ -88,13 +88,17 @@ def _separate(points, min_gap=_MIN_GAP, iterations=12):
   player paths cross, so some blends put two players on nearly the same spot.
   A few relaxation passes guarantee a legal, physical starting arrangement.
   """
-  points = [list(point) for point in points]
+  xs = [float(x) for x, _ in points]
+  ys = [float(y) for _, y in points]
   for _ in range(iterations):
     moved = False
-    for i in range(len(points)):
-      for j in range(i + 1, len(points)):
-        dx = points[j][0] - points[i][0]
-        dy = points[j][1] - points[i][1]
+    for i, (x, y) in enumerate(zip(xs, ys)):
+      # Most pairs are further apart than that along one axis already.
+      for j in range(i + 1, len(xs)):
+        dx = xs[j] - x
+        if dx >= min_gap or -dx >= min_gap:
+          continue
+        dy = ys[j] - y
         distance = math.hypot(dx, dy)
         if distance >= min_gap:
           continue
@@ -104,13 +108,15 @@ def _separate(points, min_gap=_MIN_GAP, iterations=12):
           dx, dy, distance = 1e-4, 0.0, 1e-4
         push = 0.5 * (min_gap - distance)
         unit_x, unit_y = dx / distance, dy / distance
-        points[i][0] -= unit_x * push
-        points[i][1] -= unit_y * push
-        points[j][0] += unit_x * push
-        points[j][1] += unit_y * push
+        x -= unit_x * push
+        y -= unit_y * push
+        xs[j] += unit_x * push
+        ys[j] += unit_y * push
         moved = True
+      xs[i], ys[i] = x, y
     if not moved:
       break
+  points = zip(xs, ys)
   return [(max(-_PITCH_X, min(_PITCH_X, x)),
            max(-_PITCH_Y, min(_PITCH_Y, y))) for x, y in points]
 

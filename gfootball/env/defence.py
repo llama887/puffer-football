@@ -16,7 +16,8 @@ mtime): that is how the trainer refreshes the ADR probe defence.  It reads
 the observation it was trained on: the match's own rows when their width
 matches, otherwise simple115 from the newest frame (a fixed simple115
 opponent in an entity-observation or frame-stacked match).  It plays
-through a PolicyPlayer (gfootball/env/puffer_policy.py): memory restarts
+through a PolicyPlayer (gfootball/env/puffer_policy.py), or an EntityPlayer,
+its faster twin for the networks and CPUs that has: memory restarts
 every `memory_window` of its own steps (None: whole episodes) and at every
 episode start, and sampling is seeded, so the same seed and the same
 observations give the same actions.
@@ -92,13 +93,15 @@ class Defence:
     from gfootball.env import kick_hold
     if self._spec in (RANDOM, IDLE):
       return kick_hold.layout(self._action_count)
-    return kick_hold.layout(self._load().policy.action_count)
+    player = self._load()
+    return kick_hold.layout(getattr(player, 'policy', player).action_count)
 
   def act(self, rows, frames):
     """Actions for the side's 11 agents.
 
     `rows` are their rows of the match's own observation (normalized, before
-    hiding); `frames` their raw simple115v2 frames, newest frame last.
+    hiding); `frames` their raw simple115v2 frames, newest frame last, or a
+    function that returns them (only a simple115 snapshot reads them).
     """
     if self._spec == IDLE:
       return np.zeros(11, dtype=np.int64)
@@ -107,10 +110,14 @@ class Defence:
     from gfootball.env.puffer_env import (
         normalize_egocentric, sort_players_by_distance)
     player = self._load()
-    reads = player.policy.normalizer.mean.numel()
+    native = not hasattr(player, 'policy')
+    reads = (player.observation_size if native
+             else player.policy.normalizer.mean.numel())
     if reads == rows.shape[1]:
       observations = rows
     elif reads == _SIMPLE115:
+      if callable(frames):
+        frames = frames()
       observations = np.array(frames[:, -_SIMPLE115:], dtype=np.float32)
       normalize_egocentric(observations)
       if self._sort_players:
@@ -118,6 +125,8 @@ class Defence:
     else:
       raise ValueError('defence snapshot reads {} features; this match gives '
                        '{}'.format(reads, rows.shape[1]))
+    if native:
+      return player.act(observations)
     actions, _ = player.act(observations, [0])
     return actions.numpy()
 
@@ -126,8 +135,17 @@ class Defence:
     and again after a reload (its clock and stream restart from the seed)."""
     if self._player is None:
       import torch
-      from gfootball.env.puffer_policy import PolicyPlayer, load_frozen_policy
+      from gfootball.env.puffer_policy import (
+          EntityPlayer, PolicyPlayer, entity_network, load_frozen_policy)
       torch.set_num_threads(1)
+      state_dict = torch.load(self._spec, map_location='cpu',
+                              weights_only=True)
+      network = entity_network(state_dict)
+      if network is not None:
+        self._player = EntityPlayer(network, state_dict, 11,
+                                    self._memory_window, self._seed,
+                                    stream=_NOISE_STREAM)
+        return self._player
       policy = load_frozen_policy(self._spec, SimpleNamespace(
           single_action_space=SimpleNamespace(n=self._action_count)))
       self._player = PolicyPlayer(policy, 1, 11, self._memory_window,

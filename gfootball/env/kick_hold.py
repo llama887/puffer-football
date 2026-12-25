@@ -173,6 +173,18 @@ def _factored_tables(directions, power_kicks):
   return first, second
 
 
+@functools.lru_cache(maxsize=None)
+def _split_tables(directions, power_kicks):
+  """_factored_tables' two values for every (direction, button) pair."""
+  first, second = _factored_tables(directions, power_kicks)
+  return np.repeat(first, len(second)), np.tile(second, len(first))
+
+
+def any_true(mask):
+  """mask.any() for a small bool array, several times as fast."""
+  return b'\x01' in mask.tobytes()
+
+
 class ActionLayout(NamedTuple):
   """What a policy's actions mean: the directions it moves and aims in
   (DIRECTIONS; above 16 only factored), whether it has power kicks, and
@@ -202,9 +214,8 @@ class ActionLayout(NamedTuple):
     actions = np.asarray(actions, dtype=np.int64)
     if not self.factored:
       return np.zeros_like(actions), actions.copy()
-    first, second = _factored_tables(self.directions, self.power_kicks)
-    direction, button = np.divmod(actions, len(second))
-    return first[direction], second[button]
+    first, second = _split_tables(self.directions, self.power_kicks)
+    return first[actions], second[actions]
 
   @property
   def log_names(self):
@@ -250,7 +261,7 @@ def to_base(actions, directions=8):
   """Map power-kick actions to their base kick, in place; returns actions."""
   base = len(engine_action_names(directions))
   power = actions >= base
-  if power.any():
+  if any_true(power):
     actions[power] = _POWER_BASE[actions[power] - base]
   return actions
 
@@ -283,6 +294,10 @@ class KickHold:
     Returns a mask of the agents whose action was replaced by a hold.
     """
     held = self._left > 0
+    if not self.power_kicks and self.steps == 1:
+      # Nothing is ever held.
+      to_base(actions, self.directions)
+      return held
     if held.any():
       actions[held] = self._button[held]
       self._left[held] -= 1

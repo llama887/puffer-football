@@ -53,6 +53,130 @@ except ImportError:
 _NO_STICKY_ACTIONS = np.zeros(0, dtype=np.uint8)
 
 
+# Layout of the array GameEnv.observe fills (third_party/gfootball_engine/
+# src/entity_rows.hpp, namespace match_state): a header, then a block of 9 * 11
+# numbers for each team.
+_TEAM_STATE = 9 * 11
+_HEADER_STATE = libgame.MATCH_STATE_SIZE - 2 * _TEAM_STATE
+_BALL_STATE = _HEADER_STATE - 9
+
+
+_NORMAL_GAME = int(libgame.e_GameMode.e_GameMode_Normal)
+
+
+class LazyDict(dict):
+  """A dict that works out each value when it is first read (a subclass's
+  `_compute`); `_names` are its keys.  Whatever looks at all of it, such as
+  iterating or copying, works out the rest."""
+
+  def _names(self):
+    raise NotImplementedError
+
+  def _compute(self, key):
+    raise KeyError(key)
+
+  def __missing__(self, key):
+    value = self[key] = self._compute(key)
+    return value
+
+  def _complete(self):
+    for name in self._names():
+      self[name]  # pylint: disable=pointless-statement
+    return self
+
+  def get(self, key, default=None):
+    try:
+      return self[key]
+    except KeyError:
+      return default
+
+  def __contains__(self, key):
+    return dict.__contains__(self, key) or key in self._names()
+
+  def __iter__(self):
+    return dict.__iter__(self._complete())
+
+  def __len__(self):
+    return dict.__len__(self._complete())
+
+  def __eq__(self, other):
+    return dict(self) == other
+
+  __hash__ = None
+
+  def keys(self):
+    return dict.keys(self._complete())
+
+  def values(self):
+    return dict.values(self._complete())
+
+  def items(self):
+    return dict.items(self._complete())
+
+  def copy(self):
+    return dict(self.items())
+
+  def __reduce__(self):
+    return dict, (self.copy(),)
+
+
+# Of the numbers the match state starts with.
+_GAME_MODE, _LEFT_GOALS, _RIGHT_GOALS, _BALL_OWNED_TEAM = 3, 4, 5, 6
+
+
+class MatchObservation(LazyDict):
+  """What FootballEnvCore._retrieve_observation builds, from an engine match
+  state and the numbers it starts with."""
+
+  _HEADER = {'steps_left': 2, 'game_mode': _GAME_MODE,
+             'ball_owned_team': _BALL_OWNED_TEAM, 'ball_owned_player': 7,
+             'left_team_designated_player': 10,
+             'right_team_designated_player': 11}
+  _BALL = {'ball': slice(_BALL_STATE, _BALL_STATE + 3),
+           # Its movement per step, and its rotation around each axis.
+           'ball_direction': slice(_BALL_STATE + 3, _BALL_STATE + 6),
+           'ball_rotation': slice(_BALL_STATE + 6, _HEADER_STATE)}
+  # Where each part of a team's block starts, by the key's ending.
+  _TEAM = {'team': 0, 'team_direction': 22, 'team_tired_factor': 44,
+           'team_active': 55, 'team_yellow_card': 66, 'team_roles': 77,
+           'agent_controlled_player': 88, 'agent_sticky_actions': None}
+  _NAMES = frozenset((*_HEADER, *_BALL, 'score',
+                      *map('left_{}'.format, _TEAM),
+                      *map('right_{}'.format, _TEAM)))
+
+  def __init__(self, state, header, agents):
+    """`agents`: how many agents play on the left and on the right."""
+    super().__init__()
+    self.state, self.header, self.agents = state, header, agents
+
+  def _names(self):
+    return self._NAMES
+
+  def _compute(self, key):
+    if key in self._HEADER:
+      return int(self.header[self._HEADER[key]])
+    if key in self._BALL:
+      return self.state[self._BALL[key]]
+    if key == 'score':
+      return [int(self.header[_LEFT_GOALS]), int(self.header[_RIGHT_GOALS])]
+    side, _, name = key.partition('_')
+    if side not in ('left', 'right') or name not in self._TEAM:
+      raise KeyError(key)
+    team = int(side == 'right')
+    if name == 'agent_sticky_actions':
+      return [_NO_STICKY_ACTIONS] * self.agents[team]
+    count = int(self.header[8 + team])
+    start = _HEADER_STATE + team * _TEAM_STATE + self._TEAM[name]
+    if name in ('team', 'team_direction'):
+      return self.state[start:start + 2 * count].reshape(-1, 2)
+    if name == 'agent_controlled_player':
+      return list(map(int, self.state[start:start + self.agents[team]].tolist()))
+    values = self.state[start:start + count]
+    if name == 'team_roles':
+      return values.astype(np.int64)
+    return values if name == 'team_tired_factor' else values != 0
+
+
 class EnvState(object):
 
   def __init__(self):
@@ -118,6 +242,20 @@ class FootballEnvCore(object):
             scenario_config.controllable_left_players,
             scenario_config.controllable_right_players)
     self._env.reset(scenario_config, animations)
+    self._read_rules()
+
+  def _read_rules(self):
+    """What of the engine's configuration every step needs, read once per
+    episode: reading it costs as much as the rest of _fast_step."""
+    config = self._env.config
+    self._agents = config.left_agents, config.right_agents
+    self._rules = (config.end_episode_on_score,
+                   config.end_episode_on_out_of_play,
+                   config.end_episode_on_possession_change,
+                   config.game_duration)
+    # Sticky actions and frames are not part of the match state.
+    self._lazy = (self._fast_mode and not self._needs_sticky_actions and
+                  not self._env.game_config.render)
 
   def reset(self, inc=1):
     """Reset environment for a new episode using a given config."""
@@ -129,6 +267,9 @@ class FootballEnvCore(object):
     self._step_count = 0
     self._trace = trace
     self._reset(self._env.game_config.render, inc=inc)
+    if self._lazy:
+      while not self._env.in_play():
+        self._env.step()
     while not self._retrieve_observation():
       self._env.step()
     return True
@@ -177,30 +318,86 @@ class FootballEnvCore(object):
     assert len(action) == (
         self._env.config.left_agents + self._env.config.right_agents)
     debug = None if self._fast_mode else {'action': action}
-    action_index = 0
-    for left_team in [True, False]:
-      agents = self._env.config.left_agents if left_team else self._env.config.right_agents
-      for i in range(agents):
-        player_action = action[action_index]
+    return self._step_codes(
+        np.array([int(a._backend_action) for a in action], dtype=np.int32),
+        debug, extra_data)
 
-        # If agent 'holds' the game for too long, just start it.
-        if self._env.waiting_for_game_count == 20:
-          player_action = football_action_set.action_short_pass
-        elif self._env.waiting_for_game_count > 20:
-          player_action = football_action_set.action_idle
-          controlled_players = self._observation[
-              'left_agent_controlled_player'] if left_team else self._observation[
-                  'right_agent_controlled_player']
-          if self._observation['ball_owned_team'] != -1 and self._observation[
-              'ball_owned_team'] ^ left_team and controlled_players[
-                  i] == self._observation['ball_owned_player']:
-            if bool(self._env.waiting_for_game_count < 30) != bool(left_team):
-              player_action = football_action_set.action_left
-            else:
-              player_action = football_action_set.action_right
-        action_index += 1
-        assert isinstance(player_action, football_action_set.CoreAction)
-        self._env.perform_action(player_action._backend_action, left_team, i)
+  def step_codes(self, codes):
+    """step() for a fast-mode caller that already has the engine's own action
+    codes: an int32 array, one per agent, the left team's first."""
+    assert self._fast_mode and self._env.state == GameState.game_running, (
+        'step_codes() needs fast_mode and a running game')
+    self._step_count += 1
+    if self._lazy:
+      return self._fast_step(codes)
+    return self._step_codes(codes, None, {})
+
+  def _fast_step(self, codes):
+    """_step_codes for a match nobody records."""
+    env, previous = self._env, self._state
+    if env.waiting_for_game_count >= 20:
+      codes = self._restart_codes()
+    env.perform_actions(codes)
+    env.step()
+    while not env.in_play():
+      env.step()
+    self._retrieve_observation()
+    header = self._observation.header
+    on_score, on_out_of_play, on_possession_change, duration = self._rules
+    game_mode, owner = int(header[_GAME_MODE]), int(header[_BALL_OWNED_TEAM])
+    left, right = int(header[_LEFT_GOALS]), int(header[_RIGHT_GOALS])
+    done = (
+        (on_score and (left > 0 or right > 0)) or
+        (on_out_of_play and game_mode != _NORMAL_GAME and
+         previous.previous_game_mode == _NORMAL_GAME) or
+        (on_possession_change and owner != -1 and
+         previous.prev_ball_owned_team not in (-1, owner)) or
+        self._step >= duration)
+    previous.previous_game_mode = game_mode
+    if owner != -1:
+      previous.prev_ball_owned_team = owner
+    reward = left - right - previous.previous_score_diff
+    previous.previous_score_diff = left - right
+    if game_mode != _NORMAL_GAME:
+      env.waiting_for_game_count += 1
+    elif env.waiting_for_game_count:
+      env.waiting_for_game_count = 0
+    if done:
+      env.state = GameState.game_done
+    self._cumulative_reward += reward
+    return self._observation, reward, done, {}
+
+  def press(self, codes):
+    """Send each agent an engine action code (negative: none) ahead of the
+    next step's own."""
+    self._env.perform_actions(codes)
+
+  def _restart_codes(self):
+    """What the agents play instead when one of them has held up a restart
+    for too long: just start it."""
+    waited = self._env.waiting_for_game_count
+    backend = football_action_set.e_BackendAction
+    sides = ((0, 'left', self._env.config.left_agents),
+             (1, 'right', self._env.config.right_agents))
+    if waited == 20:
+      return np.full(sum(agents for _, _, agents in sides),
+                     int(backend.short_pass), dtype=np.int32)
+    codes = []
+    for team, name, agents in sides:
+      controlled = self._observation[name + '_agent_controlled_player']
+      for agent in range(agents):
+        code = backend.idle
+        if (self._observation['ball_owned_team'] == team and
+            controlled[agent] == self._observation['ball_owned_player']):
+          code = (backend.left if (waited < 30) != (team == 0) else
+                  backend.right)
+        codes.append(int(code))
+    return np.array(codes, dtype=np.int32)
+
+  def _step_codes(self, codes, debug, extra_data):
+    if self._env.waiting_for_game_count >= 20:
+      codes = self._restart_codes()
+    self._env.perform_actions(codes)
     while True:
       enter_time = timeit.default_timer()
       self._env.step()
@@ -290,7 +487,19 @@ class FootballEnvCore(object):
     Returns whether game
        is on or not.
     """
-    info = self._env.get_info()
+    # A new array each time: the observation's arrays are views of it.
+    state = np.empty(libgame.MATCH_STATE_SIZE)
+    self._env.observe(state)
+    if self._lazy:
+      header = state[:_BALL_STATE].tolist()
+      self._observation = MatchObservation(state, header, self._agents)
+      self._match_state = state
+      self._step = int(header[1])
+      return bool(header[0])
+    (is_in_play, step, steps_left, game_mode, left_goals, right_goals,
+     ball_owned_team, ball_owned_player, left_count, right_count,
+     left_designated, right_designated) = map(
+         int, state[:_BALL_STATE].tolist())
     result = {}
     if self._env.game_config.render:
       frame = self._env.get_frame()
@@ -307,77 +516,63 @@ class FootballEnvCore(object):
       frame = np.transpose(frame, [1, 2, 0])
       frame = np.flip(frame, 0)
       result['frame'] = frame
-    result['ball'] = np.array(
-        [info.ball_position[0], info.ball_position[1], info.ball_position[2]])
+    result['ball'] = state[_BALL_STATE:_BALL_STATE + 3]
     # Ball's movement direction represented as [x, y] distance per step.
-    result['ball_direction'] = np.array([
-        info.ball_direction[0], info.ball_direction[1], info.ball_direction[2]
-    ])
+    result['ball_direction'] = state[_BALL_STATE + 3:_BALL_STATE + 6]
     # Ball's rotation represented as [x, y, z] rotation angle per step.
-    result['ball_rotation'] = np.array(
-        [info.ball_rotation[0], info.ball_rotation[1], info.ball_rotation[2]])
+    result['ball_rotation'] = state[_BALL_STATE + 6:_HEADER_STATE]
 
-    self._convert_players_observation(info.left_team, 'left_team', result)
-    self._convert_players_observation(info.right_team, 'right_team', result)
-    for team, controllers, agents in (
-        ('left', info.left_controllers, self._env.config.left_agents),
-        ('right', info.right_controllers, self._env.config.right_agents)):
-      result['{}_agent_controlled_player'.format(team)] = [
-          controllers[i].controlled_player for i in range(agents)]
+    left, right = state[_HEADER_STATE:].reshape(2, _TEAM_STATE)
+    for team, block, count, designated, agents in (
+        ('left', left, left_count, left_designated,
+         self._env.config.left_agents),
+        ('right', right, right_count, right_designated,
+         self._env.config.right_agents)):
+      self._convert_players_observation(
+          block, count, designated, team + '_team', result)
+      result['{}_agent_controlled_player'.format(team)] = list(
+          map(int, block[88:88 + agents].tolist()))
       # Each sticky_actions_state call queries the engine once per sticky
       # action, so this is 10 * 22 engine round trips per step for a 22-agent
       # match.  Keep the field shaped the same when it is switched off.
       result['{}_agent_sticky_actions'.format(team)] = (
           [self.sticky_actions_state(team == 'left', i) for i in range(agents)]
           if self._needs_sticky_actions else [_NO_STICKY_ACTIONS] * agents)
-    result['game_mode'] = int(info.game_mode)
-    result['score'] = [info.left_goals, info.right_goals]
-    result['ball_owned_team'] = info.ball_owned_team
-    result['ball_owned_player'] = info.ball_owned_player
-    result['steps_left'] = self._env.config.game_duration - info.step
+    result['game_mode'] = game_mode
+    result['score'] = [left_goals, right_goals]
+    result['ball_owned_team'] = ball_owned_team
+    result['ball_owned_player'] = ball_owned_player
+    result['steps_left'] = steps_left
     self._observation = result
-    self._step = info.step
-    return info.is_in_play
+    self._match_state = state
+    self._step = step
+    return bool(is_in_play)
 
-  def _convert_players_observation(self, players, name, result):
-    """Converts internal players representation to the public one.
-
-       Internal representation comes directly from gameplayfootball engine.
-       Public representation is part of environment observations.
+  @staticmethod
+  def _convert_players_observation(block, count, designated, name, result):
+    """Adds one team's part of the public observation to `result`.
 
     Args:
-      players: collection of team players to convert.
+      block: the team's block of the engine's match state.
+      count: how many players the team has.
+      designated: index of its designated player, -1 if none.
       name: name of the team being converted (left_team or right_team).
       result: collection where conversion result is added.
     """
-    positions = []
-    directions = []
-    tired_factors = []
-    active = []
-    yellow_cards = []
-    roles = []
-    designated_player = -1
-    for id, player in enumerate(players):
-      positions.append(player.position[0])
-      positions.append(player.position[1])
-      directions.append(player.direction[0])
-      directions.append(player.direction[1])
-      tired_factors.append(player.tired_factor)
-      active.append(player.is_active)
-      yellow_cards.append(player.has_card)
-      roles.append(player.role)
-      if player.designated_player:
-        designated_player = id
-    result[name] = np.reshape(np.array(positions), [-1, 2])
+    result[name] = block[:2 * count].reshape(-1, 2)
     # Players' movement direction represented as [x, y] distance per step.
-    result['{}_direction'.format(name)] = np.reshape(
-        np.array(directions), [-1, 2])
+    result[name + '_direction'] = block[22:22 + 2 * count].reshape(-1, 2)
     # Players' tired factor in the range [0, 1] (0 means not tired).
-    result['{}_tired_factor'.format(name)] = np.array(tired_factors)
-    result['{}_active'.format(name)] = np.array(active)
-    result['{}_yellow_card'.format(name)] = np.array(yellow_cards)
-    result['{}_roles'.format(name)] = np.array(roles)
-    result['{}_designated_player'.format(name)] = designated_player
+    result[name + '_tired_factor'] = block[44:44 + count]
+    result[name + '_active'] = block[55:55 + count] != 0
+    result[name + '_yellow_card'] = block[66:66 + count] != 0
+    result[name + '_roles'] = block[77:77 + count].astype(np.int64)
+    result[name + '_designated_player'] = designated
+
+  @property
+  def match_state(self):
+    """The latest observation as the engine wrote it (GameEnv.observe)."""
+    return self._match_state
 
   def observation(self):
     """Returns the current observation of the game."""
@@ -407,6 +602,7 @@ class FootballEnvCore(object):
             self._env.state == GameState.game_done), (
                 'reset() must be called before set_state()')
     res = self._env.set_state(state)
+    self._read_rules()
     assert self._retrieve_observation()
     from_picle = six.moves.cPickle.loads(res)
     self._state = from_picle['FootballEnvCore']
@@ -445,6 +641,7 @@ class FootballEnvCore(object):
       else:
         self._env.game_config.render = True
       self._env.render(True)
+      self._lazy = False
       self._retrieve_observation()
     if mode == 'rgb_array':
       frame = self._observation['frame']
